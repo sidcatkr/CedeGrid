@@ -128,7 +128,9 @@ pub fn task(args: &RunArgs, cwd: &Path) -> Result<(LaunchRequest, BTreeMap<Strin
         "class": class,
         // A run's processes stay in its tree; work started outside it is not tracked (FR-054).
         "no_escape": true,
-        "single_process": args.single_process,
+        // Linux tracks a run's whole tree through its subreaper; elsewhere a rootless run is one
+        // process (plan: macOS keeps today's rootless limits).
+        "single_process": args.single_process || !cfg!(target_os = "linux"),
         "managed_child_limit": args.managed_child_limit,
         "max_attempts": args.max_attempts,
         "required_controls": args.required_controls,
