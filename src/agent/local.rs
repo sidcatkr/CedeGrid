@@ -348,6 +348,8 @@ impl LocalCoordinator {
     /// not over, its modes, usage, steps, granted cores and flags from the last interval.
     pub fn detailed_runs(&self) -> Result<Vec<serde_json::Value>> {
         let runs = self.runs()?;
+        // Every run of this agent gets the agent's level (data-model Run, T011).
+        let level = self.level().clone();
         let seen = self
             .seen
             .lock()
@@ -355,6 +357,8 @@ impl LocalCoordinator {
         runs.into_iter()
             .map(|run| {
                 let mut value = serde_json::to_value(&run)?;
+                value["control_level"] = serde_json::to_value(level.level)?;
+                value["control_reason"] = level.reason.clone().into();
                 if let (false, Some(detail), serde_json::Value::Object(fields)) = (
                     run.ended(),
                     run.assignment_id.as_ref().and_then(|id| seen.runs.get(id)),
