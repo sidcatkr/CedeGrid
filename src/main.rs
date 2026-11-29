@@ -232,6 +232,9 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Show host resources, your runs and the reason for each step, as your local agent reports
+    /// them each monitor interval.
+    Top(cedegrid::top::TopArgs),
     /// Start, stop or show your System mode units (needs cedegrid-system on the host).
     #[command(subcommand)]
     System(SystemCommand),
@@ -403,6 +406,8 @@ fn main() -> Result<()> {
         Command::Ps { json } => std::process::exit(cedegrid::run::ps(*json)?),
         Command::Logs { run, follow } => std::process::exit(cedegrid::run::logs(run, *follow)?),
         Command::Stop { run, force } => std::process::exit(cedegrid::run::stop(run, *force)?),
+        // `top` only reads what this user's agent reports.
+        Command::Top(args) => std::process::exit(cedegrid::top::main(args)),
         _ => {}
     }
     match &cli.command {
@@ -711,7 +716,8 @@ async fn async_main(cli: Cli) -> Result<()> {
         | Command::Run(..)
         | Command::Ps { .. }
         | Command::Logs { .. }
-        | Command::Stop { .. } => unreachable!(),
+        | Command::Stop { .. }
+        | Command::Top(..) => unreachable!(),
         #[cfg(unix)]
         Command::Agent { local: true, .. } => {
             // A local agent exists to run the user's own runs (003).
