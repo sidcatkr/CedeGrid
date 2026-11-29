@@ -398,53 +398,53 @@ mod tests {
     #[test]
     fn only_this_users_own_agent_scope_is_accepted() {
         let mount = Path::new("/sys/fs/cgroup");
-        let own = format!("/user.slice/user-1000.slice/user@1000.service/app.slice/{UNIT}");
+        let own = format!("/user.slice/user-4141.slice/user@4141.service/app.slice/{UNIT}");
         let owner = |uid| move |_: &Path| Some(uid);
         assert_eq!(
-            scope_dir(&own, 1000, UNIT, mount, owner(1000)).unwrap(),
+            scope_dir(&own, 4141, UNIT, mount, owner(4141)).unwrap(),
             mount.join(own.trim_start_matches('/'))
         );
         for (cgroup, uid, unit, by) in [
             // Another account's manager.
-            (own.clone(), 1001, UNIT, 1001),
+            (own.clone(), 4242, UNIT, 4242),
             // A login session, outside the manager.
             (
-                format!("/user.slice/user-1000.slice/session-2.scope/{UNIT}"),
-                1000,
+                format!("/user.slice/user-4141.slice/session-2.scope/{UNIT}"),
+                4141,
                 UNIT,
-                1000,
+                4141,
             ),
             // Inside the scope, not the scope itself.
-            (format!("{own}/agent"), 1000, UNIT, 1000),
+            (format!("{own}/agent"), 4141, UNIT, 4141),
             // Another scope's name.
             (
                 own.replace("0123456789abcdef", "fedcba9876543210"),
-                1000,
+                4141,
                 UNIT,
-                1000,
+                4141,
             ),
             // Traversal and empty parts.
             (
-                format!("/user.slice/user-1000.slice/user@1000.service/../{UNIT}"),
-                1000,
+                format!("/user.slice/user-4141.slice/user@4141.service/../{UNIT}"),
+                4141,
                 UNIT,
-                1000,
+                4141,
             ),
             (
-                format!("/user.slice/user-1000.slice/user@1000.service//{UNIT}"),
-                1000,
+                format!("/user.slice/user-4141.slice/user@4141.service//{UNIT}"),
+                4141,
                 UNIT,
-                1000,
+                4141,
             ),
             // Not an agent scope's name at all.
             (
-                "/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope".to_owned(),
-                1000,
+                "/user.slice/user-4141.slice/user@4141.service/app.slice/x.scope".to_owned(),
+                4141,
                 "x.scope",
-                1000,
+                4141,
             ),
             // Not delegated to this user.
-            (own.clone(), 1000, UNIT, 0),
+            (own.clone(), 4141, UNIT, 0),
         ] {
             assert!(
                 scope_dir(&cgroup, uid, unit, mount, owner(by)).is_err(),
@@ -465,7 +465,7 @@ mod tests {
     #[test]
     fn the_backend_gets_the_scopes_jobs_cgroup() {
         let jobs = PathBuf::from(format!(
-            "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/{UNIT}/jobs"
+            "/sys/fs/cgroup/user.slice/user-4141.slice/user@4141.service/app.slice/{UNIT}/jobs"
         ));
         let mut config = Config::default();
         config.cgroup.cpu_weight = Some(20);
