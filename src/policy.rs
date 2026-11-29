@@ -340,6 +340,12 @@ pub struct PolicyEngine {
     /// with the external usage they were computed beside, to tell external growth.
     cpu_target: Option<(u64, u64)>,
     ram_target: Option<(u64, u64)>,
+    /// Where a running job's CPU mode is gentler than the node's Performance or Aggressive: the
+    /// last target of that mode with the external usage beside it, and that mode's demand probe
+    /// and satisfied records, kept apart from the node's, which admission uses (Principle II).
+    cpu_yield_target: Option<(u64, u64)>,
+    cpu_yield_probe: Option<crate::contention::DemandProbe>,
+    cpu_yield_satisfied: Vec<(Option<u32>, u64)>,
     /// Since when own CPU usage has been over its target while the budget did not fall,
     /// counted once every held cap is applied (FR-011).
     cpu_over_since: Option<u64>,
@@ -608,6 +614,12 @@ struct Interval<'a> {
     /// Own CPU usage is over its target without the budget falling, within the dwell: held
     /// steps keep their targets and none is entered (FR-011).
     cpu_own_hold: bool,
+    /// The gentlest running job's CPU mode, where it is below Performance and the node's mode is
+    /// Performance or Aggressive: running work yields at that mode's target, as on a node of that
+    /// mode, while admission keeps the node's (Principle II).
+    cpu_yield: Option<ContentionMode>,
+    /// The same on GPU compute, per device, set by the ladder (Principle II).
+    gpu_yield: BTreeMap<String, ContentionMode>,
     /// CedeGrid's own CPU this interval: own work's side, out of external usage (FR-069).
     cedegrid_cpu: u64,
     /// CPU contention has fully ended: Yield First and Neutral return CPU in one move,
@@ -742,6 +754,8 @@ impl<'a> Interval<'a> {
             cpu_listed: None,
             cpu_interval_external: None,
             cpu_own_hold: false,
+            cpu_yield: None,
+            gpu_yield: BTreeMap::new(),
             cedegrid_cpu: 0,
             cpu_contention_ended: false,
             cpu_new_only: false,

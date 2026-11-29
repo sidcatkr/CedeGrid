@@ -384,7 +384,11 @@ the node cap, decides how that job gives back: a job in Performance or Aggressiv
 for another principal, for unknown activity or at a floor breach, whatever the node's mode, and
 only the operator's envelope steps it, on memory and GPU memory only. The node's other jobs then give what its target needs as
 far as they can, so another workload can get less than the node's mode promises; this is a known
-limitation of per-job modes. Performance, the default, is held to doing better for own work
+limitation of per-job modes. In the other direction, a job in Yield First or Neutral on a node in
+Performance or Aggressive gives CPU and GPU compute back as on a node of its own mode, for that
+mode's target over all own work there, without holding the node's admission; on memory it gives
+way at the floors and above its own mode's target, but Yield First's memory margin is not applied
+to the aggregate. Performance, the default, is held to doing better for own work
 than the same work started on plain Linux: no gate shape may fall behind it (SC-018), and the
 gain gates measure the gain (006 SC-004, SC-005). Performance
 takes no step on running work for another principal, for own usage above its admission target
@@ -530,8 +534,9 @@ and so has no margin there.
 
 A job may request a mode per resource (`LaunchRequest.contention`); it runs at the less
 aggressive of that mode and `contention.max_mode`. The owner's aggregate on a resource
-still comes from the node mode: per-job modes only order who yields inside it, Yield First
-first, then Neutral, then Performance, with the cost order within a tier. Each job is also
+still comes from the node mode, except where a gentler job yields beside a node in Performance
+or Aggressive (above): per-job modes order who yields inside it, Yield First first, then
+Neutral, then Performance, with the cost order within a tier. Each job is also
 held to its own mode's target, and steps and allowance rises follow its own mode's pace.
 Every opportunistic allocation drains before any Guaranteed one, and a Guaranteed
 allocation keeps its CPU request in every tier. An allowance is at most what the job's own

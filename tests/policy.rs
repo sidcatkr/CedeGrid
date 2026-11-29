@@ -4786,6 +4786,92 @@ fn gpu_compute_shares_follow_the_mode_under_contention() {
     assert_eq!(step(Neutral, Active, AllocationClass::Guaranteed), None);
 }
 
+/// Modes are per job (Principle II): beside a Performance job on a Performance node, a Yield
+/// First or Neutral job yields GPU compute to another principal, known or of unknown amount, as on
+/// a node of its own mode, a Neutral job beside a Yield First one at Neutral's share, and the
+/// Performance job takes no step. The yield holds no GPU compute admission there.
+#[test]
+fn a_gentler_job_yields_gpu_compute_on_a_performance_node() {
+    use ComputeActivity::*;
+    use cedegrid::contention::{ContentionMode::*, ResourceKey, ResourceKind, YieldStep};
+    let key = ResourceKey::GpuCompute("GPU-test".into());
+    let job = |id: &str, mode| {
+        let mut job = allocation(
+            id,
+            AllocationPhase::Running,
+            resources(100, 100, 2000),
+            Some(resources(100, 100, 2000)),
+        );
+        job.modes = BTreeMap::from([(ResourceKind::GpuCompute, mode)]);
+        job
+    };
+    // Each job's GPU compute step per interval, and the device's admission codes.
+    let run = |node, activity, jobs: &[Allocation]| {
+        let (mut cfg, mut snap) = us5_device(node, activity, Some(vec![987]), Some(8000), false);
+        cfg.contention.max_mode = Some(Performance);
+        snap.gpus[0].compute_sample_id = Some(1);
+        let ids: Vec<&str> = jobs.iter().map(|job| job.id.as_str()).collect();
+        let input = PolicyInput {
+            allocations: jobs.to_vec(),
+            facts: rootless(&ids),
+            ..PolicyInput::default()
+        };
+        let mut engine = PolicyEngine::new();
+        let mut steps: BTreeMap<String, Vec<Option<YieldStep>>> = BTreeMap::new();
+        let mut codes = Vec::new();
+        for now in (0..20_000).step_by(500) {
+            let decision = engine.evaluate(&cfg, &snap, &input, now).unwrap();
+            for id in &ids {
+                let step = decision
+                    .actions
+                    .iter()
+                    .find(|a| a.resource == key && a.allocation_id == *id)
+                    .map(|a| a.step);
+                steps.entry(id.to_string()).or_default().push(step);
+            }
+            codes.push(
+                decision.resources[&key]
+                    .admission
+                    .as_ref()
+                    .and_then(|admission| admission.code().map(str::to_owned)),
+            );
+        }
+        (steps, codes)
+    };
+    for activity in [Active, Unknown] {
+        for gentle in [YieldFirst, Neutral] {
+            let jobs = [job("gentle", gentle), job("eager", Performance)];
+            let (here, codes) = run(Performance, activity, &jobs);
+            let (there, _) = run(gentle, activity, &jobs);
+            assert_eq!(here["gentle"], there["gentle"], "{gentle:?} {activity:?}");
+            assert!(
+                here["gentle"].iter().any(Option::is_some),
+                "{gentle:?} {activity:?}"
+            );
+            assert!(
+                here["eager"].iter().all(Option::is_none),
+                "{gentle:?} {activity:?}"
+            );
+            assert!(
+                codes
+                    .iter()
+                    .all(|code| code.as_deref() != Some("admission_own_work_yielding")),
+                "{gentle:?} {activity:?}: {codes:?}"
+            );
+        }
+        let jobs = [
+            job("gentle", Neutral),
+            job("eager", Performance),
+            job("first", YieldFirst),
+        ];
+        let (here, _) = run(Performance, activity, &jobs);
+        let (there, _) = run(Neutral, activity, &jobs);
+        assert_eq!(here["gentle"], there["gentle"], "{activity:?}");
+        assert_eq!(here["first"], there["first"], "{activity:?}");
+        assert!(here["eager"].iter().all(Option::is_none), "{activity:?}");
+    }
+}
+
 /// A Performance job on a Neutral node takes no GPU compute step for another principal; the
 /// node's Neutral job beside it does (FR-030, R88).
 #[test]
@@ -6012,6 +6098,8 @@ mod per_job_modes {
         pub aggregate: u64,
         pub shadow_aggregate: u64,
         pub actions: Vec<YieldAction>,
+        /// The CPU admission's code, None while open.
+        pub admission: Option<String>,
     }
 
     /// Runs the policy with the supervisor applying every cap and pause at once,
@@ -6093,6 +6181,10 @@ mod per_job_modes {
                 usage: given[1..].to_vec(),
                 aggregate: decision.managed_budget.cpu_millicores,
                 shadow_aggregate: shadow_decision.managed_budget.cpu_millicores,
+                admission: decision.resources[&ResourceKey::Cpu]
+                    .admission
+                    .as_ref()
+                    .and_then(|admission| admission.code().map(str::to_owned)),
                 actions: decision.actions,
             });
         }
@@ -6101,6 +6193,13 @@ mod per_job_modes {
 
     pub(super) fn average(run: &[Interval], job: usize) -> u64 {
         run.iter().map(|i| i.usage[job]).sum::<u64>() / run.len() as u64
+    }
+
+    /// The intervals in which a job had a step.
+    fn acted(run: &[Interval], id: &str) -> usize {
+        run.iter()
+            .filter(|i| i.actions.iter().any(|a| a.allocation_id == id))
+            .count()
     }
 
     fn pair(gentle_class: AllocationClass, eager_wants: u64) -> [Job; 2] {
@@ -6172,6 +6271,128 @@ mod per_job_modes {
                 settled.iter().map(|i| i.usage[0]).collect::<Vec<_>>()
             );
         }
+    }
+
+    /// Modes are per job (Principle II): on a node whose default is Performance, a Yield First
+    /// job yields to another user by whole tasks as it would on a Yield First node, while the
+    /// Performance job beside it is never held and keeps at least what it keeps there. The
+    /// yield holds no Performance admission.
+    #[test]
+    fn a_yield_first_job_yields_on_a_performance_node() {
+        let on = |mode| {
+            let mut node = cfg();
+            node.contention.default_mode = mode;
+            simulate_in(&node, &pair(AllocationClass::Opportunistic, CPU), 4000, 240)
+        };
+        let (performance, yield_first) = (
+            on(ContentionMode::Performance),
+            on(ContentionMode::YieldFirst),
+        );
+        assert_eq!(
+            acted(&performance, "eager"),
+            0,
+            "the Performance job is never held"
+        );
+        let (settled, there) = (&performance[120..], &yield_first[120..]);
+        let (gentle, gentle_there) = (average(settled, 0), average(there, 0));
+        assert!(
+            gentle.abs_diff(gentle_there) <= CPU / 40,
+            "gentle keeps {gentle} m here and {gentle_there} m on a Yield First node"
+        );
+        let (held, held_there) = (acted(&performance, "gentle"), acted(&yield_first, "gentle"));
+        assert!(
+            held > 0 && held.abs_diff(held_there) <= performance.len() / 40,
+            "gentle is held in {held} intervals here and {held_there} on a Yield First node"
+        );
+        let (eager, eager_there) = (average(settled, 1), average(there, 1));
+        assert!(
+            eager >= eager_there,
+            "eager keeps {eager} m here and {eager_there} m on a Yield First node"
+        );
+        assert!(
+            performance
+                .iter()
+                .all(|i| i.admission.as_deref() != Some("admission_own_work_yielding")),
+            "a gentler job's yield holds no Performance admission"
+        );
+    }
+
+    /// The same for a Neutral job beside a Performance job: on a Performance node it yields as
+    /// on a Neutral node, and the Performance job is never held (Principle II).
+    #[test]
+    fn a_neutral_job_yields_on_a_performance_node() {
+        let mut jobs = pair(AllocationClass::Opportunistic, CPU);
+        jobs[0].mode = Some(ContentionMode::Neutral);
+        let on = |mode| {
+            let mut node = cfg();
+            node.contention.default_mode = mode;
+            simulate_in(&node, &jobs, 1000, 240)
+        };
+        let (performance, neutral) = (on(ContentionMode::Performance), on(ContentionMode::Neutral));
+        assert_eq!(
+            acted(&performance, "eager"),
+            0,
+            "the Performance job is never held"
+        );
+        let (settled, there) = (&performance[120..], &neutral[120..]);
+        assert!(
+            acted(&neutral, "gentle") > 0,
+            "the Neutral job yields on a Neutral node"
+        );
+        assert!(
+            average(settled, 0).abs_diff(average(there, 0)) <= CPU / 40
+                && acted(&performance, "gentle").abs_diff(acted(&neutral, "gentle"))
+                    <= performance.len() / 40,
+            "gentle keeps {} m in {} held intervals here, {} m in {} on a Neutral node",
+            average(settled, 0),
+            acted(&performance, "gentle"),
+            average(there, 0),
+            acted(&neutral, "gentle")
+        );
+        assert!(average(settled, 1) >= average(there, 1));
+    }
+
+    /// While CPU telemetry is unknown on a Performance node, escalation past the unknown window
+    /// reaches a Yield First job beside a Performance job, as on a Yield First node, and never
+    /// the Performance job (FR-008, Principle II).
+    #[test]
+    fn unknown_cpu_escalates_to_a_gentler_job_on_a_performance_node() {
+        let job = |id, mode| {
+            let mut job = allocation(
+                id,
+                AllocationPhase::Running,
+                resources(2000, 100, 0),
+                Some(resources(3000, 100, 0)),
+            );
+            job.modes = BTreeMap::from([(ResourceKind::Cpu, mode)]);
+            job
+        };
+        let input = PolicyInput {
+            allocations: vec![
+                job("eager", ContentionMode::Performance),
+                job("gentle", ContentionMode::YieldFirst),
+            ],
+            facts: rootless(&["eager", "gentle"]),
+            ..PolicyInput::default()
+        };
+        let mut node = cfg();
+        node.contention.default_mode = ContentionMode::Performance;
+        let mut engine = PolicyEngine::new();
+        let mut stepped = std::collections::BTreeSet::new();
+        for now in (0..30_000).step_by(500) {
+            let mut snap = snapshot();
+            snap.cpu_busy_millicores = (now < 5_000).then_some(8000);
+            let decision = engine.evaluate(&node, &snap, &input, now).unwrap();
+            stepped.extend(
+                decision
+                    .actions
+                    .iter()
+                    .filter(|a| a.step > YieldStep::None)
+                    .map(|a| a.allocation_id.clone()),
+            );
+        }
+        assert!(!stepped.contains("eager"), "{stepped:?}");
+        assert!(stepped.contains("gentle"), "{stepped:?}");
     }
 
     /// With room in the aggregate, a Yield First job above its own mode's target (capacity less

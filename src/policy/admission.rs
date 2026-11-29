@@ -41,12 +41,21 @@ impl Interval<'_> {
         let (config, snapshot, input, prev, now) =
             (self.config, self.snapshot, self.input, self.prev, self.now);
         let ladder = &self.next.ladder;
+        let gentle_steps: BTreeSet<(String, ResourceKey)> = ladder
+            .keys()
+            .chain(prev.ladder.keys())
+            .filter(|(id, key)| self.gentle_step(id, key))
+            .cloned()
+            .collect();
+        let gentle =
+            |id: &String, key: &ResourceKey| gentle_steps.contains(&(id.clone(), key.clone()));
         // A pause that moves to another task at its bound is the hold staying, not a step down:
         // on each resource, new pauses count only beyond the pauses ended in the same interval
         // (FR-028, FR-089).
         let mut ended: BTreeMap<&ResourceKey, usize> = BTreeMap::new();
         for ((id, key), before) in &prev.ladder {
             if before.step == YieldStep::Pause
+                && !gentle(id, key)
                 && ladder
                     .get(&(id.clone(), key.clone()))
                     .is_none_or(|next| next.step < YieldStep::Pause)
@@ -57,6 +66,9 @@ impl Interval<'_> {
         let mut paused: BTreeMap<&ResourceKey, usize> = BTreeMap::new();
         let mut moving_down = BTreeSet::new();
         for ((id, key), next) in ladder {
+            if gentle(id, key) {
+                continue;
+            }
             let before = prev.ladder.get(&(id.clone(), key.clone()));
             let step = before.map_or(YieldStep::None, |s| s.step);
             if next.step == YieldStep::Pause && step < YieldStep::Pause {
@@ -109,7 +121,7 @@ impl Interval<'_> {
         let steps_held = |key: &ResourceKey| {
             ladder
                 .iter()
-                .any(|((_, k), state)| k == key && state.step != YieldStep::None)
+                .any(|((id, k), state)| k == key && state.step != YieldStep::None && !gentle(id, k))
         };
         // Own work, counting the new allocations at their charge, within the mode's
         // target share, and external usage no higher than beside that target: steps
@@ -264,6 +276,23 @@ impl Interval<'_> {
         // The 0.2 report has one flag for both; every launch reserves CPU and RAM.
         self.cpu_ram_expansion_allowed = self.cpu_allowed && self.ram_allowed;
         self.moving_down = moving_down;
+    }
+
+    /// Whether a step is a gentler job's CPU or GPU compute yield beside a node in Performance
+    /// or Aggressive. Admission there is as plain Linux would start work, so such a step holds
+    /// none of it: it restarts no cooldown, keeps no claim on the room and counts as no own work
+    /// yielding (Principle II, 006 FR-007a).
+    pub(super) fn gentle_step(&self, id: &str, key: &ResourceKey) -> bool {
+        let yielding = match key {
+            ResourceKey::Cpu => self.cpu_yield.is_some(),
+            ResourceKey::GpuCompute(uuid) => self.gpu_yield.contains_key(uuid),
+            _ => false,
+        };
+        yielding
+            && self
+                .allocation_modes
+                .get(id)
+                .is_some_and(|modes| modes[&key.kind()] < ContentionMode::Performance)
     }
 
     /// A listed user's usage on a resource this interval; 0 when it is not listed.
@@ -443,12 +472,17 @@ impl Interval<'_> {
                 .saturating_sub(self.charged_cpu_requests);
         }
         // Paused own tasks have the first claim on the room below the CPU target: new work is not
-        // admitted into what they would take back (FR-028, FR-089).
+        // admitted into what they would take back (FR-028, FR-089). A gentler job's yield beside
+        // a node in Performance or Aggressive keeps none (006 FR-007a).
         let paused: u64 = self
             .next
             .ladder
             .iter()
-            .filter(|((_, key), state)| *key == ResourceKey::Cpu && state.step == YieldStep::Pause)
+            .filter(|((id, key), state)| {
+                *key == ResourceKey::Cpu
+                    && state.step == YieldStep::Pause
+                    && !self.gentle_step(id, key)
+            })
             .map(|(_, state)| state.paused_usage.unwrap_or(0))
             .fold(0, u64::saturating_add);
         headroom.cpu_millicores = headroom.cpu_millicores.saturating_sub(paused);

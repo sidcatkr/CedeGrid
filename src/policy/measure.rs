@@ -214,6 +214,19 @@ impl<'a> Interval<'a> {
                 (a.id.clone(), modes)
             })
             .collect();
+        // A job's mode decides how it gives back (Principle II): on a node in Performance or
+        // Aggressive, which gives nothing back on CPU, a gentler running job yields at its own
+        // mode's target.
+        self.cpu_yield = input
+            .allocations
+            .iter()
+            .filter(|a| a.phase == AllocationPhase::Running)
+            .map(|a| self.allocation_modes[&a.id][&ResourceKind::Cpu])
+            .min()
+            .filter(|mode| {
+                *mode < ContentionMode::Performance
+                    && governing(config, ResourceKind::Cpu) >= ContentionMode::Performance
+            });
         // A launch nice cannot be lowered again, so a task that left Yield First keeps it.
         for allocation in &input.allocations {
             let nice = input
@@ -977,6 +990,8 @@ impl<'a> Interval<'a> {
             self.next.cpu_unattributed_intervals = self.prev.cpu_unattributed_intervals;
             self.next.cpu_list_over = self.prev.cpu_list_over.clone();
             self.carry_principals(&ResourceKey::Cpu);
+            self.next.cpu_yield_probe = self.prev.cpu_yield_probe.clone();
+            self.next.cpu_yield_satisfied = self.prev.cpu_yield_satisfied.clone();
             return;
         }
         self.floor_available.insert(
@@ -1101,6 +1116,16 @@ impl<'a> Interval<'a> {
         };
         self.cpu_kept_running = kept_running;
         let mut targets = targets_of(&view, &thresholds, self.budget.cpu_millicores);
+        // A gentler running job's mode reads the CPU as a node of that mode does; the node's
+        // view, which admission uses, stays as it is (Principle II).
+        if let Some(mode) = self.cpu_yield {
+            let gentle = self.cpu_yield_view(&view, saturated, mode, &thresholds);
+            for (mode, target) in targets_of(&gentle, &thresholds, self.budget.cpu_millicores) {
+                if mode < ContentionMode::Performance {
+                    targets.insert(mode, target);
+                }
+            }
+        }
         for (mode, target) in targets.iter_mut() {
             *target = target.saturating_sub(cedegrid);
             if *mode != ContentionMode::YieldFirst {
@@ -1116,6 +1141,40 @@ impl<'a> Interval<'a> {
             .saturating_sub(cedegrid)
             .max(kept);
         self.first_comer_cpu(&view, &thresholds, saturated);
+    }
+
+    /// The CPU as a node of a gentler running job's mode reads it (Principle II): saturation as
+    /// measured, since only Performance and Aggressive judge it with own work at its share, and
+    /// that mode's own demand probe and satisfied records, apart from the node's (FR-021).
+    fn cpu_yield_view(
+        &mut self,
+        view: &ModeInput,
+        saturated: bool,
+        mode: ContentionMode,
+        thresholds: &ResourceThresholds,
+    ) -> ModeInput {
+        let mut gentle = ModeInput {
+            mode,
+            saturated,
+            satisfied: self.prev.cpu_yield_satisfied.clone(),
+            probe: None,
+            ..view.clone()
+        };
+        let response_ms =
+            LadderTiming::new(thresholds, mode, self.config.monitor.interval_ms).response_ms;
+        let (mut known, probe) = crate::contention::probe_demand(
+            &gentle,
+            thresholds,
+            self.prev.cpu_yield_probe.as_ref(),
+            response_ms,
+            self.now,
+        );
+        crate::contention::bound_satisfied(&mut known, &BTreeMap::new());
+        gentle.probe = probe.as_ref().filter(|p| !p.watch).map(|p| p.target);
+        gentle.satisfied = known.clone();
+        self.next.cpu_yield_satisfied = known;
+        self.next.cpu_yield_probe = probe;
+        gentle
     }
 
     /// Performance and Aggressive hold CPU admission only for the accounts that arrived first,

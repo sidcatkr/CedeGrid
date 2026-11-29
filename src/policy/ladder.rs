@@ -274,7 +274,7 @@ impl<'a> Interval<'a> {
             .filter(|a| a.phase == AllocationPhase::Running && core_lever(input, &a.id).is_none())
             .map(cpu_usage_of)
             .sum();
-        let part = self.cpu_running_target().saturating_sub(others) / levers.len() as u64;
+        let lever_count = levers.len() as u64;
         let capacity = self.snapshot.cpu_capacity_millicores;
         let floor = (capacity.saturating_mul(u64::from(
             config
@@ -340,6 +340,7 @@ impl<'a> Interval<'a> {
             let before = held.as_ref().map(BTreeSet::len);
             // A job's own mode decides how it gives back, whatever the node's mode: a Yield
             // First or Neutral run keeps at most its own mode's target (Principle II, FR-030).
+            let part = self.cpu_target_for(mode).saturating_sub(others) / lever_count;
             let part = self
                 .ceiling(&ResourceKey::Cpu, allocation)
                 .map_or(part, |limit| part.min(limit));
@@ -478,14 +479,38 @@ impl<'a> Interval<'a> {
         self.budget.cpu_millicores.max(kept)
     }
 
+    /// The CPU target running jobs of `mode` yield for: a gentler job's own mode's target where
+    /// it yields at that mode's, as on a node of that mode (Principle II); otherwise, and while
+    /// CPU is unknown, the running target.
+    fn cpu_target_for(&self, mode: ContentionMode) -> u64 {
+        match self.mode_targets.get(&ResourceKey::Cpu) {
+            Some(targets) if self.cpu_yield.is_some() && mode < ContentionMode::Performance => {
+                targets[&mode]
+            }
+            _ => self.cpu_running_target(),
+        }
+    }
+
+    /// The CPU target own usage's excess is measured against: the gentlest running job's mode's
+    /// where it yields at that mode's, else the running target.
+    fn cpu_yield_target(&self) -> u64 {
+        self.cpu_target_for(self.cpu_yield.unwrap_or(ContentionMode::Aggressive))
+    }
+
     /// Whether this interval's CPU budget fell beyond its per-interval bound since the last
     /// target, by external growth or contention. Without a last target, external usage beyond
-    /// the bound counts as having risen.
+    /// the bound counts as having risen. Where a gentler job yields at its own mode's target,
+    /// that target is the budget.
     fn cpu_budget_fell(&self) -> bool {
         let external = self.external_of(&ResourceKey::Cpu);
-        match self.prev.cpu_target {
+        let (budget, last) = if self.cpu_yield.is_some() {
+            (self.cpu_yield_target(), self.prev.cpu_yield_target)
+        } else {
+            (self.budget.cpu_millicores, self.prev.cpu_target)
+        };
+        match last {
             Some((target, before)) => {
-                self.budget.cpu_millicores.saturating_add(self.cpu_bound) < target
+                budget.saturating_add(self.cpu_bound) < target
                     || external > before.saturating_add(self.cpu_bound)
             }
             None => external > self.cpu_bound,
@@ -522,9 +547,16 @@ impl<'a> Interval<'a> {
         let (config, input, now) = (self.config, self.input, self.now);
         let kind = key.kind();
         let held = self.next.unknown_since.contains_key(&key);
+        // A gentler running job yields on CPU at its own mode, as on a node of that mode
+        // (Principle II).
+        let yielding = kind == ResourceKind::Cpu && self.cpu_yield.is_some();
+        let mode = match self.cpu_yield {
+            Some(mode) if yielding => mode,
+            _ => governing(config, kind),
+        };
         // Performance and Aggressive hold every step while a measurement is unknown and never
         // escalate for it; admission stays closed (FR-008, FR-022).
-        let escalates = governing(config, kind) < ContentionMode::Performance;
+        let escalates = mode < ContentionMode::Performance;
         let measurement_known = !held
             || escalates
                 && self.next.unknown_since.get(&key).is_some_and(|start| {
@@ -573,7 +605,7 @@ impl<'a> Interval<'a> {
             YieldCause::ExternalGrowth
         };
         let critical = self.critical_keys.contains(&key);
-        let timing = self.resource_timing(&key, critical);
+        let timing = self.resource_timing(&key, critical, mode);
         // Pending reservations are cancelled by their charge. CPU in use is
         // measured by usage against the mode's allowance, since a cap lowers
         // usage but never the request.
@@ -596,7 +628,7 @@ impl<'a> Interval<'a> {
         // Running work yields for what it holds, not for its charge: a
         // charge-only shortfall blocks admission and steps nothing.
         let mut usage_excess = if kind == ResourceKind::Cpu {
-            cpu_usage.saturating_sub(self.cpu_running_target())
+            cpu_usage.saturating_sub(self.cpu_yield_target())
         } else {
             judged_total.saturating_sub(amount_of(&key, &self.budget))
         };
@@ -637,11 +669,14 @@ impl<'a> Interval<'a> {
         });
         // Performance and Aggressive take no CPU step for others, for own usage over the
         // admission target or for unknown activity: the budget sets admission only, and only the
-        // operator's envelope still steps running work (FR-022).
-        if kind == ResourceKind::Cpu && governing(config, kind) >= ContentionMode::Performance {
+        // operator's envelope still steps running work (FR-022). A gentler job beside them
+        // yields at its own mode's target, and only jobs below Performance are stepped for it.
+        if kind == ResourceKind::Cpu && !yielding && mode >= ContentionMode::Performance {
             usage_excess = envelope_excess;
         }
-        if usage_excess > 0 {
+        // Admission in Performance and Aggressive is as plain Linux would start work, so a
+        // gentler job's yield holds none of it (006 FR-007a).
+        if usage_excess > 0 && !yielding {
             note_excess(&mut self.over_target, &key, usage_excess);
         }
         // Own usage over its target while the budget did not fall is enforced first: no step is
@@ -656,6 +691,14 @@ impl<'a> Interval<'a> {
             let since = self.prev.cpu_over_since.unwrap_or(now);
             self.next.cpu_over_since = Some(since);
             self.cpu_own_hold = now.saturating_sub(since) < timing.dwell_ms;
+        }
+        // The gentler mode's target is carried through held intervals, as the budget is.
+        if yielding {
+            self.next.cpu_yield_target = if self.floor_available.contains_key(&key) {
+                Some((self.cpu_yield_target(), self.external_of(&key)))
+            } else {
+                self.prev.cpu_yield_target
+            };
         }
         // Opportunistic work nobody can act on cannot be released first. Where all own
         // memory gives way, work that holds none of the memory is not work left (FR-024).
@@ -708,7 +751,7 @@ impl<'a> Interval<'a> {
         let spare_share = if held_back == 0 {
             0
         } else if kind == ResourceKind::Cpu {
-            self.cpu_running_target().saturating_sub(cpu_usage) / held_back
+            self.cpu_yield_target().saturating_sub(cpu_usage) / held_back
         } else {
             amount_of(&key, &self.budget).saturating_sub(judged_total) / held_back
         };
@@ -800,15 +843,20 @@ impl<'a> Interval<'a> {
         (floor_breach, envelope_breach)
     }
 
-    /// A resource's ladder timing: the mode's, with the critical hint deadline on
+    /// A resource's ladder timing: `mode`'s, with the critical hint deadline on
     /// the critical path (FR-063). Each recent reclaim episode doubles what a
     /// floor-breach step's reversal also waits (FR-013, FR-061).
-    fn resource_timing(&self, key: &ResourceKey, critical: bool) -> LadderTiming {
+    fn resource_timing(
+        &self,
+        key: &ResourceKey,
+        critical: bool,
+        mode: ContentionMode,
+    ) -> LadderTiming {
         let (config, now) = (self.config, self.now);
         let kind = key.kind();
         let mut timing = LadderTiming::new(
             &config.contention.thresholds(kind),
-            governing(config, kind),
+            mode,
             config.monitor.interval_ms,
         );
         if critical {
@@ -932,7 +980,7 @@ impl<'a> Interval<'a> {
             // (FR-014, FR-089). The envelope's pauses drain.
             let bound = frame.timing.pause_bound_ms;
             let mut rotated = BTreeSet::new();
-            let mut resumed_usage = 0u64;
+            let mut resumed: BTreeMap<String, u64> = BTreeMap::new();
             for victim in &victims {
                 if let Some(state) = self.prev.ladder.get(&(victim.id.clone(), key.clone()))
                     && state.step == YieldStep::Pause
@@ -940,18 +988,37 @@ impl<'a> Interval<'a> {
                     && now.saturating_sub(state.entered_at_ms) >= bound
                 {
                     rotated.insert(victim.id.clone());
-                    resumed_usage = resumed_usage.saturating_add(state.paused_usage.unwrap_or(0));
+                    resumed.insert(victim.id.clone(), state.paused_usage.unwrap_or(0));
                 }
             }
-            let target = self.cpu_running_target();
-            let over = |own: u64| own.saturating_sub(draining).saturating_sub(target);
-            // While own usage over its target waits its dwell, only the moved pauses are covered.
-            let fresh = if self.cpu_own_hold {
-                0
+            // Where a gentler job yields at its own mode's target, each mode's jobs yield for that
+            // mode's target, the gentlest first, as on a node of that mode (Principle II); otherwise
+            // one target holds every task. `needed` is measured against the gentlest.
+            let levels: Vec<(ContentionMode, u64)> = if self.cpu_yield.is_some() {
+                victims
+                    .iter()
+                    .map(|v| v.mode)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .map(|mode| (mode, self.cpu_target_for(mode)))
+                    .collect()
             } else {
-                needed.min(over(frame.own_usage))
+                vec![(ContentionMode::Aggressive, self.cpu_running_target())]
             };
-            let cover = resumed_usage.min(over(frame.own_usage.saturating_add(resumed_usage)));
+            let base = self.cpu_yield_target();
+            let mode_of: BTreeMap<String, ContentionMode> =
+                victims.iter().map(|v| (v.id.clone(), v.mode)).collect();
+            let over = |target: u64, own: u64| own.saturating_sub(draining).saturating_sub(target);
+            // While own usage over its target waits its dwell, only the moved pauses are covered.
+            let fresh = |target: u64| {
+                if self.cpu_own_hold {
+                    0
+                } else {
+                    needed
+                        .saturating_sub(target.saturating_sub(base))
+                        .min(over(target, frame.own_usage))
+                }
+            };
             // A pause already held covers what its task still shows; the others that can be paused
             // now are chosen for the rest, a task whose step changed within the dwell waiting.
             let dwell = frame.timing.dwell_ms;
@@ -964,11 +1031,6 @@ impl<'a> Interval<'a> {
                 })
                 .map(|v| v.id.clone())
                 .collect();
-            let held_usage: u64 = victims
-                .iter()
-                .filter(|v| held.contains(&v.id))
-                .map(|v| v.amount)
-                .sum();
             let candidates: Vec<(String, u64)> = victims
                 .iter()
                 .filter(|v| {
@@ -991,17 +1053,51 @@ impl<'a> Interval<'a> {
                 })
                 .map(|v| v.amount)
                 .collect();
-            let chosen = nearest(
-                &candidates,
-                fresh.saturating_sub(held_usage),
-                &BTreeSet::new(),
-            );
-            let covering = nearest(&candidates, cover, &chosen);
-            let covered: u64 = candidates
-                .iter()
-                .filter(|(id, _)| covering.contains(id))
-                .map(|(_, amount)| *amount)
-                .sum();
+            let sum_of = |set: &BTreeSet<String>| -> u64 {
+                candidates
+                    .iter()
+                    .filter(|(id, _)| set.contains(id))
+                    .map(|(_, amount)| *amount)
+                    .sum()
+            };
+            let mut chosen = BTreeSet::new();
+            let mut covering = BTreeSet::new();
+            let mut cover = 0u64;
+            for pass in [false, true] {
+                for (level, target) in &levels {
+                    let within = |id: &String| mode_of[id] <= *level;
+                    let at: Vec<(String, u64)> = candidates
+                        .iter()
+                        .filter(|(id, _)| within(id))
+                        .cloned()
+                        .collect();
+                    if pass {
+                        let resumed_at: u64 = resumed
+                            .iter()
+                            .filter(|(id, _)| within(id))
+                            .map(|(_, usage)| *usage)
+                            .sum();
+                        let cover_at = resumed_at
+                            .min(over(*target, frame.own_usage.saturating_add(resumed_at)));
+                        let taken: BTreeSet<String> = chosen.union(&covering).cloned().collect();
+                        let more = nearest(&at, cover_at.saturating_sub(sum_of(&covering)), &taken);
+                        covering.extend(more);
+                        cover = cover.max(cover_at);
+                    } else {
+                        let held_at: u64 = victims
+                            .iter()
+                            .filter(|v| held.contains(&v.id) && within(&v.id))
+                            .map(|v| v.amount)
+                            .sum();
+                        let need = fresh(*target)
+                            .saturating_sub(held_at)
+                            .saturating_sub(sum_of(&chosen));
+                        let more = nearest(&at, need, &chosen);
+                        chosen.extend(more);
+                    }
+                }
+            }
+            let covered = sum_of(&covering);
             let moved_cause = rotated
                 .iter()
                 .next()
@@ -1482,7 +1578,9 @@ impl<'a> Interval<'a> {
             .and_then(|a| self.ceiling(key, a))
             .filter(|_| !pending_pass);
         let own_excess = limit.map_or(0, |limit| (victim.amount + kept).saturating_sub(limit));
-        if own_excess > 0 {
+        // A gentler job's CPU yield beside a node in Performance or Aggressive holds no admission
+        // there, which is as plain Linux would start work (006 FR-007a).
+        if own_excess > 0 && !(kind == ResourceKind::Cpu && self.cpu_yield.is_some()) {
             note_excess(&mut self.over_target, key, own_excess);
         }
         // CPU takes no rate cap, so running CPU work is held back by whole tasks (FR-089): a job
@@ -1522,7 +1620,7 @@ impl<'a> Interval<'a> {
         // while own work is not below its target by the contention floor (FR-013, FR-089).
         if whole
             && !contended
-            && let Some(held) = state.filter(|s| self.holds_own_pause(s, frame))
+            && let Some(held) = state.filter(|s| self.holds_own_pause(s, frame, victim.mode))
         {
             self.next
                 .ladder
@@ -1711,9 +1809,9 @@ impl<'a> Interval<'a> {
 
     /// Hysteresis for `own_over_target` pauses (FR-013, FR-089): while own work is not below its
     /// target by the contention floor or half the paused task, a held pause holds, so own work
-    /// stays at its target and does not pause and resume a task by turns. At its bound the pause
-    /// moves as any does.
-    fn holds_own_pause(&self, state: &StepState, frame: &Frame) -> bool {
+    /// stays at its target, the job's own mode's where a gentler job yields at it, and does not
+    /// pause and resume a task by turns. At its bound the pause moves as any does.
+    fn holds_own_pause(&self, state: &StepState, frame: &Frame, mode: ContentionMode) -> bool {
         let floor = (self.cpu_capacity.saturating_mul(u64::from(
             self.config
                 .contention
@@ -1726,7 +1824,7 @@ impl<'a> Interval<'a> {
         let half = state.paused_usage.unwrap_or(0) / 2;
         state.step == YieldStep::Pause
             && state.cause == YieldCause::OwnOverTarget
-            && frame.own_usage.saturating_add(floor.max(half)) > self.cpu_running_target()
+            && frame.own_usage.saturating_add(floor.max(half)) > self.cpu_target_for(mode)
     }
 
     /// Steps of allocations that are no longer candidates hold or reverse.
@@ -1838,18 +1936,51 @@ impl<'a> Interval<'a> {
         }
         let share = held / running.len() as u64;
         // Performance and Aggressive take no GPU compute step for others; jobs in Yield First
-        // and Neutral are still held to their own mode's share (FR-016, FR-022).
-        let excess = if governing(config, ResourceKind::GpuCompute) >= ContentionMode::Performance {
-            0
-        } else {
-            held.saturating_sub(budget.share)
+        // and Neutral are still held to their own mode's share (FR-016, FR-022). A job's mode
+        // decides how it gives back (Principle II): beside them, a gentler running job yields for
+        // its own mode's share of the device, as on a node of that mode.
+        let node = governing(config, ResourceKind::GpuCompute);
+        let gentle = running
+            .iter()
+            .map(|a| self.allocation_modes[&a.id][&ResourceKind::GpuCompute])
+            .min()
+            .filter(|mode| {
+                *mode < ContentionMode::Performance && node >= ContentionMode::Performance
+            });
+        let share_of =
+            |mode: ContentionMode| budget.targets.get(&mode).copied().unwrap_or(budget.share);
+        let excess = match gentle {
+            Some(mode) => held.saturating_sub(share_of(mode)),
+            None if node < ContentionMode::Performance => held.saturating_sub(budget.share),
+            None => 0,
         };
-        if excess > 0 {
+        // Each gentler mode's jobs yield only what their own mode's share needs beyond the
+        // gentlest's: how much less that is.
+        let level_gaps: BTreeMap<ContentionMode, u64> = gentle.map_or_else(BTreeMap::new, |_| {
+            running
+                .iter()
+                .map(|a| self.allocation_modes[&a.id][&ResourceKind::GpuCompute])
+                .filter(|mode| *mode < ContentionMode::Performance)
+                .map(|mode| {
+                    (
+                        mode,
+                        excess.saturating_sub(held.saturating_sub(share_of(mode))),
+                    )
+                })
+                .collect()
+        });
+        // Admission beside Performance and Aggressive is as plain Linux would start work, so a
+        // gentler job's yield holds none of it (006 FR-007a).
+        if excess > 0 && gentle.is_none() {
             note_excess(&mut self.over_target, &key, excess);
+        }
+        if let (Some(mode), ResourceKey::GpuCompute(uuid)) = (gentle, &key) {
+            self.gpu_yield.insert(uuid.clone(), mode);
         }
         // While calm, a held cap rises toward its usage plus its part of
         // what the mode allows beyond own usage.
-        let spare_share = budget.share.saturating_sub(held) / running.len() as u64;
+        let spare_share =
+            gentle.map_or(budget.share, share_of).saturating_sub(held) / running.len() as u64;
         if unknown {
             let since = prev.unknown_since.get(&key).copied().unwrap_or(now);
             self.next.unknown_since.insert(key.clone(), since);
@@ -1863,6 +1994,7 @@ impl<'a> Interval<'a> {
             running,
             share,
             excess,
+            level_gaps,
             spare_share,
             external: budget.external,
             measurement_known,
@@ -1980,7 +2112,7 @@ impl<'a> Interval<'a> {
                 .then(|| budget.targets.get(&victim.mode).copied())
                 .flatten();
             let own_excess = limit.map_or(0, |limit| frame.share.saturating_sub(limit));
-            if own_excess > 0 {
+            if own_excess > 0 && frame.level_gaps.is_empty() {
                 note_excess(&mut self.over_target, key, own_excess);
             }
             // A running task is paused only while the others keep at least the target, and for
@@ -1997,10 +2129,13 @@ impl<'a> Interval<'a> {
                 }
                 _ => own_now.saturating_sub(part),
             };
+            // A job gentler than the node yields only as far as its own mode's share needs.
+            let gap = frame.level_gaps.get(&victim.mode).copied().unwrap_or(0);
+            let (asked, kept) = (remaining.saturating_sub(gap), target.saturating_add(gap));
             let excess = if held {
                 0
-            } else if remaining > 0 && left >= target {
-                remaining.max(own_excess)
+            } else if asked > 0 && left >= kept {
+                asked.max(own_excess)
             } else {
                 own_excess
             };
@@ -2415,6 +2550,9 @@ struct ComputeFrame<'a> {
     /// Each running job's part of what own work holds on the device.
     share: u64,
     excess: u64,
+    /// Where gentler jobs yield beside a node in Performance or Aggressive, by mode: how much
+    /// less than `excess` that mode's share needs. Empty otherwise (Principle II).
+    level_gaps: BTreeMap<ContentionMode, u64>,
     spare_share: u64,
     external: u64,
     measurement_known: bool,
