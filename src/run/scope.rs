@@ -944,7 +944,12 @@ impl Given {
         }
         Ok(Self {
             modes: parse_modes(&flags.contention_modes)?,
-            gpu_vram_mib: parse_gpus(&flags.gpu_vram_mib)?,
+            // With `--gpu`, the memory is a bare MiB for the device run picks, which run checks.
+            gpu_vram_mib: if flags.gpu.is_some() {
+                None
+            } else {
+                parse_gpus(&flags.gpu_vram_mib)?
+            },
             env: parse_env(&flags.env)?,
         })
     }
@@ -1099,12 +1104,19 @@ pub fn resolve_flags(flags: &Flags, place: &Place) -> Result<Resolved> {
         None,
         BTreeMap::new(),
     );
-    let shown = if gpus.is_empty() {
+    let picked = flags.gpu.is_some() && !flags.gpu_vram_mib.is_empty();
+    let shown = if picked {
+        flags.gpu_vram_mib.join(", ")
+    } else if gpus.is_empty() {
         "none".to_owned()
     } else {
         gpu_items(&gpus).join(", ")
     };
-    sources.push(origin.row("gpu_vram_mib", shown, json!(gpus)));
+    sources.push(if picked {
+        Origin::Flag.row("gpu_vram_mib", shown, json!(flags.gpu_vram_mib))
+    } else {
+        origin.row("gpu_vram_mib", shown, json!(gpus))
+    });
 
     default_none("env")?;
     let mut env: BTreeMap<String, (Option<String>, Origin)> = BTreeMap::new();
@@ -1251,7 +1263,11 @@ pub fn resolve_flags(flags: &Flags, place: &Place) -> Result<Resolved> {
         ram_mib,
         allocation_class,
         max_attempts,
-        gpu_vram_mib: gpu_items(&gpus),
+        gpu_vram_mib: if picked {
+            flags.gpu_vram_mib.clone()
+        } else {
+            gpu_items(&gpus)
+        },
         env: env
             .into_iter()
             .map(|(name, (value, _))| match value {
