@@ -815,9 +815,15 @@ pub fn ps(json: bool) -> Result<i32> {
 
 /// `cedegrid logs <run> [-f]`.
 #[cfg(unix)]
-pub fn logs(run_id: &str, follow_on: bool) -> Result<i32> {
+pub fn logs(run_id: &str, follow_on: bool, json: bool) -> Result<i32> {
     use std::io::Write;
-    let socket = agent_socket()?.context("no agent of this user is running")?;
+    let socket = match agent_socket()?.context("no agent of this user is running") {
+        Ok(socket) => socket,
+        Err(error) => return Ok(refuse("ERR_CEDEGRID_LOGS", &error, json)),
+    };
+    if json {
+        return logs_json(&socket, run_id, follow_on);
+    }
     if follow_on {
         follow(&socket, run_id, false)?;
         return Ok(0);
@@ -833,6 +839,78 @@ pub fn logs(run_id: &str, follow_on: bool) -> Result<i32> {
             return Ok(0);
         }
         cursor = next;
+    }
+}
+
+/// Says why a command was refused, as one line or the error object, and gives exit code 3.
+#[cfg(unix)]
+fn refuse(code: &str, error: &anyhow::Error, json: bool) -> i32 {
+    if json {
+        eprintln!(
+            "{}",
+            serde_json::json!({"error": {"code": code, "message": format!("{error:#}")}})
+        );
+    } else {
+        eprintln!("cedegrid: {error:#}");
+    }
+    3
+}
+
+/// `logs --json`: one object with all the output so far, or with `-f` one object per line as
+/// output comes, `{"run_id", "stream", "data"}`, and a last one with how the run ended
+/// (contracts/cli.md).
+#[cfg(unix)]
+fn logs_json(socket: &Path, run_id: &str, follow_on: bool) -> Result<i32> {
+    let mut cursor = LogCursor::default();
+    let (mut stdout, mut stderr, mut lost) = (String::new(), String::new(), false);
+    let mut run_id = run_id.to_owned();
+    loop {
+        let reply = ask(socket, &cursor.request(&run_id))?;
+        if let Some(whole) = reply["run_id"].as_str() {
+            run_id = whole.to_owned();
+        }
+        lost |= ["stdout_lost", "stderr_lost"]
+            .iter()
+            .any(|key| reply[*key].as_bool() == Some(true));
+        for (stream, text) in [("stdout", &reply["stdout"]), ("stderr", &reply["stderr"])] {
+            let text = text.as_str().unwrap_or_default();
+            if text.is_empty() {
+                continue;
+            }
+            if follow_on {
+                println!(
+                    "{}",
+                    serde_json::json!({"run_id": run_id, "stream": stream, "data": text})
+                );
+            } else if stream == "stdout" {
+                stdout.push_str(text);
+            } else {
+                stderr.push_str(text);
+            }
+        }
+        let next = cursor.advanced(&reply);
+        let drained = next == cursor;
+        cursor = next;
+        let ended = reply["ended"].as_bool().unwrap_or(false);
+        if drained && (!follow_on || ended) {
+            let mut last = serde_json::json!({
+                "run_id": run_id,
+                "state": reply["state"],
+                "exit_code": reply["exit_code"],
+                "signal": reply["signal"],
+                "ended": ended,
+                "lost": lost,
+            });
+            if !follow_on {
+                last["stdout"] = stdout.into();
+                last["stderr"] = stderr.into();
+            }
+            println!("{last}");
+            return Ok(0);
+        }
+        if drained {
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 }
 
@@ -891,13 +969,25 @@ fn note_lost(run_id: &str, reply: &serde_json::Value) {
 /// `cedegrid stop <run> [--force]`: drains, then ends the run after the drain timeout;
 /// `--force` ends it at once.
 #[cfg(unix)]
-pub fn stop(run_id: &str, force: bool) -> Result<i32> {
-    let socket = agent_socket()?.context("no agent of this user is running")?;
-    ask(
-        &socket,
-        &serde_json::json!({"op": "stop", "run_id": run_id, "force": force}),
-    )?;
-    if force {
+pub fn stop(run_id: &str, force: bool, json: bool) -> Result<i32> {
+    let reply = match agent_socket()?
+        .context("no agent of this user is running")
+        .and_then(|socket| {
+            ask(
+                &socket,
+                &serde_json::json!({"op": "stop", "run_id": run_id, "force": force}),
+            )
+        }) {
+        Ok(reply) => reply,
+        // A run this agent does not hold, or no agent: refused (contracts/cli.md).
+        Err(error) => return Ok(refuse("ERR_CEDEGRID_STOP_REFUSED", &error, json)),
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"run_id": reply["run_id"], "state": reply["state"], "force": force})
+        );
+    } else if force {
         eprintln!("cedegrid: ending run {run_id} now");
     } else {
         eprintln!("cedegrid: stopping run {run_id}");

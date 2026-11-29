@@ -224,6 +224,9 @@ enum Command {
         run: String,
         #[arg(short = 'f', long)]
         follow: bool,
+        /// Print one JSON object, or with -f one per line.
+        #[arg(long)]
+        json: bool,
     },
     /// Stop one of this user's runs: drain it, then end it after the drain timeout.
     Stop {
@@ -231,6 +234,9 @@ enum Command {
         /// End it at once, without the drain.
         #[arg(long)]
         force: bool,
+        /// Print the reply as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Show host resources, your runs and the reason for each step, as your local agent reports
     /// them each monitor interval.
@@ -407,8 +413,12 @@ fn main() -> Result<()> {
             unreachable!()
         }
         Command::Ps { json } => std::process::exit(cedegrid::run::ps(*json)?),
-        Command::Logs { run, follow } => std::process::exit(cedegrid::run::logs(run, *follow)?),
-        Command::Stop { run, force } => std::process::exit(cedegrid::run::stop(run, *force)?),
+        Command::Logs { run, follow, json } => {
+            std::process::exit(cedegrid::run::logs(run, *follow, *json)?)
+        }
+        Command::Stop { run, force, json } => {
+            std::process::exit(cedegrid::run::stop(run, *force, *json)?)
+        }
         // `top` only reads what this user's agent reports.
         Command::Top(args) => std::process::exit(cedegrid::top::main(args)),
         _ => {}
