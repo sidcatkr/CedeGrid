@@ -29,12 +29,14 @@
 | `{"op":"logs","run_id","stdout_offset","stderr_offset","stdout_file"?,"stderr_file"?}` | `{"run_id","state","exit_code","signal","ended","stdout","stderr","stdout_offset","stderr_offset","stdout_file","stderr_file","stdout_lost","stderr_lost"}`: at most 64 KiB of each stream past its position, and the position to ask from next. A stream's files rotate (`logs.max_bytes`, `logs.keep`): a position is a kept file, named by its inode in `*_file`, and the offset in it. A read goes on through newer files in order; `*_lost` is true when rotation removed that file before it was read, and the read starts at the oldest kept file. A request sends `*_file` only as an earlier reply gave it. Without it, offset 0 starts at the oldest kept file, and another offset is in the current file; if the current file is shorter, the rest of `.1` comes first. `logs -f` and the `run` viewer ask again until `ended` and nothing new comes. |
 | `{"op":"stop","run_id","force":bool}` | `{"run_id","state":"draining"}`; `run_id` may be a unique prefix, with or without `run-`, as for `logs`. |
 | `{"op":"top"}` | `{"interval_ms","observed_at_unix_ms","control_level","control_reason","host","runs","reasons"}`: `host` holds `cpu_capacity_millicores`, `cpu_busy_millicores`, `ram_total_mib`, `ram_available_mib` and `gpus` (`uuid`, `memory_total_mib`, `memory_used_mib`, `utilization_percent`); `runs` as for `ps`; `reasons` the decision's `{code,text}`. `observed_at_unix_ms` and `host` are null before the agent's first interval. `top --follow` asks again each `interval_ms`. |
-| `{"op":"explain","task":{…}}` | effective values with sources |
 
 The `task` of a `run` request carries `core_lever: true`: the run gives CPU back by the cores it
 may use instead of by pauses (FR-043). Only a local agent on Linux at the Tracked level honors
 it, with the cores it may use, those nearest the run's GPUs first; a cluster agent ignores it,
 so SDK and cluster tasks keep pauses.
+
+`run --explain` works out the effective values on the client (`run::scope`), so the agent has
+no `explain` request.
 
 Requests for a run owned by another user cannot occur (the peer check refuses the connection),
 and a run ID is resolved only within this agent's state.
