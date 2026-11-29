@@ -365,7 +365,10 @@ fn main() -> Result<()> {
     {
         return cedegrid::system_mode::hold_unit(cedegrid::broker::units::UnitKind::Idle);
     }
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => exit_parse_error(error),
+    };
     #[cfg(windows)]
     ensure!(
         matches!(
@@ -1237,4 +1240,42 @@ async fn remote(deployment: &Path, request: cedegrid::protocol::Request) -> Resu
         .request(&request)
         .await?,
     )
+}
+
+/// A command line clap refuses. For `run`, a refused flag exits 3 as its contract says, with
+/// the error object under `--json` (003 contracts/cli.md); everything else exits as clap does.
+fn exit_parse_error(error: clap::Error) -> ! {
+    use clap::error::ErrorKind;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let before_command: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .take_while(|arg| *arg != "--")
+        .collect();
+    let subcommand = before_command.iter().find(|arg| !arg.starts_with('-'));
+    let informational = matches!(
+        error.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    );
+    if informational || subcommand != Some(&"run") {
+        error.exit();
+    }
+    let detail = error
+        .to_string()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches("error: ")
+        .to_owned();
+    if before_command.contains(&"--json") {
+        eprintln!(
+            "{}",
+            serde_json::json!({"error": {"code": "ERR_CEDEGRID_RUN_REFUSED", "message": detail}})
+        );
+    } else {
+        eprintln!("cedegrid: {detail}");
+    }
+    std::process::exit(3);
 }

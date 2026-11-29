@@ -1617,6 +1617,8 @@ pub(super) fn supervise(
             server.leader_directory = Some(drain.path.clone());
         }
         let mut gated_request = request.clone();
+        // Values that no file holds go to the gate through its pipe only (003 FR-009).
+        gated_request.env.extend(control.launch_env());
         if request.env.contains_key("CEDEGRID_OUTPUT_DIR") {
             gated_request
                 .env

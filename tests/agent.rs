@@ -182,6 +182,7 @@ fn spec(dir: &Path, class: AllocationClass, argv: Vec<String>) -> SupervisorSpec
         launched_at_unix_ms: None,
         cpu_placement: None,
         sched_idle: false,
+        env_on_pipe: false,
     }
 }
 fn start(spec: &SupervisorSpec) -> (Owned, ChildStdin, mpsc::Receiver<serde_json::Value>) {

@@ -475,6 +475,11 @@ pub trait SupervisorControl {
     fn report(&mut self, _report: SupervisorReport) -> Result<()> {
         Ok(())
     }
+    /// Environment values the gate's request gets in memory only, never from a file: a local
+    /// run's own (003 FR-009).
+    fn launch_env(&self) -> std::collections::BTreeMap<String, String> {
+        std::collections::BTreeMap::new()
+    }
     /// A descriptor that turns readable when a control line arrives, so the supervisor
     /// can wait for its next deadline; without one it polls every pass.
     #[cfg(unix)]

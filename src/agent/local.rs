@@ -45,6 +45,8 @@ pub struct LocalCoordinator {
     seen: Mutex<Seen>,
     /// The control level, detected once: detection asks the user's service manager.
     level: std::sync::OnceLock<crate::control_level::Detected>,
+    /// The agent's monitor interval, which `top --follow` asks again at.
+    pub interval_ms: u64,
 }
 
 /// The agent's last interval as `ps` and `top` show it (contracts/local-agent.md).
@@ -56,6 +58,9 @@ struct Seen {
     runs: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
     reasons: Vec<crate::model::ReasonCode>,
 }
+
+/// A whole run ID's length: `run-` and 32 hex digits.
+const RUN_ID_LEN: usize = 36;
 
 /// How a run looks to its user (003 data model): its state and, once it ended, how.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -126,6 +131,7 @@ impl LocalCoordinator {
             forced: Mutex::default(),
             seen: Mutex::default(),
             level: std::sync::OnceLock::new(),
+            interval_ms: crate::config::MonitorConfig::default().interval_ms,
         })
     }
 
@@ -345,6 +351,30 @@ impl LocalCoordinator {
             .collect()
     }
 
+    /// The run a user names by its ID or a unique prefix of it, with or without `run-`.
+    pub fn resolve_run(&self, given: &str) -> Result<String> {
+        // A whole ID, as the viewer sends many times a second, needs no lookup.
+        if given.len() == RUN_ID_LEN && given.starts_with("run-") {
+            return Ok(given.to_owned());
+        }
+        let wanted = if given.starts_with("run-") {
+            given.to_owned()
+        } else {
+            format!("run-{given}")
+        };
+        let matches: Vec<String> = self
+            .runs()?
+            .into_iter()
+            .map(|run| run.run_id)
+            .filter(|id| id.starts_with(&wanted))
+            .collect();
+        match matches.as_slice() {
+            [one] => Ok(one.clone()),
+            [] => bail!("no run {given}"),
+            _ => bail!("{given} names {} runs; give more of the ID", matches.len()),
+        }
+    }
+
     /// The `top` reply (contracts/local-agent.md).
     pub fn top(&self) -> Result<serde_json::Value> {
         let runs = self.detailed_runs()?;
@@ -354,6 +384,7 @@ impl LocalCoordinator {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(serde_json::json!({
+            "interval_ms": self.interval_ms,
             "observed_at_unix_ms": seen.observed_at_unix_ms,
             "control_level": level.level,
             "control_reason": level.reason,
@@ -529,12 +560,14 @@ pub async fn run_local(
             .context("the socket path has no directory")?,
     )?;
     super::private_dir(&config.state_dir)?;
-    let local = std::sync::Arc::new(LocalCoordinator::open(
+    let mut local = LocalCoordinator::open(
         &config.state_dir,
         config.storage_profile,
         &config.node_id,
         u32::try_from(max_workers)?,
-    )?);
+    )?;
+    local.interval_ms = config.monitor.interval_ms;
+    let local = std::sync::Arc::new(local);
     // A socket left by an agent that ended answers no connection; a live one means another
     // agent of this user already serves, and the state lock below would refuse this one.
     if socket.exists() && std::os::unix::net::UnixStream::connect(&socket).is_err() {
@@ -765,12 +798,18 @@ pub fn answer(local: &LocalCoordinator, request: LocalRequest) -> serde_json::Va
             run_id,
             stdout_offset,
             stderr_offset,
-        } => match local.logs(&run_id, stdout_offset, stderr_offset) {
+        } => match local
+            .resolve_run(&run_id)
+            .and_then(|run_id| local.logs(&run_id, stdout_offset, stderr_offset))
+        {
             Ok(reply) => reply,
             Err(error) => refusal("ERR_CEDEGRID_LOGS", format!("{error:#}")),
         },
-        LocalRequest::Stop { run_id, force } => match local.stop(&run_id, force) {
-            Ok(()) => serde_json::json!({ "run_id": run_id, "state": "draining" }),
+        LocalRequest::Stop { run_id, force } => match local
+            .resolve_run(&run_id)
+            .and_then(|run_id| local.stop(&run_id, force).map(|()| run_id))
+        {
+            Ok(run_id) => serde_json::json!({ "run_id": run_id, "state": "draining" }),
             Err(error) => refusal("ERR_CEDEGRID_STOP_REFUSED", format!("{error:#}")),
         },
     }

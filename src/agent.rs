@@ -110,6 +110,10 @@ pub struct SupervisorSpec {
     /// The task starts in the idle scheduling class, decided once at launch (003 FR-046).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sched_idle: bool,
+    /// The run's environment values come as the first line on the supervisor's pipe, never in
+    /// this file (003 FR-009); the gate waits for them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub env_on_pipe: bool,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -244,6 +248,9 @@ enum Control {
     /// The user's forced stop (003 `stop --force`): TERM now, then KILL after the grace,
     /// without the drain wait, also for a run already draining.
     Terminate,
+    /// A local run's environment values, sent once before authorization and kept only in the
+    /// supervisor's memory: no file and no journal holds them (003 FR-009).
+    Env { values: BTreeMap<String, String> },
     /// The agent's latest GPU observation. Supervisors run no collector of
     /// their own; GPU launch rechecks use this (research R1).
     Observation {

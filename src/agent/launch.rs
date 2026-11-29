@@ -237,13 +237,27 @@ pub(super) async fn start_assignment(
         "guaranteed work on opportunistic node refused"
     );
     let mut assignment = assignment;
-    // A local run's environment values never reached the coordinator's state; they join the
-    // launch here (003 FR-009).
-    if let Transport::Local(local) = &client.transport
-        && let Some(env) = local.take_env(&assignment.request.task_id)
-    {
-        assignment.request.env.extend(env);
+    // A local run's environment values never reached the coordinator's state, and they reach
+    // no file here either: the supervisor gets them over its pipe (003 FR-009). The request
+    // keeps the names only. A run whose values this agent no longer holds, after a restart,
+    // is refused rather than started without them.
+    let run_env = match &client.transport {
+        Transport::Local(local) => local.take_env(&assignment.request.task_id),
+        Transport::Remote(_) => None,
     }
+    .map(|mut values| {
+        // The agent alone sets these: which GPUs the run may see, and its own variables. A
+        // run's values for them never pass, as when they were merged into the request.
+        values.retain(|name, _| name != "CUDA_VISIBLE_DEVICES" && !name.starts_with("CEDEGRID_"));
+        values
+    });
+    ensure!(
+        run_env.is_some()
+            || !matches!(client.transport, Transport::Local(_))
+            || !assignment.request.core_lever
+            || assignment.request.env.is_empty(),
+        "this run's environment values were lost when the agent restarted; start it again"
+    );
     ensure!(
         !assignment.request.assignment_id.is_empty()
             && assignment
@@ -400,6 +414,7 @@ pub(super) async fn start_assignment(
         launched_at_unix_ms: Some(super::reconcile::now_unix_ms()),
         cpu_placement,
         sched_idle: sched_idle(config, &assignment.request),
+        env_on_pipe: run_env.is_some(),
     };
     let path = output.join("supervisor-spec.json");
     client.write_lines_new(&[(&context_path, context), (&path, json_line(&spec)?)])?;
@@ -465,7 +480,14 @@ pub(super) async fn start_assignment(
             );
         }
     });
-    let input = Some(child.stdin.take().context("supervisor input absent")?);
+    let mut input = child.stdin.take().context("supervisor input absent")?;
+    if let Some(values) = run_env {
+        // The first line, before any authorization.
+        let mut line = serde_json::to_vec(&Control::Env { values })?;
+        line.push(b'\n');
+        input.write_all(&line)?;
+    }
+    let input = Some(input);
     let stdout = child.stdout.take().context("supervisor output absent")?;
     let (tx, events) = mpsc::channel();
     let events_thread = std::thread::spawn(move || {

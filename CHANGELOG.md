@@ -19,6 +19,23 @@
   admission, and the node's Yield First and Neutral jobs give what it needs as far as they can,
   so another user can get less than the node's mode promises (known limitation). Such tasks are
   placed only on agents that negotiated `contention/1`.
+- **Everyday commands.** `cedegrid run [flags] -- <command>` starts work through this user's
+  local agent, starting one when none runs, and shows its output live; it exits with the run's
+  exit code, or 128 plus the signal that ended it. The first Ctrl-C stops the run with its
+  drain, the second ends it at once, `-d` detaches. `cedegrid ps`, `cedegrid logs <run> [-f]`
+  and `cedegrid stop <run> [--force]` list, show and stop runs; a run counts as stopped only
+  once its release is confirmed. `run` takes one flag per task field, `--mode`, the 006 options
+  with their confirmations, `--threads auto` (OpenMP, MKL and OpenBLAS thread counts set to the
+  CPUs the run may use) and `--gpu N|auto`. A local agent exits after `local.idle_exit_s` (600)
+  with no runs. In System mode, the account's unit runs the local agent when no cluster
+  deployment is configured, so its runs get the System mode level.
+- **Core lever.** On Linux at the Tracked level, a `cedegrid run` is held on whole cores by
+  per-thread affinity, through verified threads only; a thread that set its own mask is left
+  alone and reported. SDK workers learn the grant through `granted_cores` and `granted_cpus` in
+  the target file (`on_granted_cores` in Python, `onGrantedCores` in TypeScript).
+- **Idle class for Yield First.** An opportunistic, CPU-only Yield First run at the Tracked
+  level whose contenders share its CPU cgroup starts in SCHED_IDLE, for its whole tree. The
+  class is kept until the run ends, so a mode raise needs a restart.
 - **Batch submit.** `Client.submit_batch(job_id, pool_id, tasks, priority=0)` (Python) and
   `client.submitBatch(jobId, poolId, tasks, { priority })` (TypeScript) send many tasks as one
   job in one request, so the agent gets the burst at once instead of one commit at a time. Both
@@ -128,6 +145,8 @@
 
 ### Changed
 
+- **No Windows build in 0.3.0.** Release 0.3.0 has no Windows file, CI job or gate; the
+  Windows client paths stay in the code but are not checked.
 - **Validation layout.** The application validation manifest generator is
   `tools/make_application_validation.py`, and validation bundles hold the application checkout
   under `source/application`. Repack an existing validation root, or rename its application

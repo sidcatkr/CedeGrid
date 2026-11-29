@@ -94,7 +94,19 @@ pub struct RunArgs {
 }
 
 /// Environment variables a run takes from this shell without being named, so it runs as the
-/// command would here (FR-016).
+/// command would here (FR-009).
+/// What the agent keeps of the starting shell's environment: what locates its own files and
+/// tools. Variables named `CEDEGRID_*` are kept too, for test and gate switches.
+const AGENT_KEEPS: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "PATH",
+    "TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+];
+
 const PASSED: &[&str] = &[
     "PATH",
     "HOME",
@@ -364,6 +376,15 @@ pub fn ensure_agent(executable: &Path) -> Result<PathBuf> {
         .append(true)
         .open(log_dir.join("agent.log"))?;
     let mut command = std::process::Command::new(executable);
+    // The agent outlives this shell and every run's processes inherit from it, so it keeps
+    // only what locates its own files; each run brings its environment itself (FR-009).
+    command.env_clear();
+    for (name, value) in std::env::vars_os() {
+        let name_text = name.to_string_lossy();
+        if AGENT_KEEPS.contains(&name_text.as_ref()) || name_text.starts_with("CEDEGRID_") {
+            command.env(&name, value);
+        }
+    }
     command
         .arg("--config")
         .arg(&config)
@@ -382,18 +403,24 @@ pub fn ensure_agent(executable: &Path) -> Result<PathBuf> {
     }
     let mut child = command.spawn().context("the local agent could not start")?;
     let end = Instant::now() + Duration::from_secs(3);
+    // An agent another `run` started at the same moment holds the lock and ends this one; its
+    // socket comes up within the same wait.
+    let mut ended = None;
     while Instant::now() < end {
-        if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+        if let Some(socket) = agent_socket()? {
             return Ok(socket);
         }
-        if let Some(status) = child.try_wait()? {
-            print_log_tail(&log_dir.join("agent.log"));
-            bail!(
-                "the local agent ended at start ({status}); see {}",
-                log_dir.join("agent.log").display()
-            );
+        if ended.is_none() {
+            ended = child.try_wait()?;
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+    if let Some(status) = ended {
+        print_log_tail(&log_dir.join("agent.log"));
+        bail!(
+            "the local agent ended at start ({status}); see {}",
+            log_dir.join("agent.log").display()
+        );
     }
     print_log_tail(&log_dir.join("agent.log"));
     bail!(
@@ -531,7 +558,7 @@ pub fn main(args: RunArgs) -> Result<i32> {
         return Ok(0);
     }
     // Follow the run's output until it ends (FR-015); Ctrl-C asks the run to stop.
-    let Some(last) = follow(&socket, &run_id, true)? else {
+    let Some(last) = follow_to(&socket, &run_id, true, args.json)? else {
         // The user pressed Ctrl-C twice: the shell's code for an interrupt.
         return Ok(130);
     };
@@ -590,6 +617,18 @@ pub fn follow(
     run_id: &str,
     stop_on_interrupt: bool,
 ) -> Result<Option<serde_json::Value>> {
+    follow_to(socket, run_id, stop_on_interrupt, false)
+}
+
+/// As `follow`; with `output_to_stderr`, the run's standard output goes to stderr too, so
+/// `run --json` keeps stdout for its one object (contracts/cli.md).
+#[cfg(unix)]
+pub fn follow_to(
+    socket: &Path,
+    run_id: &str,
+    stop_on_interrupt: bool,
+    output_to_stderr: bool,
+) -> Result<Option<serde_json::Value>> {
     use std::io::Write;
     use std::sync::atomic::Ordering;
     // SAFETY: the handler only increments an atomic, which is async-signal-safe.
@@ -600,6 +639,8 @@ pub fn follow(
         );
     }
     let (mut stdout_offset, mut stderr_offset) = (0u64, 0u64);
+    // A prefix the user gave becomes the whole ID with the first reply.
+    let mut run_id = run_id.to_owned();
     // How many presses the viewer has acted on.
     let mut handled = 0;
     loop {
@@ -630,9 +671,16 @@ pub fn follow(
             socket,
             &serde_json::json!({"op": "logs", "run_id": run_id, "stdout_offset": stdout_offset, "stderr_offset": stderr_offset}),
         )?;
+        if let Some(whole) = reply["run_id"].as_str() {
+            run_id = whole.to_owned();
+        }
         let out = reply["stdout"].as_str().unwrap_or_default();
         let err = reply["stderr"].as_str().unwrap_or_default();
-        if !out.is_empty() {
+        if !out.is_empty() && output_to_stderr {
+            let mut stderr = std::io::stderr().lock();
+            stderr.write_all(out.as_bytes())?;
+            stderr.flush()?;
+        } else if !out.is_empty() {
             let mut stdout = std::io::stdout().lock();
             stdout.write_all(out.as_bytes())?;
             stdout.flush()?;
@@ -708,8 +756,15 @@ pub fn ps(json: bool) -> Result<i32> {
                         )
                     },
                 );
+            // `run-` and 8 hex digits; `logs` and `stop` take any unique prefix.
+            let id: String = run["run_id"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(12)
+                .collect();
             vec![
-                run["run_id"].as_str().unwrap_or_default().to_owned(),
+                id,
                 run["state"].as_str().unwrap_or_default().to_owned(),
                 cpu,
                 ram,

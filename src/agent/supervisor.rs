@@ -19,6 +19,8 @@ struct PipeControl {
     authorized_at: Option<Instant>,
     remaining_ms: Option<u64>,
     agent_lost: bool,
+    /// A local run's environment values, from the agent's pipe (003 FR-009).
+    env: BTreeMap<String, String>,
 }
 
 /// Whether an observation taken at `observed_at` came after the gate prepared at
@@ -71,6 +73,7 @@ impl SupervisorControl for PipeControl {
                 | Control::Oom { .. }
                 | Control::Nice { .. }
                 | Control::Cores { .. }
+                | Control::Env { .. }
                 | Control::SaveProgress => {}
                 Control::Authorize {
                     lease,
@@ -129,6 +132,9 @@ impl SupervisorControl for PipeControl {
     }
     fn poll(&mut self) -> Result<Vec<SupervisorCommand>> {
         self.pending_commands()
+    }
+    fn launch_env(&self) -> BTreeMap<String, String> {
+        self.env.clone()
     }
     fn report(&mut self, report: supervision::SupervisorReport) -> Result<()> {
         let event = match report {
@@ -244,12 +250,34 @@ impl PipeControl {
         ensure!(piped || attached, "no agent receives supervisor events");
         Ok(())
     }
+    /// Reads the run's environment values, the agent's first line, before anything is
+    /// prepared; any other line first, or none in time, fails the launch closed (FR-009).
+    fn receive_env(&mut self, deadline: Instant) -> Result<()> {
+        loop {
+            match self
+                .rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(Incoming::Control(Control::Env { values })) => {
+                    self.env = values;
+                    return Ok(());
+                }
+                Ok(Incoming::Attached | Incoming::Detached) => {}
+                Ok(Incoming::Unknown(detail)) => unknown_control(&detail),
+                Ok(Incoming::Control(_)) => {
+                    bail!("the run's environment did not come first; nothing starts")
+                }
+                _ => bail!("the run's environment never came; nothing starts"),
+            }
+        }
+    }
     fn recv_until(&mut self, deadline: Instant) -> Result<Control> {
         loop {
             match self
                 .rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             {
+                Ok(Incoming::Control(Control::Env { values })) => self.env = values,
                 Ok(Incoming::Control(control)) => return Ok(control),
                 Ok(Incoming::Unknown(detail)) => unknown_control(&detail),
                 Ok(Incoming::Attached | Incoming::Detached) => {}
@@ -305,6 +333,8 @@ impl PipeControl {
                 Ok(Incoming::Control(Control::Terminate)) => {
                     commands.push(SupervisorCommand::Terminate)
                 }
+                // Values come before authorization; a later line changes nothing.
+                Ok(Incoming::Control(Control::Env { .. })) => {}
                 Ok(Incoming::Control(Control::Observation { snapshot })) => {
                     self.observation = Some((*snapshot, Instant::now()));
                 }
@@ -488,7 +518,11 @@ pub fn assignment_supervisor(spec_path: &Path) -> Result<()> {
         authorized_at: None,
         remaining_ms: None,
         agent_lost: false,
+        env: BTreeMap::new(),
     };
+    if spec.env_on_pipe {
+        control.receive_env(Instant::now() + Duration::from_secs(10))?;
+    }
     let options = SupervisorOptions {
         nice: spec.config.launch_nice(&spec.assignment.request),
         drain_timeout_ms: spec.config.lifecycle.drain_timeout_ms,
