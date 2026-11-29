@@ -1709,6 +1709,26 @@ impl AgentLoop<'_> {
         }
     }
 
+    /// Ends at once each run whose stop the user forced (003 `stop --force`): its supervisor
+    /// sends TERM now and KILL after the grace, through verified processes only.
+    fn force_stops(&mut self) {
+        let Transport::Local(local) = &self.client.transport else {
+            return;
+        };
+        let forced = local.take_forced();
+        if forced.is_empty() {
+            return;
+        }
+        for slot in self.slots.values_mut() {
+            if slot.exited || !forced.contains(&slot.assignment.request.task_id) {
+                continue;
+            }
+            slot.drain_sent_at.get_or_insert_with(Instant::now);
+            let sent = send(slot, &Control::Terminate);
+            note_drain_send(slot, sent);
+        }
+    }
+
     /// Sends each lever run's granted CPUs to its supervisor every interval, which holds every
     /// thread of the family on them and checks them again each time (003 FR-043, research R4).
     fn steer_cores(&mut self, decision: &crate::model::Decision) {
@@ -3263,6 +3283,7 @@ pub async fn run(
             state.cost.charge("records", mark);
             // Observation charges its own stages.
             state.find_levers();
+            state.force_stops();
             let (snapshot, allocations, mut decision) = state.observe(&records).await?;
             crate::supervision::launch_trace("decided", "-");
             state.steer_nice(&snapshot)?;

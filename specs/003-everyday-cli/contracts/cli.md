@@ -26,8 +26,12 @@ error object with code `ERR_CEDEGRID_ROOT`, and exit 3.
     rootless one (FR-040);
   - the one-line Tracked notice when the run is Tracked;
   - the output tail.
-- Exit codes: the job's exit code once it ends in the foreground; 0 after `-d`; 3 when refused
-  (`--require-containment`, invalid flags); 4 when the agent cannot start.
+- Exit codes: the job's exit code once it ends in the foreground, or 128 plus the signal that
+  ended it; 0 after `-d`; 3 when refused (`--require-containment`, invalid flags); 4 when the
+  agent cannot start; 130 when the user leaves the viewer.
+- Ctrl-C in the viewer: the first stops the run as `stop` does and shows it drain, the second
+  ends it at once as `stop --force` does, and the third leaves the viewer while the agent
+  finishes the stop.
 - `--explain`: prints each effective value with its source and exits without starting, unless
   combined with a run (`--explain --` prints, then runs).
 - `--json`: `{"run_id", "control_level", "control_reason", "effective": [...], "log"}`.

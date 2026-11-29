@@ -329,6 +329,20 @@ impl Lifecycle {
             self.tick(now_ms);
         }
     }
+    /// The user's forced stop: as `request_terminate`, and also for a run already draining,
+    /// whose remaining drain wait it ends. The deadlines then count from now, so TERM still
+    /// comes before KILL by the grace.
+    pub fn force_terminate(&mut self, now_ms: u64) {
+        match self.phase {
+            LifecyclePhase::Running => self.request_terminate(now_ms),
+            LifecyclePhase::Draining => {
+                self.terminate = true;
+                self.drain_at_ms = Some(now_ms);
+                self.tick(now_ms);
+            }
+            _ => {}
+        }
+    }
     fn drain_wait_ms(&self) -> u64 {
         if self.terminate { 0 } else { self.drain_ms }
     }
@@ -599,6 +613,8 @@ pub enum SupervisorCommand {
         remaining_ms: u64,
     },
     Drain,
+    /// The user's forced stop: TERM now and KILL after the grace, without the drain wait.
+    Terminate,
     AgentLost,
     /// Apply one step per resource; older sequences are ignored.
     Adjust {
@@ -882,6 +898,22 @@ mod tests {
         assert_eq!(state.termination_deadline_ms(), Some(10));
         assert_eq!(state.tick(29), LifecyclePhase::Terminating);
         assert_eq!(state.tick(30), LifecyclePhase::KillRequested);
+    }
+    /// `stop --force` on a draining run sends TERM at once and KILL after the grace.
+    #[test]
+    fn a_forced_stop_ends_the_drain_wait() {
+        let mut state = lifecycle(AllocationClass::Guaranteed);
+        state.request_drain(10);
+        assert_eq!(state.tick(25), LifecyclePhase::Draining);
+        state.force_terminate(25);
+        assert_eq!(state.phase, LifecyclePhase::Terminating);
+        assert_eq!(state.termination_deadline_ms(), Some(25));
+        assert_eq!(state.tick(44), LifecyclePhase::Terminating);
+        assert_eq!(state.tick(45), LifecyclePhase::KillRequested);
+        // On a running run it is the critical path's terminate.
+        let mut running = lifecycle(AllocationClass::Guaranteed);
+        running.force_terminate(10);
+        assert_eq!(running.phase, LifecyclePhase::Terminating);
     }
     #[test]
     fn loss_modes_have_different_guarantees() {

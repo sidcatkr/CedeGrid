@@ -231,6 +231,9 @@ enum Control {
     /// Hold every thread of the family on these CPUs, checked again each time it is sent
     /// (003 FR-043). An older supervisor reports the line and ignores it.
     Cores { cpus: Vec<u32> },
+    /// The user's forced stop (003 `stop --force`): TERM now, then KILL after the grace,
+    /// without the drain wait, also for a run already draining.
+    Terminate,
     /// The agent's latest GPU observation. Supervisors run no collector of
     /// their own; GPU launch rechecks use this (research R1).
     Observation {

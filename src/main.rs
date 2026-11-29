@@ -225,8 +225,13 @@ enum Command {
         #[arg(short = 'f', long)]
         follow: bool,
     },
-    /// Stop one of this user's runs.
-    Stop { run: String },
+    /// Stop one of this user's runs: drain it, then end it after the drain timeout.
+    Stop {
+        run: String,
+        /// End it at once, without the drain.
+        #[arg(long)]
+        force: bool,
+    },
     /// Start, stop or show your System mode units (needs cedegrid-system on the host).
     #[command(subcommand)]
     System(SystemCommand),
@@ -393,7 +398,7 @@ fn main() -> Result<()> {
         }
         Command::Ps { json } => std::process::exit(cedegrid::run::ps(*json)?),
         Command::Logs { run, follow } => std::process::exit(cedegrid::run::logs(run, *follow)?),
-        Command::Stop { run } => std::process::exit(cedegrid::run::stop(run)?),
+        Command::Stop { run, force } => std::process::exit(cedegrid::run::stop(run, *force)?),
         _ => {}
     }
     match &cli.command {

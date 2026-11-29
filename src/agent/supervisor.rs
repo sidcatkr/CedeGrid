@@ -43,7 +43,7 @@ impl SupervisorControl for PipeControl {
                     {
                         break *snapshot;
                     }
-                    Control::Drain { .. } => {
+                    Control::Drain { .. } | Control::Terminate => {
                         bail!("drain requested before authorization; gate stays blocked")
                     }
                     _ => {}
@@ -98,7 +98,7 @@ impl SupervisorControl for PipeControl {
                     );
                     return Ok(());
                 }
-                Control::Drain { .. } | Control::Renewal { .. } => {
+                Control::Drain { .. } | Control::Terminate | Control::Renewal { .. } => {
                     bail!("execution authorization absent; gate stays blocked")
                 }
             }
@@ -298,6 +298,9 @@ impl PipeControl {
                 }
                 Ok(Incoming::Control(Control::Drain { .. })) => {
                     commands.push(SupervisorCommand::Drain)
+                }
+                Ok(Incoming::Control(Control::Terminate)) => {
+                    commands.push(SupervisorCommand::Terminate)
                 }
                 Ok(Incoming::Control(Control::Observation { snapshot })) => {
                     self.observation = Some((*snapshot, Instant::now()));

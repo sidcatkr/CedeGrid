@@ -118,6 +118,7 @@ the run appears in `ps` within 5 s and finishes like a bare run.
   - no process outside the run is signaled (SC-006);
   - `logs --json` and `stop --json` print the contract shapes (FR-008).
 - [ ] T027 [US2] Implement `ps`, `logs` and `stop` in src/run.rs and their agent requests in src/agent/local.rs.
+  - *In part (2026-11-29):* `ps` with state and how each run ended, `logs [-f]`, `stop [--force]` (a `Terminate` line to the supervisor, which sends TERM at once and KILL after the grace, also ending a drain already under way). `ps` still lacks modes, control level, usage, step and flags.
 - [ ] T028 [P] [US2] Test first in tests/run_cli.rs: `top --json` has host resources, runs, steps and reason codes; `--follow` prints one snapshot per interval; `NO_COLOR` is honored.
 - [ ] T029 [US2] Implement src/top.rs with ratatui and a style module shared with the setup interface.
 

@@ -643,6 +643,7 @@ fn apply_control_commands(
                 }
             }
             SupervisorCommand::Drain => lifecycle.request_drain(elapsed),
+            SupervisorCommand::Terminate => lifecycle.force_terminate(elapsed),
             SupervisorCommand::AgentLost => lifecycle.agent_failed(elapsed),
             command @ (SupervisorCommand::Adjust { .. }
             | SupervisorCommand::Query

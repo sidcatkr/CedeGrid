@@ -39,6 +39,8 @@ pub struct LocalCoordinator {
     waiting: AtomicUsize,
     /// Runs the user asked to stop since this agent started, shown as draining until they end.
     stopping: Mutex<std::collections::BTreeSet<String>>,
+    /// Runs whose stop the user forced, not yet passed to their supervisors.
+    forced: Mutex<std::collections::BTreeSet<String>>,
 }
 
 /// How a run looks to its user (003 data model): its state and, once it ended, how.
@@ -104,6 +106,7 @@ impl LocalCoordinator {
             work,
             waiting: AtomicUsize::new(0),
             stopping: Mutex::default(),
+            forced: Mutex::default(),
         })
     }
 
@@ -238,7 +241,8 @@ impl LocalCoordinator {
     }
 
     /// Asks the coordinator to stop a run: it drains, then ends after the drain timeout.
-    pub fn stop(&self, run_id: &str) -> Result<()> {
+    /// With `force`, the run's supervisor also ends it at once, without the drain wait.
+    pub fn stop(&self, run_id: &str, force: bool) -> Result<()> {
         match self.operator_request(Request::Cancel {
             job_id: run_id.to_owned(),
         })? {
@@ -248,9 +252,25 @@ impl LocalCoordinator {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .insert(run_id.to_owned());
+                if force {
+                    self.forced
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(run_id.to_owned());
+                }
                 Ok(())
             }
         }
+    }
+
+    /// The runs whose stop the user forced since the last call.
+    pub(super) fn take_forced(&self) -> std::collections::BTreeSet<String> {
+        std::mem::take(
+            &mut *self
+                .forced
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 
     /// The run's state from the coordinator's record and the supervisor's outcome. A run counts
@@ -475,6 +495,9 @@ pub enum LocalRequest {
     Ps,
     Stop {
         run_id: String,
+        /// Skip the drain (`stop --force`).
+        #[serde(default)]
+        force: bool,
     },
     /// A run's captured output from the given byte offsets, and whether it has ended.
     Logs {
@@ -563,7 +586,7 @@ pub fn answer(local: &LocalCoordinator, request: LocalRequest) -> serde_json::Va
             Ok(reply) => reply,
             Err(error) => refusal("ERR_CEDEGRID_LOGS", format!("{error:#}")),
         },
-        LocalRequest::Stop { run_id } => match local.stop(&run_id) {
+        LocalRequest::Stop { run_id, force } => match local.stop(&run_id, force) {
             Ok(()) => serde_json::json!({ "run_id": run_id, "state": "draining" }),
             Err(error) => refusal("ERR_CEDEGRID_STOP_REFUSED", format!("{error:#}")),
         },

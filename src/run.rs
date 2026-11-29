@@ -406,8 +406,8 @@ extern "C" fn interrupted(_: libc::c_int) {
 
 /// Prints a run's output as it comes until the run ends, and returns the agent's last reply,
 /// or None when the user left the viewer first. With `stop_on_interrupt`, the first Ctrl-C asks
-/// the agent to stop the run and the viewer shows it drain; a second one leaves the viewer
-/// while the agent finishes the stop. Otherwise Ctrl-C leaves the run running.
+/// the agent to stop the run and the viewer shows it drain, a second one forces the stop, and a
+/// third leaves the viewer while the agent finishes it. Otherwise Ctrl-C leaves the run running.
 #[cfg(unix)]
 pub fn follow(
     socket: &Path,
@@ -424,20 +424,31 @@ pub fn follow(
         );
     }
     let (mut stdout_offset, mut stderr_offset) = (0u64, 0u64);
-    let mut stopped = false;
+    // How many presses the viewer has acted on.
+    let mut handled = 0;
     loop {
         let presses = INTERRUPTS.load(Ordering::SeqCst);
         if presses > 0 && !stop_on_interrupt {
             return Ok(None);
         }
-        if presses > 1 {
-            eprintln!("cedegrid: left the viewer; the agent ends run {run_id} after its drain");
+        if presses > 2 {
+            eprintln!("cedegrid: left the viewer; the agent still ends run {run_id}");
             return Ok(None);
         }
-        if presses == 1 && !stopped {
-            ask(socket, &serde_json::json!({"op": "stop", "run_id": run_id}))?;
-            eprintln!("cedegrid: stopping run {run_id}; press Ctrl-C again to leave the viewer");
-            stopped = true;
+        if presses > handled {
+            let force = presses > 1;
+            ask(
+                socket,
+                &serde_json::json!({"op": "stop", "run_id": run_id, "force": force}),
+            )?;
+            if force {
+                eprintln!(
+                    "cedegrid: ending run {run_id} now; press Ctrl-C again to leave the viewer"
+                );
+            } else {
+                eprintln!("cedegrid: stopping run {run_id}; press Ctrl-C again to end it now");
+            }
+            handled = presses;
         }
         let reply = ask(
             socket,
@@ -532,15 +543,20 @@ pub fn logs(run_id: &str, follow_on: bool) -> Result<i32> {
     }
 }
 
-/// `cedegrid stop <run>`.
+/// `cedegrid stop <run> [--force]`: drains, then ends the run after the drain timeout;
+/// `--force` ends it at once.
 #[cfg(unix)]
-pub fn stop(run_id: &str) -> Result<i32> {
+pub fn stop(run_id: &str, force: bool) -> Result<i32> {
     let socket = crate::agent::local::socket_path()?;
     ask(
         &socket,
-        &serde_json::json!({"op": "stop", "run_id": run_id}),
+        &serde_json::json!({"op": "stop", "run_id": run_id, "force": force}),
     )?;
-    eprintln!("cedegrid: stopping run {run_id}");
+    if force {
+        eprintln!("cedegrid: ending run {run_id} now");
+    } else {
+        eprintln!("cedegrid: stopping run {run_id}");
+    }
     Ok(0)
 }
 
