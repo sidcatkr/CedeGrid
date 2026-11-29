@@ -41,6 +41,21 @@ pub struct RunArgs {
     /// The most attempts the run may take.
     #[arg(long)]
     pub max_attempts: Option<u32>,
+    /// The mode for every resource, or RESOURCE=MODE for one; the node cap still applies.
+    #[arg(long = "mode", value_name = "[RESOURCE=]MODE")]
+    pub modes: Vec<String>,
+    /// Start beside protected first-comers at once (006); needs --confirm-admit-immediately.
+    #[arg(long)]
+    pub admit_immediately: bool,
+    /// The second confirmation for --admit-immediately.
+    #[arg(long)]
+    pub confirm_admit_immediately: bool,
+    /// Run unprotected (006); needs --confirm-unprotected and the host's allowance.
+    #[arg(long)]
+    pub unprotected: bool,
+    /// The second confirmation for --unprotected.
+    #[arg(long)]
+    pub confirm_unprotected: bool,
     /// Return at once instead of waiting for the run to end.
     #[arg(short = 'd', long)]
     pub detach: bool,
@@ -137,8 +152,71 @@ pub fn task(args: &RunArgs, cwd: &Path) -> Result<(LaunchRequest, BTreeMap<Strin
         "allow_fallback": true,
         // Where the agent has the lever, the run gives CPU back by cores, not pauses (FR-043).
         "core_lever": true,
+        "contention": contention(args)?,
     }))?;
     Ok((task, env))
+}
+
+/// The run's per-job modes and 006 options, as the SDKs send them: each option only with its
+/// confirmation, and the launching agent still checks the host's allowance for unprotected.
+fn contention(args: &RunArgs) -> Result<Option<crate::execution_model::JobContention>> {
+    use crate::contention::{ContentionMode, ResourceKind};
+    use crate::execution_model::{JobContention, RunGrant};
+    let name = |text: &str| serde_json::Value::from(text.replace('-', "_"));
+    let mut modes = BTreeMap::new();
+    for item in &args.modes {
+        let (kinds, mode) = match item.split_once('=') {
+            Some((kind, mode)) => {
+                let kind: ResourceKind = serde_json::from_value(name(kind)).map_err(|_| {
+                    anyhow::anyhow!(
+                        "--mode takes cpu, ram, gpu_compute or gpu_memory before '=', not {kind}"
+                    )
+                })?;
+                (vec![kind], mode)
+            }
+            None => (ResourceKind::ALL.to_vec(), item.as_str()),
+        };
+        let mode: ContentionMode = serde_json::from_value(name(mode)).map_err(|_| {
+            anyhow::anyhow!(
+                "--mode takes yield_first, neutral, performance or aggressive, not {mode}"
+            )
+        })?;
+        modes.extend(kinds.into_iter().map(|kind| (kind, mode)));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as u64;
+    let grant =
+        |wanted: bool, confirmed: bool, code: &str, flag: &str| -> Result<Option<RunGrant>> {
+            if !wanted {
+                return Ok(None);
+            }
+            ensure!(confirmed, "{code}: --{flag} is missing");
+            Ok(Some(RunGrant {
+                confirmed: true,
+                requested_unix_ms: now,
+            }))
+        };
+    let admit_immediately = grant(
+        args.admit_immediately,
+        args.confirm_admit_immediately,
+        "ERR_CEDEGRID_ADMIT_CONFIRMATION",
+        "confirm-admit-immediately",
+    )?;
+    let unprotected = grant(
+        args.unprotected,
+        args.confirm_unprotected,
+        "ERR_CEDEGRID_UNPROTECTED_CONFIRMATION",
+        "confirm-unprotected",
+    )?;
+    if modes.is_empty() && admit_immediately.is_none() && unprotected.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(JobContention {
+        modes,
+        admit_immediately,
+        unprotected,
+    }))
 }
 
 /// Sends one request to the local agent and reads its reply.
@@ -222,10 +300,35 @@ pub fn ensure_agent(executable: &Path) -> Result<PathBuf> {
 /// `cedegrid run`: the exit code to leave with.
 #[cfg(unix)]
 pub fn main(args: RunArgs) -> Result<i32> {
-    let executable = std::env::current_exe()?;
-    let socket = ensure_agent(&executable)?;
+    // Exit 3 for flags the run refuses and 4 when no agent starts (contracts/cli.md).
+    let refused = |code: i32, error: anyhow::Error| {
+        let message = format!("{error:#}");
+        if args.json {
+            // A message that starts with its catalog code keeps it as the error's code.
+            let (name, text) = match message.split_once(": ") {
+                Some((name, text)) if name.starts_with("ERR_CEDEGRID_") => (name, text),
+                _ if code == 3 => ("ERR_CEDEGRID_RUN_REFUSED", message.as_str()),
+                _ => ("ERR_CEDEGRID_AGENT_UNAVAILABLE", message.as_str()),
+            };
+            eprintln!(
+                "{}",
+                serde_json::json!({"error": {"code": name, "message": text}})
+            );
+        } else {
+            eprintln!("cedegrid: {message}");
+        }
+        Ok(code)
+    };
     let cwd = std::env::current_dir()?;
-    let (task, env) = task(&args, &cwd)?;
+    let (task, env) = match task(&args, &cwd) {
+        Ok(built) => built,
+        Err(error) => return refused(3, error),
+    };
+    let executable = std::env::current_exe()?;
+    let socket = match ensure_agent(&executable) {
+        Ok(socket) => socket,
+        Err(error) => return refused(4, error),
+    };
     let reply = ask(
         &socket,
         &serde_json::json!({"op": "run", "task": task, "env": env}),
@@ -444,4 +547,55 @@ pub fn stop(run_id: &str) -> Result<i32> {
 #[cfg(not(unix))]
 pub fn main(_args: RunArgs) -> Result<i32> {
     bail!("cedegrid run needs Linux or macOS")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contention::{ContentionMode, ResourceKind};
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        run: RunArgs,
+    }
+
+    fn parse(flags: &[&str]) -> RunArgs {
+        Cli::parse_from(["run"].iter().chain(flags).chain(&["--", "true"])).run
+    }
+
+    /// `--mode` sets every resource or one, later flags win, and each 006 option needs its
+    /// confirmation, as in the SDKs.
+    #[test]
+    fn modes_and_options_follow_the_sdk_rules() {
+        assert_eq!(contention(&parse(&[])).unwrap(), None);
+        let set = contention(&parse(&["--mode", "neutral", "--mode", "cpu=yield-first"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(set.modes[&ResourceKind::Cpu], ContentionMode::YieldFirst);
+        assert_eq!(set.modes[&ResourceKind::Ram], ContentionMode::Neutral);
+        assert_eq!(set.modes.len(), 4);
+        assert!(set.admit_immediately.is_none() && set.unprotected.is_none());
+        for refused in [
+            &["--mode", "fast"][..],
+            &["--mode", "disk=neutral"],
+            &["--unprotected"],
+            &["--admit-immediately"],
+        ] {
+            assert!(contention(&parse(refused)).is_err(), "{refused:?}");
+        }
+        let error = contention(&parse(&["--unprotected"]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("ERR_CEDEGRID_UNPROTECTED_CONFIRMATION: "),
+            "{error}"
+        );
+        let unprotected = contention(&parse(&["--unprotected", "--confirm-unprotected"]))
+            .unwrap()
+            .unwrap();
+        assert!(unprotected.unprotected.is_some_and(|grant| grant.confirmed));
+        assert!(unprotected.modes.is_empty());
+    }
 }

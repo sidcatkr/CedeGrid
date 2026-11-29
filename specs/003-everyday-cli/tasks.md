@@ -90,6 +90,7 @@ the run appears in `ps` within 5 s and finishes like a bare run.
   - parse the generated flags;
   - connect, or start `cedegrid agent --local` and wait up to 3 s; on failure show the agent's log tail and exit 4;
   - submit the task and print the run record.
+  - *In part (2026-11-29):* `src/run.rs` parses one flag per schema field except `--task-id`, `--no-escape` (always on) and `--input-artifact`, plus `--mode [RESOURCE=]MODE` and the 006 options with their confirmations as the SDKs send them; refused flags exit 3 and an agent that does not start exits 4, with the catalog code kept in `--json` errors. The agent's log tail on exit 4, and `--gpu` and `--threads`, are still to do.
 - [ ] T018 [US1] Implement src/run/env.rs: pass values at launch only, and record names only.
 - [ ] T019 [US1] Wire `run` into src/main.rs after the hidden dispatch, which stays first.
 - [ ] T020 [P] [US1] Test first in tests/run_cli.rs:
