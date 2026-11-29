@@ -1724,13 +1724,60 @@ impl AgentLoop<'_> {
         Ok((snapshot, allocations, decision))
     }
 
-    /// Each run's flags for `ps` and `top`, by assignment ID: the threads the affinity lever
-    /// left on the run's own mask and the possibly misdirected ones (T082).
+    /// Reads each running run's threads and feeds its bottleneck detector (003 FR-062,
+    /// research R13): the run's verified family only, read-only, against the cores it may use.
+    fn watch_bottlenecks(&mut self, decision: &crate::model::Decision) {
+        let max_threads = self.config.evidence.max_threads_per_interval as usize;
+        let now_ns = self.start.elapsed().as_nanos() as u64;
+        let scope = self
+            .agent
+            .cpu_affinity
+            .as_ref()
+            .map(Vec::len)
+            .filter(|count| *count > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+        for (id, slot) in self.slots.iter_mut() {
+            let Some(leader) = slot.prepared.as_ref().and_then(|r| r.identity.clone()) else {
+                continue;
+            };
+            if slot.exited {
+                continue;
+            }
+            #[cfg(unix)]
+            if slot.threads.is_none() {
+                slot.threads = crate::telemetry::RunThreads::host().ok();
+            }
+            let mut processes = vec![(leader.pid, leader.start_time)];
+            processes.extend(
+                slot.descendants()
+                    .into_iter()
+                    .map(|(_, member)| (member.pid, member.start_time)),
+            );
+            let granted = decision.granted_cores.get(id).map_or(scope, Vec::len);
+            let reading = slot
+                .threads
+                .as_mut()
+                .and_then(|threads| threads.sample(&processes, leader.pid, max_threads, now_ns));
+            if let Some(detector) = slot.detector.as_mut() {
+                slot.bottleneck = detector.observe(reading.map(|reading| {
+                    reading.with_granted_cores(u32::try_from(granted).unwrap_or(u32::MAX))
+                }));
+            }
+        }
+    }
+
+    /// Each run's flags for `ps` and `top`, by assignment ID: a bottleneck, and the threads the
+    /// affinity lever left on the run's own mask and the possibly misdirected ones (T082).
     fn run_flags(&self) -> BTreeMap<String, Vec<serde_json::Value>> {
         self.slots
             .iter()
             .map(|(id, slot)| {
                 let mut flags = Vec::new();
+                if let Some(bottleneck) = &slot.bottleneck
+                    && let Ok(flag) = serde_json::to_value(bottleneck)
+                {
+                    flags.push(flag);
+                }
                 for (kind, threads) in [
                     ("own_affinity", &slot.own_mask_threads),
                     ("possibly_misdirected", &slot.misdirected_threads),
@@ -3360,6 +3407,7 @@ pub async fn run(
             mark = LoopCost::thread_ns();
             state.share_observation(&snapshot);
             state.actuate(&mut decision, &allocations)?;
+            state.watch_bottlenecks(&decision);
             if let Transport::Local(local) = &state.client.transport {
                 local.record_interval(&snapshot, &allocations, &decision, &state.run_flags());
             }

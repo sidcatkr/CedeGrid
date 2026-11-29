@@ -790,6 +790,10 @@ struct ChildSlot {
     /// Threads the lever left on the run's own mask, and possibly misdirected ones (T082).
     own_mask_threads: BTreeSet<u32>,
     misdirected_threads: BTreeSet<u32>,
+    /// The run's per-thread reading and bottleneck detector, and the flag in force (FR-062).
+    threads: Option<crate::telemetry::RunThreads>,
+    detector: Option<crate::bottleneck::Detector>,
+    bottleneck: Option<crate::bottleneck::Bottleneck>,
 }
 
 /// What the slot pass last read from the journal for a slot, at which change key; while the
@@ -2776,6 +2780,9 @@ mod drain_tests {
             lever_checked: false,
             own_mask_threads: BTreeSet::new(),
             misdirected_threads: BTreeSet::new(),
+            threads: None,
+            detector: None,
+            bottleneck: None,
         }
     }
 

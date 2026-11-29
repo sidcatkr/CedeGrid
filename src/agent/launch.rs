@@ -480,6 +480,16 @@ pub(super) async fn start_assignment(
             );
         }
     });
+    // The detector reads the thread-count values once, here, and keeps names only (FR-062).
+    let detector = crate::bottleneck::Detector::new(
+        config.bottleneck.window_intervals,
+        assignment
+            .request
+            .env
+            .iter()
+            .chain(run_env.iter().flatten())
+            .filter(|(_, value)| !value.is_empty()),
+    );
     let mut input = child.stdin.take().context("supervisor input absent")?;
     if let Some(values) = run_env {
         // The first line, before any authorization.
@@ -551,6 +561,9 @@ pub(super) async fn start_assignment(
         lever_checked: false,
         own_mask_threads: BTreeSet::new(),
         misdirected_threads: BTreeSet::new(),
+        threads: None,
+        detector: Some(detector),
+        bottleneck: None,
     })
 }
 

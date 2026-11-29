@@ -658,7 +658,16 @@ pub fn follow_to(
     let mut run_id = run_id.to_owned();
     // How many presses the viewer has acted on.
     let mut handled = 0;
+    // The run's flags are read every few seconds; a bottleneck is said once (FR-062).
+    let (mut flags_read_at, mut bottleneck_said) = (Instant::now(), false);
     loop {
+        if !bottleneck_said && flags_read_at.elapsed() >= Duration::from_secs(5) {
+            flags_read_at = Instant::now();
+            if let Some(message) = bottleneck_message(socket, &run_id) {
+                eprintln!("cedegrid: run {run_id}: {message}");
+                bottleneck_said = true;
+            }
+        }
         let presses = INTERRUPTS.load(Ordering::SeqCst);
         if presses > 0 && !stop_on_interrupt {
             return Ok(None);
@@ -713,6 +722,21 @@ pub fn follow_to(
             std::thread::sleep(Duration::from_millis(200));
         }
     }
+}
+
+/// The bottleneck message for a run whose flags carry one, as `ps --json` shows them.
+#[cfg(unix)]
+fn bottleneck_message(socket: &Path, run_id: &str) -> Option<String> {
+    let runs = ask(socket, &serde_json::json!({"op": "ps"})).ok()?;
+    let run = runs["runs"]
+        .as_array()?
+        .iter()
+        .find(|run| run["run_id"] == run_id)?;
+    run["flags"].as_array()?.iter().find_map(|flag| {
+        let bottleneck: crate::bottleneck::Bottleneck =
+            serde_json::from_value(flag.clone()).ok()?;
+        Some(crate::bottleneck::message(&bottleneck))
+    })
 }
 
 /// `cedegrid ps`: this user's runs.

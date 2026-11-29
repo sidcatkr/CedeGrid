@@ -253,6 +253,11 @@ fn reattach_supervisor(config: &Config, record: &ExecutionRecord) -> Result<Chil
             }
         }
     });
+    // A reattached run's values are not known again; its names still are.
+    let detector = crate::bottleneck::Detector::new(
+        config.bottleneck.window_intervals,
+        &spec.assignment.request.env,
+    );
     let mut slot = ChildSlot {
         child: SupervisorProcess::Attached(identity),
         input: Some(Box::new(stream)),
@@ -298,6 +303,9 @@ fn reattach_supervisor(config: &Config, record: &ExecutionRecord) -> Result<Chil
         lever_checked: false,
         own_mask_threads: BTreeSet::new(),
         misdirected_threads: BTreeSet::new(),
+        threads: None,
+        detector: Some(detector),
+        bottleneck: None,
     };
     send(&mut slot, &Control::Query)?;
     let deadline = Instant::now() + Duration::from_secs(2);

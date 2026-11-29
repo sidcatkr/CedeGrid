@@ -1060,3 +1060,43 @@ fn a_flag_value_the_parser_rejects_exits_3_with_a_json_error() {
     assert!(error["error"]["message"].is_string(), "{error}");
     assert!(home.agents().is_empty());
 }
+
+/// T063, T064 (FR-062, research R13): a run whose one thread holds a core while it may use
+/// several is flagged as a bottleneck in `ps --json`, with the main thread as the cause, once
+/// the rule has held for the whole window. Linux reads per-thread usage; with one CPU the rule
+/// cannot hold and the test has nothing to check.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_one_thread_run_on_many_cores_is_flagged_as_a_bottleneck() {
+    if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+        eprintln!("skipped: the bottleneck rule needs at least two CPUs");
+        return;
+    }
+    let home = Home::new();
+    fs::create_dir_all(home.config().parent().unwrap()).unwrap();
+    fs::write(
+        home.config(),
+        "config_version = 1\n\n[bottleneck]\nwindow_intervals = 2\n",
+    )
+    .unwrap();
+    let job = vec![
+        python(),
+        "-c".to_owned(),
+        "import time\nend = time.monotonic() + 40\nwhile time.monotonic() < end: pass\n".to_owned(),
+    ];
+    let id = home.detach(&job);
+    let flag = poll(Duration::from_secs(30), "the bottleneck flag", || {
+        home.record(&id)["flags"]
+            .as_array()?
+            .iter()
+            .find(|flag| flag["kind"] == "bottleneck")
+            .cloned()
+    });
+    assert!(
+        flag["causes"]
+            .as_array()
+            .is_some_and(|causes| causes.iter().any(|cause| cause["cause"] == "main_thread")),
+        "{flag}"
+    );
+    home.cedegrid(&["stop", "--force", &id]).ok();
+}
