@@ -626,6 +626,11 @@ pub enum SupervisorCommand {
     Nice {
         value: Option<i32>,
     },
+    /// Hold every thread of the family on these CPUs (003 FR-043, research R4): checked each
+    /// time, with threads that set their own mask reported and left alone.
+    Cores {
+        cpus: Vec<u32>,
+    },
 }
 #[cfg(unix)]
 struct LocalControl;

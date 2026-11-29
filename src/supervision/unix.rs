@@ -649,6 +649,7 @@ fn apply_control_commands(
             | SupervisorCommand::Allowance { .. }
             | SupervisorCommand::Oom { .. }
             | SupervisorCommand::Nice { .. }
+            | SupervisorCommand::Cores { .. }
             | SupervisorCommand::SaveProgress) => runtime.push(command),
         }
     }
@@ -808,6 +809,7 @@ fn apply_runtime_commands(
     family: &mut OwnedFamily<'_>,
     oom: &mut OomMarks,
     nice: &mut NiceRaise,
+    cores: &mut CoreHold,
     contention: &mut crate::contention::AllocationContention,
     targets: &mut crate::actuation::TargetChannel,
     directories: &[PathBuf],
@@ -1110,6 +1112,35 @@ fn apply_runtime_commands(
                         report("nice_refused", &request.assignment_id, format!("{error:#}"))
                     }
                 }
+            }
+            SupervisorCommand::Cores { mut cpus } => {
+                cpus.sort_unstable();
+                cpus.dedup();
+                if cpus.is_empty() {
+                    continue;
+                }
+                // The family inherited the supervisor's own mask at launch: the first mask the
+                // lever counts as its own.
+                if cores.target.is_none() {
+                    match own_cpu_mask() {
+                        Ok(scope) => cores.remember(scope),
+                        Err(error) => {
+                            report(
+                                "cores_refused",
+                                &request.assignment_id,
+                                format!("{error:#}"),
+                            );
+                            continue;
+                        }
+                    }
+                }
+                let change = hold_family_cores(&family.identities(), &cpus, cores);
+                let new = cores.target.as_ref() != Some(&cpus);
+                cores.remember(cpus.clone());
+                if new || change.worth_reporting() {
+                    report("cores_held", &request.assignment_id, change.describe(&cpus));
+                }
+                cores.target = Some(cpus);
             }
             SupervisorCommand::Allowance { allowance } => {
                 if targets.set_allowance(allowance)
@@ -1511,6 +1542,7 @@ pub(super) fn supervise(
     let mut family_report = FamilyReport::default();
     let mut oom = OomMarks::default();
     let mut nice = NiceRaise::default();
+    let mut cores = CoreHold::default();
     let mut outside_reason: Option<OutsideReason> = None;
     // (hint_ready, observes_drain), reported when either changes (FR-062).
     let mut readiness = (false, false);
@@ -2061,6 +2093,7 @@ pub(super) fn supervise(
                         &mut family,
                         &mut oom,
                         &mut nice,
+                        &mut cores,
                         &mut contention,
                         &mut targets,
                         &directories,
@@ -2950,6 +2983,199 @@ impl NiceChange {
     }
 }
 
+/// The affinity lever in one supervisor (003 FR-043, research R4).
+#[derive(Debug, Default)]
+struct CoreHold {
+    /// The CPUs the family is held on now.
+    target: Option<Vec<u32>>,
+    /// The masks this supervisor launched the family with or set, newest last: a thread on
+    /// another one set its own.
+    ours: std::collections::VecDeque<Vec<u32>>,
+    /// Threads whose identity failed a check around a call; never touched again.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    misdirected: std::collections::BTreeSet<u32>,
+    /// Threads already reported for setting their own mask.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    reported_own: std::collections::BTreeSet<u32>,
+}
+
+/// The supervisor's own CPU mask, which the family inherited at launch.
+fn own_cpu_mask() -> Result<Vec<u32>> {
+    #[cfg(target_os = "linux")]
+    {
+        read_cpu_affinity(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        bail!("CPU affinity per thread is Linux only")
+    }
+}
+
+/// What the lever does with one thread.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+enum ThreadPlacement {
+    /// Already on the target.
+    Keep,
+    /// On a mask the lever set or launched with: moved to the target.
+    Move,
+    /// On a mask the run set itself: reported, not overridden.
+    Own,
+}
+
+impl CoreHold {
+    /// Masks remembered as the lever's own; a thread still on an older one is treated as the
+    /// run's choice.
+    const MASKS: usize = 16;
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn placement(&self, current: &[u32], target: &[u32]) -> ThreadPlacement {
+        if current == target {
+            ThreadPlacement::Keep
+        } else if self.ours.iter().any(|mask| mask.as_slice() == current) {
+            ThreadPlacement::Move
+        } else {
+            ThreadPlacement::Own
+        }
+    }
+
+    fn remember(&mut self, mask: Vec<u32>) {
+        self.ours.retain(|known| *known != mask);
+        self.ours.push_back(mask);
+        while self.ours.len() > Self::MASKS {
+            self.ours.pop_front();
+        }
+    }
+}
+
+/// What one pass of the affinity lever did.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CoreChange {
+    moved: usize,
+    /// Threads on a mask the run set itself, reported once each.
+    own: Vec<u32>,
+    /// Threads whose identity could not be confirmed around the call: possibly misdirected.
+    unverified: Vec<u32>,
+    failed: Vec<String>,
+}
+impl CoreChange {
+    fn worth_reporting(&self) -> bool {
+        self.moved > 0
+            || !self.own.is_empty()
+            || !self.unverified.is_empty()
+            || !self.failed.is_empty()
+    }
+    fn describe(&self, cpus: &[u32]) -> String {
+        let mut detail = format!("threads moved to CPUs {cpus:?}: {}", self.moved);
+        if !self.own.is_empty() {
+            detail.push_str(&format!(
+                "; left on the CPUs the run chose for them: {:?}",
+                self.own
+            ));
+        }
+        if !self.unverified.is_empty() {
+            detail.push_str(&format!(
+                "; possibly misdirected, as their identity could not be confirmed around the call, and not touched again: {:?}",
+                self.unverified
+            ));
+        }
+        if !self.failed.is_empty() {
+            detail.push_str(&format!("; not changed: {}", self.failed.join("; ")));
+        }
+        detail
+    }
+}
+
+/// Holds every thread of the verified family members on `cpus`, under the constitution's rule
+/// for calls that take only a thread ID: the member's start time is checked before and after,
+/// each thread's identity is fixed as for the placement release, and a thread whose check
+/// fails is never touched again.
+fn hold_family_cores(members: &[ProcessIdentity], cpus: &[u32], hold: &mut CoreHold) -> CoreChange {
+    let mut change = CoreChange::default();
+    #[cfg(target_os = "linux")]
+    for member in members {
+        if let Err(error) = hold_member_cores(member, cpus, hold, &mut change) {
+            change.failed.push(format!("pid {}: {error:#}", member.pid));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (members, cpus, hold);
+        change
+            .failed
+            .push("CPU affinity per thread is Linux only".into());
+    }
+    change
+}
+
+#[cfg(target_os = "linux")]
+fn hold_member_cores(
+    member: &ProcessIdentity,
+    cpus: &[u32],
+    hold: &mut CoreHold,
+    change: &mut CoreChange,
+) -> Result<()> {
+    let pid = member.pid;
+    let same = || crate::kernel::process_start_time(pid) == Some(member.start_time);
+    ensure!(same(), "the member is gone or is no longer this run's");
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    for id in cpus {
+        ensure!(
+            (*id as usize) < libc::CPU_SETSIZE as usize,
+            "CPU affinity exceeds supported native mask"
+        );
+        // SAFETY: the index is within the set's size.
+        unsafe { libc::CPU_SET(*id as usize, &mut set) };
+    }
+    for entry in std::fs::read_dir(format!("/proc/{pid}/task"))? {
+        let Some(tid) = entry?
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if hold.misdirected.contains(&tid) {
+            continue;
+        }
+        let Some(thread) = ThreadIdentity::fix(pid, tid) else {
+            continue;
+        };
+        let current = match read_cpu_affinity(tid) {
+            Ok(current) => current,
+            Err(error) => {
+                change.failed.push(format!("thread {tid}: {error:#}"));
+                continue;
+            }
+        };
+        match hold.placement(&current, cpus) {
+            ThreadPlacement::Keep => continue,
+            ThreadPlacement::Own => {
+                if hold.reported_own.insert(tid) {
+                    change.own.push(tid);
+                }
+                continue;
+            }
+            ThreadPlacement::Move => {}
+        }
+        // SAFETY: a valid set for a thread of a verified member whose identity was just fixed.
+        let rc = unsafe {
+            libc::sched_setaffinity(tid as libc::pid_t, std::mem::size_of_val(&set), &set)
+        };
+        if rc != 0 {
+            change
+                .failed
+                .push(format!("thread {tid}: {}", io::Error::last_os_error()));
+        } else if thread.still(pid, tid) && same() {
+            change.moved += 1;
+        } else {
+            hold.misdirected.insert(tid);
+            change.unverified.push(tid);
+        }
+    }
+    Ok(())
+}
+
 /// Moves every thread of the verified family members that runs at `from` to `to`. Nice is
 /// per thread on Linux, and a thread inherits its creator's, so threads and processes started
 /// during a raise carry it and return with the rest. Each call takes only a thread ID, so the
@@ -3303,6 +3529,41 @@ mod nice_tests {
         assert_eq!(raised.step(None, 0).unwrap(), Some((-5, 0)));
         assert_eq!(raised.step(Some(-10), 0).unwrap(), Some((-5, -10)));
         assert_eq!(raised.step(Some(-5), 0).unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod core_tests {
+    use super::{CoreHold, ThreadPlacement};
+
+    /// A thread on the launch mask or on a mask the lever set moves to the target; a thread on
+    /// any other mask set it itself and is left alone; the lever forgets its oldest masks past
+    /// its bound, so a thread still on one counts as the run's choice (003 R4).
+    #[test]
+    fn the_lever_moves_only_threads_on_its_own_masks() {
+        let mut hold = CoreHold::default();
+        hold.remember(vec![0, 1, 2, 3]);
+        assert_eq!(
+            hold.placement(&[0, 1, 2, 3], &[0, 1]),
+            ThreadPlacement::Move
+        );
+        assert_eq!(hold.placement(&[0, 1], &[0, 1]), ThreadPlacement::Keep);
+        assert_eq!(hold.placement(&[3], &[0, 1]), ThreadPlacement::Own);
+        hold.remember(vec![0, 1]);
+        // Growing back is the same move: reversible.
+        assert_eq!(
+            hold.placement(&[0, 1], &[0, 1, 2, 3]),
+            ThreadPlacement::Move
+        );
+        for cpu in 10..10 + CoreHold::MASKS as u32 {
+            hold.remember(vec![cpu]);
+        }
+        assert_eq!(hold.ours.len(), CoreHold::MASKS);
+        assert_eq!(hold.placement(&[0, 1, 2, 3], &[0]), ThreadPlacement::Own);
+        // Remembering a known mask again keeps one copy, as the newest.
+        hold.remember(vec![10]);
+        assert_eq!(hold.ours.back(), Some(&vec![10]));
+        assert_eq!(hold.ours.iter().filter(|mask| **mask == [10]).count(), 1);
     }
 }
 

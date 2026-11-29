@@ -135,6 +135,8 @@ pub fn task(args: &RunArgs, cwd: &Path) -> Result<(LaunchRequest, BTreeMap<Strin
         "max_attempts": args.max_attempts,
         "required_controls": args.required_controls,
         "allow_fallback": true,
+        // Where the agent has the lever, the run gives CPU back by cores, not pauses (FR-043).
+        "core_lever": true,
     }))?;
     Ok((task, env))
 }

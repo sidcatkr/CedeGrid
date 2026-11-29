@@ -315,6 +315,7 @@ fn request(dir: &Path) -> LaunchRequest {
         input_artifacts: vec![],
         required_controls: vec![],
         allow_fallback: true,
+        core_lever: false,
         contention: None,
     }
 }
@@ -1748,6 +1749,80 @@ mod actuation {
                 send(SupervisorCommand::Nice { value: None }),
                 // Back at the launch value, above the raise.
                 all(Box::new(move |v| v > raise)),
+            ],
+        );
+        let journal = Journal::new();
+        let outcome = run_controlled(
+            &req,
+            &long_lease(),
+            &journal,
+            &mut Backend::new(),
+            &mut script,
+        )
+        .unwrap();
+        script.check();
+        assert_eq!(outcome.exit_code, Some(0));
+    }
+
+    /// The affinity lever (003 FR-043, research R4): a `cores` line holds every thread of the
+    /// run on those CPUs, a thread that set its own mask keeps it, and a wider grant moves the
+    /// threads back. Needs at least two CPUs; with one the test has nothing to check.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_core_lever_holds_every_thread_and_leaves_the_runs_own_masks() {
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: reads this process's mask into a set of the size given.
+        assert_eq!(
+            unsafe { libc::sched_getaffinity(0, std::mem::size_of_val(&set), &mut set) },
+            0
+        );
+        let scope: Vec<u32> = (0..libc::CPU_SETSIZE as usize)
+            // SAFETY: the index is within the set's size.
+            .filter(|id| unsafe { libc::CPU_ISSET(*id, &set) })
+            .map(|id| id as u32)
+            .collect();
+        if scope.len() < 2 {
+            eprintln!("skipped: the lever needs at least two CPUs");
+            return;
+        }
+        let (first, last) = (scope[0], scope[scope.len() - 1]);
+        let temp = TempDir::new().unwrap();
+        let mut req = request(temp.path());
+        req.class = AllocationClass::Opportunistic;
+        // Threads 0 and 1 keep the mask they get; thread 2 sets its own first.
+        let body = "import os, sys, threading, time\nend=time.monotonic()+60\ndef run(i, own=None):\n    if own is not None: os.sched_setaffinity(0, own)\n    while time.monotonic()<end and not os.path.exists('stop'):\n        v=','.join(map(str, sorted(os.sched_getaffinity(0))))\n        open(f'a{i}.tmp','w').write(v)\n        os.replace(f'a{i}.tmp', f'a{i}')\n        time.sleep(0.02)\nts=[threading.Thread(target=run, args=(1,)), threading.Thread(target=run, args=(2, {int(sys.argv[1])}))]\nfor t in ts: t.start()\nrun(0)\nfor t in ts: t.join()\n";
+        req.argv = vec![python(), "-c".into(), body.into(), last.to_string()];
+        let dir = temp.path().to_path_buf();
+        let list = |cpus: &[u32]| {
+            cpus.iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        // Each thread reports the mask wanted for it.
+        let masks = move |want: [String; 3]| {
+            let dir = dir.clone();
+            wait(move |_| {
+                (0..3).all(|i| {
+                    fs::read_to_string(dir.join(format!("a{i}")))
+                        .ok()
+                        .as_deref()
+                        == Some(want[i].as_str())
+                })
+            })
+        };
+        let all = list(&scope);
+        let own = last.to_string();
+        let mut script = Script::new(
+            temp.path(),
+            vec![
+                masks([all.clone(), all.clone(), own.clone()]),
+                send(SupervisorCommand::Cores { cpus: vec![first] }),
+                masks([first.to_string(), first.to_string(), own.clone()]),
+                send(SupervisorCommand::Cores {
+                    cpus: scope.clone(),
+                }),
+                masks([all.clone(), all, own]),
             ],
         );
         let journal = Journal::new();

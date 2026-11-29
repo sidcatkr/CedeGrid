@@ -228,6 +228,9 @@ enum Control {
     /// Run the family at this nice value for an unprotected run, or at its launch value
     /// (006 FR-016). An older supervisor reports the line and ignores it: no raise.
     Nice { value: Option<i32> },
+    /// Hold every thread of the family on these CPUs, checked again each time it is sent
+    /// (003 FR-043). An older supervisor reports the line and ignores it.
+    Cores { cpus: Vec<u32> },
     /// The agent's latest GPU observation. Supervisors run no collector of
     /// their own; GPU launch rechecks use this (research R1).
     Observation {
@@ -759,6 +762,10 @@ struct ChildSlot {
     outside_reason: Option<crate::supervision::OutsideReason>,
     /// The run's family as its supervisor last reported it (FR-083).
     family: Option<crate::supervision::FamilyReport>,
+    /// The cores this run's affinity lever can grant, for a local run that asked for one
+    /// (003 FR-043), and whether the agent has looked for them yet.
+    core_lever: Option<crate::model::CoreLever>,
+    lever_checked: bool,
 }
 
 /// What the slot pass last read from the journal for a slot, at which change key; while the
@@ -878,8 +885,7 @@ impl ChildSlot {
                 sdk_children: family.sdk_children,
                 descendants: family.descendants.len() as u64,
             }),
-            // The affinity lever is the other thread's to report (003 FR-043).
-            cpu_cores: None,
+            cpu_cores: self.core_lever.clone(),
         }
     }
 }
@@ -1297,6 +1303,7 @@ mod agent_transport_tests {
             input_artifacts: vec![],
             required_controls: vec![],
             allow_fallback: true,
+            core_lever: false,
             contention: None,
         };
         let capacity = Resources {
@@ -2691,6 +2698,7 @@ mod drain_tests {
             input_artifacts: vec![],
             required_controls: vec![],
             allow_fallback: true,
+            core_lever: false,
             contention: None,
         };
         ChildSlot {
@@ -2738,6 +2746,8 @@ mod drain_tests {
             outside_family: 0,
             outside_reason: None,
             family: None,
+            core_lever: None,
+            lever_checked: false,
         }
     }
 

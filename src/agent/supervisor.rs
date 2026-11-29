@@ -70,6 +70,7 @@ impl SupervisorControl for PipeControl {
                 | Control::Allowance { .. }
                 | Control::Oom { .. }
                 | Control::Nice { .. }
+                | Control::Cores { .. }
                 | Control::SaveProgress => {}
                 Control::Authorize {
                     lease,
@@ -320,6 +321,9 @@ impl PipeControl {
                 }
                 Ok(Incoming::Control(Control::Nice { value })) => {
                     commands.push(SupervisorCommand::Nice { value })
+                }
+                Ok(Incoming::Control(Control::Cores { cpus })) => {
+                    commands.push(SupervisorCommand::Cores { cpus })
                 }
                 Ok(Incoming::Control(Control::Authorize { .. })) => {}
                 Ok(Incoming::Unknown(detail)) => unknown_control(&detail),

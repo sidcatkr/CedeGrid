@@ -177,6 +177,7 @@ ALLOWLIST = (
     'src/telemetry/processes.rs',
     'src/telemetry/runqueue.rs',
     'src/telemetry/subuid.rs',
+    'src/telemetry/topology.rs',
     'src/tui_style.rs',
     'src/upgrade.rs',
     'tests/agent.rs',

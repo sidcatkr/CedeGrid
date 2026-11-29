@@ -31,6 +31,7 @@ fn setup() -> (StateDir, Config, StateStore, ExecutionRecord) {
         input_artifacts: vec![],
         required_controls: vec![],
         allow_fallback: true,
+        core_lever: false,
         contention: None,
     };
     let mut record = store.reserve(&request, &resources).unwrap();
@@ -134,6 +135,7 @@ fn store_request(record: &ExecutionRecord) -> LaunchRequest {
         input_artifacts: vec![],
         required_controls: vec![],
         allow_fallback: true,
+        core_lever: false,
         contention: None,
     }
 }
@@ -195,6 +197,7 @@ fn requested_modes_travel_from_the_request_to_the_policy_allocation() {
         input_artifacts: vec![],
         required_controls: vec![],
         allow_fallback: true,
+        core_lever: false,
         contention: Some(JobContention {
             modes: modes.clone(),
             admit_immediately: None,

@@ -1697,6 +1697,41 @@ impl AgentLoop<'_> {
         Ok((snapshot, allocations, decision))
     }
 
+    /// Looks once for the core lever of each run that asked for one (003 FR-043). Only a local
+    /// agent gives one: SDK and cluster tasks keep pauses.
+    fn find_levers(&mut self) {
+        let local = matches!(self.client.transport, Transport::Local(_));
+        for slot in self.slots.values_mut().filter(|slot| !slot.lever_checked) {
+            slot.lever_checked = true;
+            if local && slot.assignment.request.core_lever {
+                slot.core_lever = super::launch::core_lever(&slot.assignment.request);
+            }
+        }
+    }
+
+    /// Sends each lever run's granted CPUs to its supervisor every interval, which holds every
+    /// thread of the family on them and checks them again each time (003 FR-043, research R4).
+    fn steer_cores(&mut self, decision: &crate::model::Decision) {
+        for (id, slot) in self.slots.iter_mut() {
+            if slot.exited
+                || slot.sequence == 0
+                || slot.core_lever.is_none()
+                || slot.drain_sent_at.is_some()
+            {
+                continue;
+            }
+            let Some(cpus) = decision
+                .granted_cores
+                .get(id)
+                .filter(|cpus| !cpus.is_empty())
+            else {
+                continue;
+            };
+            // A closed pipe is the slot pass's to handle.
+            let _ = send(slot, &Control::Cores { cpus: cpus.clone() });
+        }
+    }
+
     /// Asks the System mode broker to raise, renew or end the raise of this account's slice,
     /// off the loop's thread: for unprotected runs (006 FR-016, FR-018) or for priority over
     /// plain users (FR-026), the higher where both apply. Outside a unit, or where no raise
@@ -3227,9 +3262,11 @@ pub async fn run(
             state.history.settle(&config.state_dir);
             state.cost.charge("records", mark);
             // Observation charges its own stages.
+            state.find_levers();
             let (snapshot, allocations, mut decision) = state.observe(&records).await?;
             crate::supervision::launch_trace("decided", "-");
             state.steer_nice(&snapshot)?;
+            state.steer_cores(&decision);
             state.steer_raise(&snapshot, &allocations).await?;
             mark = LoopCost::thread_ns();
             state.share_observation(&snapshot);

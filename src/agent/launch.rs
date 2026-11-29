@@ -513,6 +513,8 @@ pub(super) async fn start_assignment(
         outside_family: 0,
         outside_reason: None,
         family: None,
+        core_lever: None,
+        lever_checked: false,
     })
 }
 
@@ -528,6 +530,41 @@ fn work_marker(
         cpu: modes[0],
         gpu: modes[2],
         arrival_unix_ms,
+    }
+}
+
+/// The cores a local run's affinity lever can grant (003 FR-043, research R4): the physical
+/// cores this agent may use, those local to the run's GPUs first. None off Linux, at any level
+/// but Tracked, or where the topology cannot be read; the run then keeps pauses.
+pub(super) fn core_lever(request: &LaunchRequest) -> Option<crate::model::CoreLever> {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::telemetry::topology;
+        // The level is read once per agent: it asks the user's service manager.
+        static LEVEL: std::sync::OnceLock<crate::control_level::ControlLevel> =
+            std::sync::OnceLock::new();
+        let level = *LEVEL.get_or_init(|| crate::control_level::detect_now().level);
+        if level != crate::control_level::ControlLevel::Tracked {
+            return None;
+        }
+        let scope = topology::own_cpus()?;
+        let cores = topology::cores_in(Path::new("/sys"), &scope)?;
+        let near: BTreeSet<u32> = request
+            .resources
+            .gpu_memory_mib
+            .keys()
+            .filter_map(|uuid| {
+                topology::gpu_local_cpus(Path::new("/proc"), Path::new("/sys"), uuid)
+            })
+            .flatten()
+            .collect();
+        let cores = topology::near_first(cores, &near);
+        (!cores.is_empty()).then_some(crate::model::CoreLever { cores })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = request;
+        None
     }
 }
 

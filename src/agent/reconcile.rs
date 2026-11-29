@@ -294,6 +294,8 @@ fn reattach_supervisor(config: &Config, record: &ExecutionRecord) -> Result<Chil
         outside_family: 0,
         outside_reason: None,
         family: None,
+        core_lever: None,
+        lever_checked: false,
     };
     send(&mut slot, &Control::Query)?;
     let deadline = Instant::now() + Duration::from_secs(2);

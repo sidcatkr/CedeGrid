@@ -95,6 +95,7 @@ fn owned_cuda_context_is_observed_then_released_after_drain() {
         input_artifacts: vec![],
         required_controls: vec!["process_handle".into()],
         allow_fallback: false,
+        core_lever: false,
         contention: None,
     };
     let capacity = request.resources.clone();

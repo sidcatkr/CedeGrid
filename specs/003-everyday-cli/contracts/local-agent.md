@@ -17,11 +17,16 @@
 | Request | Response |
 |---|---|
 | `{"op":"run","task":{…},"env":{…},"tty":bool}` | `{"run_id", "control_level", "control_reason"}` or an error. `env` is used at launch and never stored. |
-| `{"op":"ps"}` | `{"runs":[…]}` |
-| `{"op":"logs","run_id","follow":bool,"offset"}` | output chunks, then `{"end":true}` |
-| `{"op":"stop","run_id","force":bool}` | `{"state"}` |
+| `{"op":"ps"}` | `{"runs":[{"run_id","state","exit_code","signal"}]}` |
+| `{"op":"logs","run_id","stdout_offset","stderr_offset"}` | `{"run_id","state","exit_code","signal","ended","stdout","stderr","stdout_offset","stderr_offset"}`: at most 64 KiB of each stream past its offset, and the offsets to ask from next. `logs -f` and the `run` viewer ask again until `ended` and nothing new comes. |
+| `{"op":"stop","run_id","force":bool}` | `{"run_id","state":"draining"}` |
 | `{"op":"top","follow":bool}` | host and run snapshots |
 | `{"op":"explain","task":{…}}` | effective values with sources |
+
+The `task` of a `run` request carries `core_lever: true`: the run gives CPU back by the cores it
+may use instead of by pauses (FR-043). Only a local agent on Linux at the Tracked level honors
+it, with the cores it may use, those nearest the run's GPUs first; a cluster agent ignores it,
+so SDK and cluster tasks keep pauses.
 
 Requests for a run owned by another user cannot occur (the peer check refuses the connection),
 and a run ID is resolved only within this agent's state.

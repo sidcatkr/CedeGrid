@@ -157,6 +157,7 @@ fn spec(dir: &Path, class: AllocationClass, argv: Vec<String>) -> SupervisorSpec
         input_artifacts: vec![],
         required_controls: vec![],
         allow_fallback: true,
+        core_lever: false,
         contention: None,
     };
     SupervisorSpec {

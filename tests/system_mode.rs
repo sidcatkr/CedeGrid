@@ -5174,6 +5174,7 @@ mod agent_in_unit {
             input_artifacts: vec![],
             required_controls: vec![],
             allow_fallback: false,
+            core_lever: false,
             contention: ram.map(|mode| JobContention {
                 modes: [(ResourceKind::Ram, mode)].into(),
                 admit_immediately: None,

@@ -153,6 +153,7 @@ Then the implementation:
   Each call follows Principle I's thread-ID rule (constitution 5.0.0, research R4); its own tests are T074–T077.
 - [ ] T040 [US6] Implement the affinity actuator in src/supervision/tracked.rs (research R4), with every per-thread call made through T078's thread-ID call.
   - *Scope (converge, 2026-11-26):* the lever is a launch request flag only `run` sets (001 FR-091); the actuator applies `Decision.granted_cores` and never runs for SDK or cluster tasks.
+  - *In part (2026-11-29):* `LaunchRequest.core_lever`, set by `run`; a local agent on Linux at the Tracked level reports `AllocationFacts.cpu_cores` from `src/telemetry/topology.rs` (whole cores with SMT siblings together, the GPU's local CPUs first) and sends each interval's `granted_cores` to the supervisor as a `cores` line; the supervisor (`CoreHold` in `src/supervision/unix.rs`, beside 006's thread-ID call) moves threads on its own masks, leaves a thread that set its own mask and reports it once, and never touches again a thread whose identity check failed. Tests: `core_tests` and `the_core_lever_holds_every_thread_and_leaves_the_runs_own_masks` (Linux).
 - [x] T041 [P] [US6] Test first in tests/runqueue.rs, with a fake `/proc`:
   - per-thread `run_delay` deltas are summed by UID;
   - exited threads are dropped, so no change is negative;

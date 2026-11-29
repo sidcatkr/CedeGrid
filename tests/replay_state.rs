@@ -29,6 +29,7 @@ fn request(task: &str, assignment: &str) -> LaunchRequest {
         input_artifacts: vec![],
         required_controls: vec![],
         allow_fallback: false,
+        core_lever: false,
         contention: None,
     }
 }

@@ -51,6 +51,11 @@ pub struct LaunchRequest {
     pub required_controls: Vec<String>,
     #[serde(default)]
     pub allow_fallback: bool,
+    /// Give CPU back by the cores the run may use instead of by pauses (003 FR-043). Only
+    /// `cedegrid run` sets it, and only a local agent on Linux honors it; SDK and cluster
+    /// tasks keep pauses.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub core_lever: bool,
     /// Per-job modes (FR-030); sent only to agents that negotiated `contention/1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contention: Option<JobContention>,
