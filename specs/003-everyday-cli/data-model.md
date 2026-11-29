@@ -12,7 +12,8 @@
 | `control_reason` | string | One sentence, e.g. why the run is Tracked. |
 | `modes` | map kind → mode | Effective modes, capped by the node cap. |
 | `granted_cores` | list of CPU ids | Tracked: the affinity mask; Full: the cgroup's CPU limit. |
-| `state` | `starting` \| `running` \| `draining` \| `stopped` \| `failed` | See transitions. |
+| `state` | `starting` \| `running` \| `draining` \| `stopped` \| `failed` \| `needs_reconciliation` | See transitions. |
+| `exit_code`, `signal` | integers or null | How a stopped run ended, from the supervisor's outcome. |
 | `step`, `step_reason` | 001 yield step and reason code | Current step on each resource. |
 | `flags` | set | `starved` (with since), `below_fair_share` (with reason), `bottleneck` (with causes), `possibly_misdirected` (with the thread IDs, FR-043). |
 | `log` | path | Rotating log directory (R10). |
@@ -20,7 +21,9 @@
 **Transitions**: `starting → running → draining → stopped`. Also `running → stopped` (normal
 exit), `starting → failed` (refused, for example `--require-containment` at Tracked), and
 `draining → stopped` (drain done or forced). A forced stop goes from `draining` straight to
-`stopped`, through verified processes only.
+`stopped`, through verified processes only. A run is `stopped` only once the supervisor's
+outcome confirms release; a run that ended without that confirmation is `needs_reconciliation`,
+never `stopped` (Principle III). A run whose process never started is `failed`.
 
 ## Verified member (Tracked)
 | Field | Type | Rules |

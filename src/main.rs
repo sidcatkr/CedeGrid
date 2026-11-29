@@ -214,6 +214,19 @@ enum Command {
     Setup(Box<cedegrid::setup::SetupArgs>),
     /// Run a command under CedeGrid through this user's local agent, starting it when needed.
     Run(Box<cedegrid::run::RunArgs>),
+    /// List this user's runs.
+    Ps {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a run's output; -f follows it until the run ends.
+    Logs {
+        run: String,
+        #[arg(short = 'f', long)]
+        follow: bool,
+    },
+    /// Stop one of this user's runs.
+    Stop { run: String },
     /// Start, stop or show your System mode units (needs cedegrid-system on the host).
     #[command(subcommand)]
     System(SystemCommand),
@@ -370,8 +383,18 @@ fn main() -> Result<()> {
         "ERR_CEDEGRID_UNSUPPORTED_PLATFORM: Windows supports client commands only"
     );
     // `run` reads no configuration here: the local agent it reaches or starts does (003 US1).
-    if let Command::Run(args) = cli.command {
-        std::process::exit(cedegrid::run::main(*args)?);
+    #[cfg(unix)]
+    match &cli.command {
+        Command::Run(_) => {
+            if let Command::Run(args) = cli.command {
+                std::process::exit(cedegrid::run::main(*args)?);
+            }
+            unreachable!()
+        }
+        Command::Ps { json } => std::process::exit(cedegrid::run::ps(*json)?),
+        Command::Logs { run, follow } => std::process::exit(cedegrid::run::logs(run, *follow)?),
+        Command::Stop { run } => std::process::exit(cedegrid::run::stop(run)?),
+        _ => {}
     }
     match &cli.command {
         Command::Setup(args) => std::process::exit(cedegrid::setup::main(&cli.config, args)),
@@ -676,7 +699,10 @@ async fn async_main(cli: Cli) -> Result<()> {
         | Command::Cancel { .. }
         | Command::Drain { .. }
         | Command::Resume { .. }
-        | Command::Run(..) => unreachable!(),
+        | Command::Run(..)
+        | Command::Ps { .. }
+        | Command::Logs { .. }
+        | Command::Stop { .. } => unreachable!(),
         #[cfg(unix)]
         Command::Agent { local: true, .. } => {
             // A local agent exists to run the user's own runs (003).

@@ -29,12 +29,34 @@ pub fn local_pool(class: AllocationClass) -> &'static str {
 /// answers only this process: the node's requests and those the user's socket carries.
 pub struct LocalCoordinator {
     node_id: String,
+    /// The agent's attempts directory, where each run's captured output lands.
+    attempts: PathBuf,
     coordinator: Mutex<Coordinator>,
     /// Each run's environment values by task ID. They reach the launch from here and are
     /// never written to the coordinator's state (FR-009).
     env: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
     work: tokio::sync::watch::Receiver<u64>,
     waiting: AtomicUsize,
+    /// Runs the user asked to stop since this agent started, shown as draining until they end.
+    stopping: Mutex<std::collections::BTreeSet<String>>,
+}
+
+/// How a run looks to its user (003 data model): its state and, once it ended, how.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct RunView {
+    pub run_id: String,
+    /// `starting`, `running`, `draining`, `stopped`, `failed`, or `needs_reconciliation` when
+    /// the agent cannot confirm that the run's processes are gone.
+    pub state: &'static str,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
+impl RunView {
+    /// Whether the run is over: nothing of it runs, or the agent cannot confirm that.
+    pub fn ended(&self) -> bool {
+        matches!(self.state, "stopped" | "failed" | "needs_reconciliation")
+    }
 }
 
 impl LocalCoordinator {
@@ -76,10 +98,12 @@ impl LocalCoordinator {
         let work = coordinator.subscribe_work();
         Ok(Self {
             node_id: node_id.to_owned(),
+            attempts: state_dir.join("attempts"),
             coordinator: Mutex::new(coordinator),
             env: Mutex::new(BTreeMap::new()),
             work,
             waiting: AtomicUsize::new(0),
+            stopping: Mutex::default(),
         })
     }
 
@@ -149,6 +173,141 @@ impl LocalCoordinator {
             Err(error) => {
                 self.take_env(&run_id);
                 Err(error)
+            }
+        }
+    }
+
+    /// A run's state and the output it wrote past the offsets: the supervisor captures each
+    /// stream into the attempt's directory, where it stays after the run ends.
+    pub fn logs(
+        &self,
+        run_id: &str,
+        stdout_offset: u64,
+        stderr_offset: u64,
+    ) -> Result<serde_json::Value> {
+        let record = match self.operator_request(Request::Status {
+            job_id: Some(run_id.to_owned()),
+        })? {
+            Response::Status { tasks, .. } => tasks
+                .into_iter()
+                .find(|task| task.task_id == run_id)
+                .with_context(|| format!("no run {run_id}"))?,
+            Response::Error { message } => bail!("{message}"),
+            other => bail!("unexpected reply: {other:?}"),
+        };
+        let read = |name: &str, offset: u64| -> Result<(String, u64)> {
+            let Some(assignment) = &record.assignment_id else {
+                return Ok((String::new(), offset));
+            };
+            let path = self.attempts.join(assignment).join(name);
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                return Ok((String::new(), offset));
+            };
+            use std::io::{Read, Seek, SeekFrom};
+            file.seek(SeekFrom::Start(offset))?;
+            let mut bytes = Vec::new();
+            file.take(MAX_LOG_CHUNK).read_to_end(&mut bytes)?;
+            let next = offset + u64::try_from(bytes.len())?;
+            Ok((String::from_utf8_lossy(&bytes).into_owned(), next))
+        };
+        let (stdout, stdout_next) = read("stdout.log", stdout_offset)?;
+        let (stderr, stderr_next) = read("stderr.log", stderr_offset)?;
+        let view = self.view(&record);
+        Ok(serde_json::json!({
+            "run_id": run_id,
+            "state": view.state,
+            "exit_code": view.exit_code,
+            "signal": view.signal,
+            "ended": view.ended(),
+            "stdout": stdout,
+            "stderr": stderr,
+            "stdout_offset": stdout_next,
+            "stderr_offset": stderr_next,
+        }))
+    }
+
+    /// This user's runs, oldest first.
+    pub fn runs(&self) -> Result<Vec<RunView>> {
+        match self.operator_request(Request::Status { job_id: None })? {
+            Response::Status { tasks, .. } => {
+                Ok(tasks.iter().map(|task| self.view(task)).collect())
+            }
+            Response::Error { message } => bail!("{message}"),
+            other => bail!("unexpected reply: {other:?}"),
+        }
+    }
+
+    /// Asks the coordinator to stop a run: it drains, then ends after the drain timeout.
+    pub fn stop(&self, run_id: &str) -> Result<()> {
+        match self.operator_request(Request::Cancel {
+            job_id: run_id.to_owned(),
+        })? {
+            Response::Error { message } => bail!("{message}"),
+            _ => {
+                self.stopping
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(run_id.to_owned());
+                Ok(())
+            }
+        }
+    }
+
+    /// The run's state from the coordinator's record and the supervisor's outcome. A run counts
+    /// as stopped only once its outcome confirms release; a run that is not replay safe stays
+    /// `needs_reconciliation` in the coordinator after any stop, which here is the user's
+    /// own stop or exit and not a reason to hold the run as unknown.
+    fn view(&self, record: &crate::state::TaskRecord) -> RunView {
+        use crate::state::TaskStatus;
+        let outcome = record.assignment_id.as_ref().and_then(|assignment| {
+            crate::supervision::ExecutionOutcome::read(
+                &self
+                    .attempts
+                    .join(assignment)
+                    .join("execution-outcome.json"),
+            )
+            .ok()
+            .flatten()
+            .filter(|outcome| {
+                outcome.record.phase == crate::execution_model::ExecutionPhase::Released
+            })
+        });
+        let ended = |outcome: &crate::supervision::ExecutionOutcome| RunView {
+            run_id: record.task_id.clone(),
+            // A run whose process never started was refused.
+            state: if outcome.record.identity.is_some() {
+                "stopped"
+            } else {
+                "failed"
+            },
+            exit_code: outcome.exit_code,
+            signal: outcome.termination_signal,
+        };
+        let plain = |state| RunView {
+            run_id: record.task_id.clone(),
+            state,
+            exit_code: None,
+            signal: None,
+        };
+        match (record.status, &outcome) {
+            (TaskStatus::Queued, _) => plain("starting"),
+            (_, Some(outcome)) => ended(outcome),
+            (TaskStatus::Assigned, None) => {
+                let stopping = self
+                    .stopping
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .contains(&record.task_id);
+                plain(if stopping { "draining" } else { "running" })
+            }
+            (TaskStatus::Completed, None) => RunView {
+                exit_code: Some(0),
+                ..plain("stopped")
+            },
+            // Stopped before it was launched.
+            (TaskStatus::Cancelled, None) if record.assignment_id.is_none() => plain("stopped"),
+            (TaskStatus::Cancelled | TaskStatus::NeedsReconciliation, None) => {
+                plain("needs_reconciliation")
             }
         }
     }
@@ -317,7 +476,18 @@ pub enum LocalRequest {
     Stop {
         run_id: String,
     },
+    /// A run's captured output from the given byte offsets, and whether it has ended.
+    Logs {
+        run_id: String,
+        #[serde(default)]
+        stdout_offset: u64,
+        #[serde(default)]
+        stderr_offset: u64,
+    },
 }
+
+/// The most of each stream one `logs` reply carries.
+const MAX_LOG_CHUNK: u64 = 64 * 1024;
 
 /// The most one request line may hold.
 const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
@@ -381,22 +551,27 @@ pub fn answer(local: &LocalCoordinator, request: LocalRequest) -> serde_json::Va
             Ok(run_id) => serde_json::json!({ "run_id": run_id }),
             Err(error) => refusal("ERR_CEDEGRID_RUN_REFUSED", format!("{error:#}")),
         },
-        LocalRequest::Ps => match local.operator_request(Request::Status { job_id: None }) {
-            Ok(Response::Status { tasks, .. }) => serde_json::json!({ "runs": tasks }),
-            Ok(other) => refusal("ERR_CEDEGRID_LOCAL", format!("unexpected reply: {other:?}")),
+        LocalRequest::Ps => match local.runs() {
+            Ok(runs) => serde_json::json!({ "runs": runs }),
             Err(error) => refusal("ERR_CEDEGRID_LOCAL", format!("{error:#}")),
         },
-        LocalRequest::Stop { run_id } => match local.operator_request(Request::Cancel {
-            job_id: run_id.clone(),
-        }) {
-            Ok(Response::Error { message }) => refusal("ERR_CEDEGRID_STOP_REFUSED", message),
-            Ok(_) => serde_json::json!({ "run_id": run_id, "state": "stopping" }),
-            Err(error) => refusal("ERR_CEDEGRID_LOCAL", format!("{error:#}")),
+        LocalRequest::Logs {
+            run_id,
+            stdout_offset,
+            stderr_offset,
+        } => match local.logs(&run_id, stdout_offset, stderr_offset) {
+            Ok(reply) => reply,
+            Err(error) => refusal("ERR_CEDEGRID_LOGS", format!("{error:#}")),
+        },
+        LocalRequest::Stop { run_id } => match local.stop(&run_id) {
+            Ok(()) => serde_json::json!({ "run_id": run_id, "state": "draining" }),
+            Err(error) => refusal("ERR_CEDEGRID_STOP_REFUSED", format!("{error:#}")),
         },
     }
 }
 
-#[cfg(test)]
+// The local agent protects its state with namespace locks, which exist only on Unix.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::protocol::Response;
@@ -434,5 +609,67 @@ mod tests {
             4,
         )
         .unwrap();
+    }
+    /// A run counts as stopped only once its outcome confirms release; a non-replay-safe run's
+    /// coordinator flag alone does not make it unknown, and a missing outcome does.
+    #[test]
+    fn a_run_is_stopped_only_once_its_release_is_confirmed() {
+        use crate::state::{TaskRecord, TaskStatus};
+        let dir = crate::namespace::TestStateDir(
+            tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap(),
+        );
+        let local = LocalCoordinator::open(
+            dir.path(),
+            crate::state::StorageProfile::default(),
+            LOCAL_NODE,
+            4,
+        )
+        .unwrap();
+        let record = |status, assignment: Option<&str>| TaskRecord {
+            task_id: "run-1".to_owned(),
+            replay_safe: false,
+            status,
+            generation: 1,
+            assignment_id: assignment.map(str::to_owned),
+            receipt_hash: None,
+        };
+        let outcome = |assignment: &str, phase: &str, exit: &str, signal: &str| {
+            let attempt = dir.path().join("attempts").join(assignment);
+            std::fs::create_dir_all(&attempt).unwrap();
+            std::fs::write(
+                attempt.join("execution-outcome.json"),
+                format!(
+                    r#"{{"record":{{"task_id":"run-1","assignment_id":"{assignment}","generation":1,"class":"guaranteed","phase":"{phase}","resources":{{"cpu_millicores":1000,"ram_mib":512,"gpu_memory_mib":{{}}}},"identity":{{"pid":1234,"boot_id":"00000000-0000-0000-0000-000000000000","start_time":1,"assignment_id":"{assignment}","generation":1}},"backend":"rootless","evidence":[],"detail":""}},"exit_code":{exit},"termination_signal":{signal},"yielded":false,"process_handle":"","drain_started_ms":null,"termination_started_ms":null,"process_exit_ms":1,"release_confirmed_ms":2}}"#
+                ),
+            )
+            .unwrap();
+        };
+        let state = |record: &TaskRecord| local.view(record).state;
+        assert_eq!(state(&record(TaskStatus::Queued, None)), "starting");
+        assert_eq!(state(&record(TaskStatus::Assigned, Some("a"))), "running");
+        local.stopping.lock().unwrap().insert("run-1".to_owned());
+        assert_eq!(state(&record(TaskStatus::Assigned, Some("a"))), "draining");
+        // The coordinator's flag without an outcome is unknown, never stopped.
+        assert_eq!(
+            state(&record(TaskStatus::NeedsReconciliation, Some("a"))),
+            "needs_reconciliation"
+        );
+        // An outcome that does not confirm release does not end the run either.
+        outcome("a", "running", "null", "null");
+        assert_eq!(
+            state(&record(TaskStatus::NeedsReconciliation, Some("a"))),
+            "needs_reconciliation"
+        );
+        outcome("b", "released", "null", "15");
+        let view = local.view(&record(TaskStatus::NeedsReconciliation, Some("b")));
+        assert_eq!(
+            (view.state, view.exit_code, view.signal),
+            ("stopped", None, Some(15))
+        );
+        assert!(view.ended());
+        outcome("c", "released", "7", "null");
+        let view = local.view(&record(TaskStatus::NeedsReconciliation, Some("c")));
+        assert_eq!((view.state, view.exit_code), ("stopped", Some(7)));
+        assert_eq!(state(&record(TaskStatus::Cancelled, None)), "stopped");
     }
 }

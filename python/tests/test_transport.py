@@ -127,12 +127,18 @@ class TransportTests(unittest.TestCase):
             with self.assertRaises(DeadlineExceeded):queued.request('echo')
         finally:queued._request_lock.release()
     def test_dns_cannot_transmit_after_deadline(self):
+        # The lookup blocks until released, so the check does not depend on the runner's speed.
         from cedegrid import transport
         lookup=transport.socket.getaddrinfo
-        def slow_lookup(*args,**kwargs):time.sleep(.1);return lookup(*args,**kwargs)
-        client=self.client(timeout=.02);before=self.requests;start=time.monotonic()
+        release=threading.Event();finished=threading.Event()
+        def slow_lookup(*args,**kwargs):
+            try:release.wait(5);return lookup(*args,**kwargs)
+            finally:finished.set()
+        client=self.client(timeout=.02);before=self.requests
         with patch.object(transport.socket,'getaddrinfo',side_effect=slow_lookup):
             with self.assertRaises(DeadlineExceeded):client.request('echo')
-        self.assertLess(time.monotonic()-start,.09);time.sleep(.12);self.assertEqual(self.requests,before)
+            self.assertFalse(finished.is_set())
+            release.set();self.assertTrue(finished.wait(5))
+        time.sleep(.12);self.assertEqual(self.requests,before)
 
 if __name__=='__main__':unittest.main()

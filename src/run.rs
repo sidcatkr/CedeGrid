@@ -249,30 +249,194 @@ pub fn main(args: RunArgs) -> Result<i32> {
         }
         return Ok(0);
     }
-    // Follow the run until it ends.
-    let status = loop {
-        let runs = ask(&socket, &serde_json::json!({"op": "ps"}))?;
-        let status = runs["runs"]
-            .as_array()
-            .and_then(|runs| runs.iter().find(|run| run["task_id"] == run_id.as_str()))
-            .and_then(|run| run["status"].as_str())
-            .map(str::to_owned);
-        match status.as_deref() {
-            Some("queued" | "assigned" | "running") | None => {
-                std::thread::sleep(Duration::from_millis(200))
-            }
-            Some(_) => break status.unwrap_or_default(),
-        }
+    // Follow the run's output until it ends (FR-015); Ctrl-C asks the run to stop.
+    let Some(last) = follow(&socket, &run_id, true)? else {
+        // The user pressed Ctrl-C twice: the shell's code for an interrupt.
+        return Ok(130);
     };
+    let (state, code) = ending(&last);
     if args.json {
         println!(
             "{}",
-            serde_json::json!({"run_id": run_id, "status": status, "control_level": level.level, "control_reason": level.reason})
+            serde_json::json!({"run_id": run_id, "state": state, "exit_code": last["exit_code"], "signal": last["signal"], "control_level": level.level, "control_reason": level.reason})
         );
     } else {
-        eprintln!("cedegrid: run {run_id} {status}");
+        eprintln!("cedegrid: run {run_id} {}", how(&last));
     }
-    Ok(if status == "completed" { 0 } else { 1 })
+    Ok(code)
+}
+
+/// A finished run's state and the exit code `run` leaves with: the run's own, 128 plus the
+/// signal that ended it, or 1 when neither is known.
+fn ending(last: &serde_json::Value) -> (String, i32) {
+    let state = last["state"].as_str().unwrap_or("ended").to_owned();
+    let code = match (last["exit_code"].as_i64(), last["signal"].as_i64()) {
+        (Some(code), _) => i32::try_from(code).unwrap_or(1),
+        (None, Some(signal)) => i32::try_from(128 + signal).unwrap_or(1),
+        (None, None) => 1,
+    };
+    (state, code)
+}
+
+/// One phrase for how a run ended.
+fn how(last: &serde_json::Value) -> String {
+    let state = last["state"].as_str().unwrap_or("ended");
+    match (state, last["exit_code"].as_i64(), last["signal"].as_i64()) {
+        ("needs_reconciliation", _, _) => {
+            "needs reconciliation: the agent cannot confirm that its processes are gone".to_owned()
+        }
+        (_, Some(code), _) => format!("{state} with exit code {code}"),
+        (_, None, Some(signal)) => format!("{state} by signal {signal}"),
+        _ => state.to_owned(),
+    }
+}
+
+/// Ctrl-C presses since `follow` began.
+static INTERRUPTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(unix)]
+extern "C" fn interrupted(_: libc::c_int) {
+    INTERRUPTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Prints a run's output as it comes until the run ends, and returns the agent's last reply,
+/// or None when the user left the viewer first. With `stop_on_interrupt`, the first Ctrl-C asks
+/// the agent to stop the run and the viewer shows it drain; a second one leaves the viewer
+/// while the agent finishes the stop. Otherwise Ctrl-C leaves the run running.
+#[cfg(unix)]
+pub fn follow(
+    socket: &Path,
+    run_id: &str,
+    stop_on_interrupt: bool,
+) -> Result<Option<serde_json::Value>> {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+    // SAFETY: the handler only increments an atomic, which is async-signal-safe.
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            interrupted as extern "C" fn(libc::c_int) as libc::sighandler_t,
+        );
+    }
+    let (mut stdout_offset, mut stderr_offset) = (0u64, 0u64);
+    let mut stopped = false;
+    loop {
+        let presses = INTERRUPTS.load(Ordering::SeqCst);
+        if presses > 0 && !stop_on_interrupt {
+            return Ok(None);
+        }
+        if presses > 1 {
+            eprintln!("cedegrid: left the viewer; the agent ends run {run_id} after its drain");
+            return Ok(None);
+        }
+        if presses == 1 && !stopped {
+            ask(socket, &serde_json::json!({"op": "stop", "run_id": run_id}))?;
+            eprintln!("cedegrid: stopping run {run_id}; press Ctrl-C again to leave the viewer");
+            stopped = true;
+        }
+        let reply = ask(
+            socket,
+            &serde_json::json!({"op": "logs", "run_id": run_id, "stdout_offset": stdout_offset, "stderr_offset": stderr_offset}),
+        )?;
+        let out = reply["stdout"].as_str().unwrap_or_default();
+        let err = reply["stderr"].as_str().unwrap_or_default();
+        if !out.is_empty() {
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(out.as_bytes())?;
+            stdout.flush()?;
+        }
+        if !err.is_empty() {
+            let mut stderr = std::io::stderr().lock();
+            stderr.write_all(err.as_bytes())?;
+            stderr.flush()?;
+        }
+        let next = (
+            reply["stdout_offset"].as_u64().unwrap_or(stdout_offset),
+            reply["stderr_offset"].as_u64().unwrap_or(stderr_offset),
+        );
+        let drained = next == (stdout_offset, stderr_offset);
+        (stdout_offset, stderr_offset) = next;
+        if reply["ended"].as_bool().unwrap_or(false) && drained {
+            return Ok(Some(reply));
+        }
+        if drained {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+/// `cedegrid ps`: this user's runs.
+#[cfg(unix)]
+pub fn ps(json: bool) -> Result<i32> {
+    let socket = crate::agent::local::socket_path()?;
+    let runs = match std::os::unix::net::UnixStream::connect(&socket) {
+        Ok(_) => ask(&socket, &serde_json::json!({"op": "ps"}))?["runs"].clone(),
+        // No agent runs, so no run does either.
+        Err(_) => serde_json::json!([]),
+    };
+    if json {
+        println!("{}", serde_json::json!({ "runs": runs }));
+        return Ok(0);
+    }
+    let header = ["RUN", "STATE", "EXIT"].map(str::to_owned).to_vec();
+    let rows: Vec<Vec<String>> = std::iter::once(header)
+        .chain(runs.as_array().into_iter().flatten().map(|run| {
+            let exit = match (run["exit_code"].as_i64(), run["signal"].as_i64()) {
+                (Some(code), _) => code.to_string(),
+                (None, Some(signal)) => format!("signal {signal}"),
+                (None, None) => "-".to_owned(),
+            };
+            vec![
+                run["run_id"].as_str().unwrap_or_default().to_owned(),
+                run["state"].as_str().unwrap_or_default().to_owned(),
+                exit,
+            ]
+        }))
+        .collect();
+    for line in crate::explain::table(&rows, 0) {
+        println!("{line}");
+    }
+    Ok(0)
+}
+
+/// `cedegrid logs <run> [-f]`.
+#[cfg(unix)]
+pub fn logs(run_id: &str, follow_on: bool) -> Result<i32> {
+    use std::io::Write;
+    let socket = crate::agent::local::socket_path()?;
+    if follow_on {
+        follow(&socket, run_id, false)?;
+        return Ok(0);
+    }
+    let (mut stdout_offset, mut stderr_offset) = (0u64, 0u64);
+    loop {
+        let reply = ask(
+            &socket,
+            &serde_json::json!({"op": "logs", "run_id": run_id, "stdout_offset": stdout_offset, "stderr_offset": stderr_offset}),
+        )?;
+        std::io::stdout().write_all(reply["stdout"].as_str().unwrap_or_default().as_bytes())?;
+        std::io::stderr().write_all(reply["stderr"].as_str().unwrap_or_default().as_bytes())?;
+        let next = (
+            reply["stdout_offset"].as_u64().unwrap_or(stdout_offset),
+            reply["stderr_offset"].as_u64().unwrap_or(stderr_offset),
+        );
+        if next == (stdout_offset, stderr_offset) {
+            return Ok(0);
+        }
+        (stdout_offset, stderr_offset) = next;
+    }
+}
+
+/// `cedegrid stop <run>`.
+#[cfg(unix)]
+pub fn stop(run_id: &str) -> Result<i32> {
+    let socket = crate::agent::local::socket_path()?;
+    ask(
+        &socket,
+        &serde_json::json!({"op": "stop", "run_id": run_id}),
+    )?;
+    eprintln!("cedegrid: stopping run {run_id}");
+    Ok(0)
 }
 
 #[cfg(not(unix))]
