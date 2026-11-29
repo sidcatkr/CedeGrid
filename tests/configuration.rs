@@ -1576,7 +1576,22 @@ fn the_supervisor_writes_the_target_files_the_sdks_read() {
     let written: Value =
         serde_json::from_slice(&fs::read(fresh.path().join(TARGET_FILE)).unwrap()).unwrap();
     assert_eq!(written, case("TF-06")["file"]);
-    for id in ["TF-01", "TF-02", "TF-03", "TF-06"] {
+    // A core grant on a fresh channel writes exactly TF-09 (003 FR-043), and the same grant
+    // again writes nothing new.
+    let granted = StateDir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
+    let mut channel = TargetChannel::new(5000);
+    channel
+        .publish_granted(vec![0, 4], &[granted.path().to_owned()])
+        .unwrap();
+    let written: Value =
+        serde_json::from_slice(&fs::read(granted.path().join(TARGET_FILE)).unwrap()).unwrap();
+    assert_eq!(written, case("TF-09")["file"]);
+    fs::remove_file(granted.path().join(TARGET_FILE)).unwrap();
+    channel
+        .publish_granted(vec![0, 4], &[granted.path().to_owned()])
+        .unwrap();
+    assert!(!granted.path().join(TARGET_FILE).exists());
+    for id in ["TF-01", "TF-02", "TF-03", "TF-06", "TF-09"] {
         let file = case(id)["file"].clone();
         let target: ResourceTarget = serde_json::from_value(file.clone()).unwrap();
         assert_eq!(serde_json::to_value(&target).unwrap(), file, "{id}");

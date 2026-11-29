@@ -1,7 +1,7 @@
 export { Client, commandTask, TASK_STATUSES, TERMINAL_TASK_STATUSES, CONTENTION_RESOURCES, CONTENTION_MODES } from './client';
 export type { RpcReply, StatusCollection, StatusFilters, Artifact, CommandOptions, TaskStatus, ContentionResource, ContentionMode } from './client';
 export { WorkerContext, ManagedChild, spawnManaged, ResourceSignals } from './worker';
-export type { WorkerDescriptor, AttemptIdentity, SealedArtifact, PublicationHandle, SpawnOptions, SupervisorTransport, ResourceTargets, ResourceAllowance } from './worker';
+export type { WorkerDescriptor, AttemptIdentity, SealedArtifact, PublicationHandle, SpawnOptions, SupervisorTransport, ResourceTargets, ResourceAllowance, GrantedCores } from './worker';
 export { parseJson, stringifyJson, integer, I64_MIN, I64_MAX, U64_MAX } from './codec';
 export type { JsonValue, IntegerInput } from './codec';
 export { loadClientConfig } from './config';

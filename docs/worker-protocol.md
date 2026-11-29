@@ -122,10 +122,15 @@ starts. `WorkerContext.resource_allowance()` and
 work's fair share, so save progress now. It comes once per breach episode, whoever caused
 the breach; a task above the share gets a memory hint instead. It is not a drain and asks
 for no memory back, and a hook registered after a request was handled is not called
-for it. `ResourceSignals.from_env()` needs only the two environment variables, so
+for it. A run started with `cedegrid run` on Linux may get `granted_cores` and
+`granted_cpus`: how many CPUs it may use now and their IDs, while CedeGrid gives CPU back by
+cores instead of pauses. `granted_cores()` returns them, and `on_granted_cores(callback)` calls
+`callback(count, cpu_ids)` at once when a grant stands, then after each change. It is
+advisory, for example for `torch.set_num_threads(count)`; a worker that ignores it keeps
+running. `ResourceSignals.from_env()` needs only the two environment variables, so
 managed children can use it. The TypeScript names are `resourceTargets()`,
 `onResourceTarget()`, `resourceAllowance()`, `onResourceAllowance()`,
-`onSaveProgress()` and `ResourceSignals.fromEnv()`.
+`onSaveProgress()`, `grantedCores()`, `onGrantedCores()` and `ResourceSignals.fromEnv()`.
 
 Call `safe_point()` or `draining()` at natural safe points, such as once per batch or
 per step. A call re-reads the target file only when its stat identity changed or the file

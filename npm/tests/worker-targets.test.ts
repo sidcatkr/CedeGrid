@@ -198,6 +198,34 @@ test('allowance hooks fire now and on each change, apart from targets', () => {
     finally { f.done(); }
 });
 
+test('granted-cores hooks fire now and after each change', () => {
+    const f = fixture();
+    try {
+        const seen: Array<[number, number[]]> = [];
+        const targets: bigint[] = [];
+        f.context.onResourceTarget(t => targets.push(t.sequence));
+        const file: Record<string, unknown> = { version: 1, sequence: 0, deadline_unix_ms: 0, step: 'none', targets: {}, granted_cores: 2, granted_cpus: [0, 4] };
+        writeFileSync(f.targetFile, JSON.stringify(file));
+        // A hook registered while a grant stands is called with it at once.
+        f.context.onGrantedCores((count, cpus) => seen.push([count, cpus]));
+        f.context.draining();
+        f.context.draining();
+        assert.deepEqual([seen, targets], [[[2, [0, 4]]], []]);
+        assert.deepEqual(f.context.grantedCores(), { count: 2, cpus: [0, 4] });
+        // The same grant beside a new target calls no grant hook again.
+        Object.assign(file, { sequence: 1, step: 'hint', targets: { cpu_millicores: 2000 } });
+        writeFileSync(f.targetFile, JSON.stringify(file));
+        f.context.draining();
+        assert.deepEqual([seen, targets], [[[2, [0, 4]]], [1n]]);
+        Object.assign(file, { granted_cores: 4, granted_cpus: [0, 1, 4, 5] });
+        writeFileSync(f.targetFile, JSON.stringify(file));
+        f.context.draining();
+        assert.deepEqual(seen, [[2, [0, 4]], [4, [0, 1, 4, 5]]]);
+        assert.throws(() => f.context.onGrantedCores(undefined as unknown as () => void));
+    }
+    finally { f.done(); }
+});
+
 test('save-progress hooks fire once per new value, apart from targets', () => {
     const f = fixture();
     try {
@@ -248,6 +276,7 @@ test('target file interop cases', () => {
             assert.deepEqual(t && { sequence: Number(t.sequence), deadline_unix_ms: Number(t.deadlineUnixMs), step: t.step, cpu_millicores: number(t.cpuMillicores), ram_mib: number(t.ramMib), gpu_memory_mib: gpu(t.gpuMemoryMib) }, c.targets, c.id);
             assert.deepEqual(a && { sequence: Number(a.sequence), cpu_millicores: number(a.cpuMillicores), ram_mib: number(a.ramMib), gpu_memory_mib: gpu(a.gpuMemoryMib) }, c.allowance, c.id);
             assert.equal(Number(signals.saveProgressSequence()), c.save_progress, c.id);
+            assert.deepEqual(signals.grantedCores(), c.granted ?? null, c.id);
         }
     }
     finally { f.done(); }

@@ -158,6 +158,12 @@ pub struct ResourceTarget {
     /// Rises once per save-progress request (FR-075).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub save_progress_sequence: u64,
+    /// How many CPUs the run may use now, and their IDs, while its affinity lever holds it
+    /// (003 FR-043, contracts/worker-events.md). Advisory for the worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_cores: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_cpus: Option<Vec<u32>>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -225,6 +231,7 @@ pub struct TargetChannel {
     allowance: Option<TargetAmounts>,
     allowance_sequence: u64,
     save_progress_sequence: u64,
+    granted_cpus: Option<Vec<u32>>,
 }
 
 impl TargetChannel {
@@ -280,6 +287,25 @@ impl TargetChannel {
         self.write(directories)
     }
 
+    /// Publish the CPUs the run's affinity lever holds it on, with the targets, allowance and
+    /// sequences as last published; nothing is written when they are unchanged (003 FR-043).
+    pub fn publish_granted(
+        &mut self,
+        cpus: Vec<u32>,
+        directories: &[std::path::PathBuf],
+    ) -> Result<()> {
+        if self.granted_cpus.as_ref() == Some(&cpus) {
+            return Ok(());
+        }
+        // A write that failed is tried again with the next grant.
+        let previous = self.granted_cpus.replace(cpus);
+        let result = self.write(directories);
+        if result.is_err() {
+            self.granted_cpus = previous;
+        }
+        result
+    }
+
     /// Write the current hints with the next sequence; no hints relax them.
     pub fn publish(&mut self, directories: &[std::path::PathBuf]) -> Result<()> {
         self.sequence += 1;
@@ -322,6 +348,11 @@ impl TargetChannel {
             allowance: self.allowance.clone(),
             allowance_sequence: self.allowance_sequence,
             save_progress_sequence: self.save_progress_sequence,
+            granted_cores: self
+                .granted_cpus
+                .as_ref()
+                .and_then(|cpus| u32::try_from(cpus.len()).ok()),
+            granted_cpus: self.granted_cpus.clone(),
         };
         let mut result = Ok(());
         for directory in directories {

@@ -178,7 +178,8 @@ Then the implementation:
   - *In part (001 thread, `bdd6ec3`, 2026-11-26):* the policy half: fair-share reporting in `src/policy/`; the agent side in `src/agent/service.rs` waits for the core lever.
 - [ ] T048 [P] [US6] Test first in tests/tracked.rs, for Tracked RAM: no cap and no address-space limit; hints start one hint deadline earlier; a drain checkpoints and resumes when available memory clears the floor for the calm window.
 - [ ] T049 [US6] Implement Tracked RAM handling (research R9).
-- [ ] T050 [US6] The `granted_cores` worker event (contracts/worker-events.md): tests first in Rust, Python and TypeScript with the contract fixture, then implementation in src/actuation.rs, python/cedegrid/worker.py and npm/src/.
+- [x] T050 [US6] The `granted_cores` worker event (contracts/worker-events.md): tests first in Rust, Python and TypeScript with the contract fixture, then implementation in src/actuation.rs, python/cedegrid/worker.py and npm/src/.
+  - *Done (2026-11-29):* `granted_cores` and `granted_cpus` in the target file (`TargetChannel::publish_granted`, written by the supervisor's `cores` handling), `granted_cores()` / `on_granted_cores` in Python and `grantedCores()` / `onGrantedCores` in TypeScript, fixture cases TF-09 and TF-10. The Full level's count waits for T037.
 
 Native gates and docs:
 - [ ] T051 [US6] Gate G1: Full and forced Tracked side by side on the same host; record the evidence in specs/003-everyday-cli/native-gates.md. Pass: Tracked gives CPU back within one monitor interval of Full and gives back at least 90% of Full's amount (SC-004), and the worker gate stays under the launch barrier with Full's transient scope.

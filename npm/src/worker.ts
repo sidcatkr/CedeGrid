@@ -202,16 +202,35 @@ function amounts(value: any): { cpu?: bigint; ram?: bigint; gpu: Record<string, 
         return null;
     return { cpu, ram, gpu: { ...gpu } };
 }
-type Signals = [ResourceTargets | null, ResourceAllowance | null, bigint];
+/** How many CPUs the run may use now, and their IDs (003 FR-043). */
+export interface GrantedCores {
+    count: number;
+    cpus: number[];
+}
+type Signals = [ResourceTargets | null, ResourceAllowance | null, bigint, GrantedCores | null];
+/** What a missing, unreadable or invalid file carries: no target, allowance, request or grant. */
+const nothing = (): Signals => [null, null, 0n, null];
+/** The core grant of a target file, or null when absent or invalid: the count must be the
+ * number of distinct CPU IDs. */
+function granted(value: any): GrantedCores | null {
+    const { granted_cores: count, granted_cpus: cpus } = value;
+    if (!amount(count) || count < 1n || !Array.isArray(cpus) || !cpus.every(amount))
+        return null;
+    if (new Set(cpus.map(String)).size !== cpus.length || BigInt(cpus.length) !== count)
+        return null;
+    return { count: Number(count), cpus: cpus.map(Number) };
+}
+const sameGrant = (a: GrantedCores | null | undefined, b: GrantedCores | null | undefined) =>
+    !!a && !!b && a.count === b.count && a.cpus.length === b.cpus.length && a.cpus.every((cpu, i) => cpu === b.cpus[i]);
 /** A target file modified this recently is parsed again: one mtime tick can hide a rewrite (R5). */
 const RECENT_NS = 50_000_000n;
 /** After a failed ack write the next attempt waits this long, so a full disk is not retried
  * and logged on every read. */
 const ACK_RETRY_MS = 1000;
-/** Parse a target file into targets, allowance and the save-progress sequence, or null when it
- * could not be read, so the caller reads it again. An invalid or newer-version file is none of
- * them; sequence 0 means no target was published yet, and an invalid allowance or
- * save-progress sequence is ignored without losing the target. */
+/** Parse a target file into targets, allowance, the save-progress sequence and the core grant,
+ * or null when it could not be read, so the caller reads it again. An invalid or newer-version
+ * file is none of them; sequence 0 means no target was published yet, and an invalid
+ * allowance, save-progress sequence or grant is ignored without losing the target. */
 function readSignals(path: string): Signals | null {
     let text: string;
     try {
@@ -225,14 +244,14 @@ function readSignals(path: string): Signals | null {
         value = parseJson(text);
     }
     catch {
-        return [null, null, 0n];
+        return nothing();
     }
     if (!value || typeof value !== 'object' || Array.isArray(value) || value.version !== 1n)
-        return [null, null, 0n];
+        return nothing();
     const { sequence, deadline_unix_ms: deadline, step } = value;
     const targets = amounts(value.targets);
     if (!amount(sequence) || !amount(deadline) || typeof step !== 'string' || !targets)
-        return [null, null, 0n];
+        return nothing();
     const allowance = amounts(value.allowance);
     const allowanceSequence = value.allowance_sequence ?? 0n;
     const saveProgress = value.save_progress_sequence ?? 0n;
@@ -240,6 +259,7 @@ function readSignals(path: string): Signals | null {
         sequence > 0n ? { sequence, deadlineUnixMs: deadline, step, cpuMillicores: targets.cpu, ramMib: targets.ram, gpuMemoryMib: targets.gpu } : null,
         allowance && amount(allowanceSequence) && allowanceSequence > 0n ? { sequence: allowanceSequence, cpuMillicores: allowance.cpu, ramMib: allowance.ram, gpuMemoryMib: allowance.gpu } : null,
         amount(saveProgress) ? saveProgress : 0n,
+        granted(value),
     ];
 }
 /** Drain and resource-target signals from CEDEGRID_DRAIN_FILE and
@@ -248,13 +268,15 @@ export class ResourceSignals {
     private readonly hooks: Array<(targets: ResourceTargets) => void> = [];
     private readonly allowanceHooks: Array<(allowance: ResourceAllowance) => void> = [];
     private readonly saveHooks: Array<(sequence: bigint) => void> = [];
+    private readonly grantedHooks: Array<(count: number, cpus: number[]) => void> = [];
+    private grantedNotified?: GrantedCores;
     private notified?: bigint;
     private allowanceNotified?: bigint;
     private saveNotified = 0n;
     private acked?: bigint;
     private ackFailedAt?: number;
     private identity?: string | null;
-    private cached: Signals = [null, null, 0n];
+    private cached: Signals = nothing();
     constructor(readonly drainFile?: string, readonly targetFile?: string) { }
     static fromEnv(): ResourceSignals { return new ResourceSignals(process.env.CEDEGRID_DRAIN_FILE || undefined, process.env.CEDEGRID_RESOURCE_TARGET_FILE || undefined); }
     /** Parse the file again when its stat identity changed or its mtime is within 50 ms of
@@ -263,7 +285,7 @@ export class ResourceSignals {
      * so a failed read is tried again. */
     private read(): Signals {
         if (!this.targetFile)
-            return [null, null, 0n];
+            return nothing();
         let identity: string | null = null;
         let recent = false;
         try {
@@ -276,7 +298,7 @@ export class ResourceSignals {
         }
         if (identity === null) {
             this.identity = null;
-            this.cached = [null, null, 0n];
+            this.cached = nothing();
         }
         else if (identity !== this.identity || recent) {
             const read = readSignals(this.targetFile);
@@ -286,7 +308,7 @@ export class ResourceSignals {
             }
             else if (identity !== this.identity) {
                 this.identity = undefined;
-                this.cached = [null, null, 0n];
+                this.cached = nothing();
             }
         }
         this.acknowledge(this.cached[0] ? this.cached[0].sequence : 0n);
@@ -296,6 +318,25 @@ export class ResourceSignals {
     resourceAllowance(): ResourceAllowance | null { return this.read()[1]; }
     /** How many save-progress requests the supervisor has published, 0n for none. */
     saveProgressSequence(): bigint { return this.read()[2]; }
+    /** How many CPUs the run may use now and their IDs, or null when no grant is published. */
+    grantedCores(): GrantedCores | null {
+        const grant = this.read()[3];
+        return grant && { count: grant.count, cpus: [...grant.cpus] };
+    }
+    /** Call `callback(count, cpuIds)` now when a grant is published, then after each change.
+     * Advisory: a worker that ignores it keeps running. */
+    onGrantedCores(callback: (count: number, cpus: number[]) => void): void {
+        if (typeof callback !== 'function')
+            throw new ValidationError('granted-cores callback must be a function');
+        this.grantedHooks.push(callback);
+        const grant = this.read()[3];
+        if (!grant)
+            return;
+        if (!sameGrant(grant, this.grantedNotified))
+            this.poll();
+        else
+            ResourceSignals.call(() => callback(grant.count, [...grant.cpus]), undefined);
+    }
     /** Call `callback` now with the current target, then once per new one. */
     onResourceTarget(callback: (targets: ResourceTargets) => void): void {
         if (typeof callback !== 'function')
@@ -333,7 +374,7 @@ export class ResourceSignals {
     }
     /** Read the file and call each hook once per new sequence of its kind. */
     poll(): ResourceTargets | null {
-        const [targets, allowance, saveProgress] = this.read();
+        const [targets, allowance, saveProgress, grant] = this.read();
         if (targets && (this.notified === undefined || targets.sequence > this.notified)) {
             this.notified = targets.sequence;
             for (const callback of [...this.hooks])
@@ -348,6 +389,11 @@ export class ResourceSignals {
             this.saveNotified = saveProgress;
             for (const callback of [...this.saveHooks])
                 ResourceSignals.call(callback, saveProgress);
+        }
+        if (grant && !sameGrant(grant, this.grantedNotified) && this.grantedHooks.length > 0) {
+            this.grantedNotified = grant;
+            for (const callback of [...this.grantedHooks])
+                ResourceSignals.call(() => callback(grant.count, [...grant.cpus]), undefined);
         }
         return targets;
     }
@@ -438,6 +484,10 @@ export class WorkerContext {
     onResourceAllowance(callback: (allowance: ResourceAllowance) => void): void { this.signals.onResourceAllowance(callback); }
     /** Call `callback(sequence)` once per new save-progress request, during drain polls (FR-075). */
     onSaveProgress(callback: (sequence: bigint) => void): void { this.signals.onSaveProgress(callback); }
+    /** How many CPUs the run may use now and their IDs, or null (003 FR-043). */
+    grantedCores(): GrantedCores | null { return this.signals.grantedCores(); }
+    /** Call `callback(count, cpuIds)` now when a grant is published, then after each change, during drain polls. Advisory (003 FR-043). */
+    onGrantedCores(callback: (count: number, cpus: number[]) => void): void { this.signals.onGrantedCores(callback); }
     draining(): boolean { const requested = this.signals.draining(); if (requested && !this.drainNotified) {
         this.drainNotified = true;
         // A failing hook is logged like a resource hook; the rest run and the drain stands.

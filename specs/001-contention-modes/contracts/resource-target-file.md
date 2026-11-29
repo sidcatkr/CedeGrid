@@ -64,6 +64,12 @@ fsync, and renaming it over the target.
   it is not a drain and asks for no memory back, and it keeps `sequence`, `step`, `targets` and
   the allowance. Both SDKs call each `on_save_progress` hook once per new value. Readers that do
   not know the key ignore it.
+- **Core grant (003 FR-043).** Optional `granted_cores` and `granted_cpus`, published also
+  without a target while a `cedegrid run` on Linux gives CPU back through its affinity lever:
+  how many CPUs the run may use now, and their IDs. The supervisor rewrites the file when the
+  grant changes and keeps `sequence`, `step`, `targets` and the allowance. A reader ignores a
+  grant whose count is not the number of distinct IDs (fixture cases TF-09, TF-10), and readers
+  that do not know the keys ignore them.
 - **Reading cost (item 029).** The SDKs re-read and parse the file only when its stat identity
   (inode, size, modification time in nanoseconds) changes; a writer that replaces the file by an
   atomic rename always gives it a new inode, so a rewrite within one mtime tick is still seen.

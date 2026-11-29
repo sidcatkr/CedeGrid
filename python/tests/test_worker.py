@@ -278,6 +278,28 @@ class ResourceTargetTests(unittest.TestCase):
         self.context.on_resource_allowance(lambda a: late.append(a.sequence))
         self.assertEqual(late, [2])
         self.assertEqual(self.context.resource_allowance().ram_mib, 16384)
+    def test_granted_cores_hooks_fire_now_and_after_each_change(self):
+        seen, targets = [], []
+        self.context.on_resource_target(lambda t: targets.append(t.sequence))
+        file = {'version':1,'sequence':0,'deadline_unix_ms':0,'step':'none','targets':{},
+                'granted_cores':2,'granted_cpus':[0,4]}
+        self.write_file(file)
+        # A hook registered while a grant stands is called with it at once.
+        self.context.on_granted_cores(lambda count, cpus: seen.append((count, cpus)))
+        self.context.draining(); self.context.draining()
+        self.assertEqual((seen, targets), ([(2, [0, 4])], []))
+        self.assertEqual(self.context.granted_cores(), (2, [0, 4]))
+        # The same grant beside a new target calls no grant hook again.
+        file.update(sequence=1, step='hint', targets={'cpu_millicores':2000})
+        self.write_file(file)
+        self.context.draining()
+        self.assertEqual((seen, targets), ([(2, [0, 4])], [1]))
+        file.update(granted_cores=4, granted_cpus=[0,1,4,5])
+        self.write_file(file)
+        self.context.draining()
+        self.assertEqual(seen, [(2, [0, 4]), (4, [0, 1, 4, 5])])
+        with self.assertRaises(ValueError):
+            self.context.on_granted_cores(None)
     def test_save_progress_hooks_fire_once_per_new_value_apart_from_targets(self):
         targets, allowances, saves = [], [], []
         self.context.on_resource_target(lambda t: targets.append(t.sequence))
@@ -404,6 +426,8 @@ class ResourceTargetTests(unittest.TestCase):
             self.assertEqual(got_targets, case['targets'], case['id'])
             self.assertEqual(got_allowance, case['allowance'], case['id'])
             self.assertEqual(signals.save_progress_sequence(), case['save_progress'], case['id'])
+            granted = case.get('granted')
+            self.assertEqual(signals.granted_cores(), granted and (granted['count'], granted['cpus']), case['id'])
     def test_worker_context_cases(self):
         import json
         from cedegrid.errors import ValidationError

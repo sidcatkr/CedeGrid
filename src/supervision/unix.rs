@@ -1140,6 +1140,14 @@ fn apply_runtime_commands(
                 if new || change.worth_reporting() {
                     report("cores_held", &request.assignment_id, change.describe(&cpus));
                 }
+                // The worker learns its grant through the target file (worker-events.md).
+                if let Err(error) = targets.publish_granted(cpus.clone(), directories) {
+                    report(
+                        "granted_cores_unavailable",
+                        &request.assignment_id,
+                        format!("granted cores unavailable to the worker: {error:#}"),
+                    );
+                }
                 cores.target = Some(cpus);
             }
             SupervisorCommand::Allowance { allowance } => {

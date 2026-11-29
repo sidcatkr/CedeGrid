@@ -116,6 +116,20 @@ def _amounts(value):
     return cpu, ram, dict(gpu)
 
 
+def _granted(value):
+    """The core grant of a target file as (count, CPU IDs), or None when absent or invalid:
+    the count must be the number of distinct CPU IDs (003 FR-043)."""
+    count, cpus = value.get("granted_cores"), value.get("granted_cpus")
+    if type(count) is not int or count < 1 or not isinstance(cpus, list):
+        return None
+    if not all(type(c) is int and c >= 0 for c in cpus) or len(set(cpus)) != len(cpus) or len(cpus) != count:
+        return None
+    return count, tuple(cpus)
+
+
+# What a missing, unreadable or invalid file carries: no target, allowance, request or grant.
+_NOTHING = (None, None, 0, None)
+
 # A target file modified this recently is parsed again: one mtime tick can hide a rewrite (R5).
 _RECENT_NS = 50_000_000
 # After a failed ack write the next attempt waits this long, so a full disk is not retried and
@@ -124,34 +138,34 @@ _ACK_RETRY_S = 1.0
 
 
 def _read_signals(path: Path):
-    """Parse a target file into (targets, allowance, save-progress sequence), or None when
-    it could not be read, so the caller reads it again. An invalid or newer-version file is
-    none of them; sequence 0 means no target was published yet, and an invalid allowance
-    or save-progress sequence is ignored without losing the target."""
+    """Parse a target file into (targets, allowance, save-progress sequence, core grant), or
+    None when it could not be read, so the caller reads it again. An invalid or newer-version
+    file is none of them; sequence 0 means no target was published yet, and an invalid
+    allowance, save-progress sequence or grant is ignored without losing the target."""
     from .codec import parse_json
     try:
         text = path.read_text(encoding="utf-8")
     except UnicodeDecodeError:
-        return None, None, 0
+        return _NOTHING
     except OSError:
         return None
     try:
         value = parse_json(text)
     except ValueError:
-        return None, None, 0
+        return _NOTHING
     if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != 1:
-        return None, None, 0
+        return _NOTHING
     sequence, deadline, step = (value.get(k) for k in ("sequence", "deadline_unix_ms", "step"))
     def amount(v): return type(v) is int and v >= 0
     targets = _amounts(value.get("targets"))
     if not (amount(sequence) and amount(deadline) and type(step) is str and targets is not None):
-        return None, None, 0
+        return _NOTHING
     allowance, allowance_sequence = _amounts(value.get("allowance")), value.get("allowance_sequence", 0)
     allowance = (ResourceAllowance(allowance_sequence, *allowance)
                  if allowance is not None and amount(allowance_sequence) and allowance_sequence > 0 else None)
     save_progress = value.get("save_progress_sequence", 0)
     return ((ResourceTargets(sequence, deadline, step, *targets) if sequence > 0 else None), allowance,
-            save_progress if amount(save_progress) else 0)
+            save_progress if amount(save_progress) else 0, _granted(value))
 
 
 class ResourceSignals:
@@ -163,7 +177,8 @@ class ResourceSignals:
         self._hooks, self._notified, self._acked = [], None, None
         self._allowance_hooks, self._allowance_notified = [], None
         self._save_hooks, self._save_notified = [], 0
-        self._identity, self._cached = (), (None, None, 0)
+        self._granted_hooks, self._granted_notified = [], None
+        self._identity, self._cached = (), _NOTHING
         self._drain_unreadable = False
         self._ack_failed_at = None
 
@@ -196,20 +211,20 @@ class ResourceSignals:
         keep the size and a reused inode (R5). The identity is kept only after a read that
         succeeded, so a failed read is tried again."""
         if self.target_file is None:
-            return None, None, 0
+            return _NOTHING
         try:
             stat = self.target_file.stat()
             identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
         except OSError:
             identity = None
         if identity is None:
-            self._identity, self._cached = None, (None, None, 0)
+            self._identity, self._cached = None, _NOTHING
         elif identity != self._identity or stat.st_mtime_ns > time.time_ns() - _RECENT_NS:
             read = _read_signals(self.target_file)
             if read is not None:
                 self._identity, self._cached = identity, read
             elif identity != self._identity:
-                self._identity, self._cached = (), (None, None, 0)
+                self._identity, self._cached = (), _NOTHING
         self._acknowledge(self._cached[0].sequence if self._cached[0] else 0)
         return self._cached
 
@@ -222,6 +237,27 @@ class ResourceSignals:
     def save_progress_sequence(self) -> int:
         """How many save-progress requests the supervisor has published, 0 for none."""
         return self._read()[2]
+
+    def granted_cores(self):
+        """How many CPUs the run may use now and their IDs, as (count, [cpu, ...]), or None
+        when the supervisor published no grant (003 FR-043)."""
+        granted = self._read()[3]
+        return None if granted is None else (granted[0], list(granted[1]))
+
+    def on_granted_cores(self, callback):
+        """Call `callback(count, cpu_ids)` now when a grant is published, then after each
+        change. Advisory: a worker that ignores it keeps running; for example
+        `torch.set_num_threads(count)`."""
+        if not callable(callback):
+            raise ValueError("granted-cores callback must be callable")
+        self._granted_hooks.append(callback)
+        granted = self._read()[3]
+        if granted is None:
+            return
+        if granted != self._granted_notified:
+            self.poll()
+        else:
+            self._call(callback, granted[0], list(granted[1]))
 
     def on_resource_target(self, callback):
         """Call `callback(targets)` now with the current target, then once per new one."""
@@ -260,7 +296,7 @@ class ResourceSignals:
 
     def poll(self) -> ResourceTargets | None:
         """Read the file and call each hook once per new sequence of its kind."""
-        targets, allowance, save_progress = self._read()
+        targets, allowance, save_progress, granted = self._read()
         if targets is not None and (self._notified is None or targets.sequence > self._notified):
             self._notified = targets.sequence
             for callback in list(self._hooks):
@@ -274,6 +310,10 @@ class ResourceSignals:
             self._save_notified = save_progress
             for callback in list(self._save_hooks):
                 self._call(callback, save_progress)
+        if granted is not None and granted != self._granted_notified and self._granted_hooks:
+            self._granted_notified = granted
+            for callback in list(self._granted_hooks):
+                self._call(callback, granted[0], list(granted[1]))
         return targets
 
     def draining(self) -> bool:
@@ -281,10 +321,10 @@ class ResourceSignals:
         return self._drain_requested()
 
     @staticmethod
-    def _call(callback, targets):
+    def _call(callback, *values):
         """A failing hook is logged and never stops the poll."""
         try:
-            callback(targets)
+            callback(*values)
         except Exception:
             _log.warning("resource-target hook failed", exc_info=True)
 
@@ -373,6 +413,15 @@ class WorkerContext:
         """Call `callback(allowance)` now with the current allowance, then once per
         new one, during drain polls (FR-071)."""
         self._signals.on_resource_allowance(callback)
+
+    def granted_cores(self):
+        """How many CPUs the run may use now and their IDs, or None (003 FR-043)."""
+        return self._signals.granted_cores()
+
+    def on_granted_cores(self, callback):
+        """Call `callback(count, cpu_ids)` now when a grant is published, then after each
+        change, during drain polls. Advisory (003 FR-043)."""
+        self._signals.on_granted_cores(callback)
 
     def on_save_progress(self, callback):
         """Call `callback(sequence)` once per new save-progress request, during drain
