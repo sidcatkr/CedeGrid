@@ -25,6 +25,26 @@ for await (const task of client.iterStatus('tasks', { jobId: 'job' })) {
 }
 ```
 
+To run many independent pieces of work, build one task for each and submit them as the tasks
+of one job:
+
+```ts
+const tasks = Array.from({ length: 500 }, (_, n) => commandTask(`part-${n}`,
+  ['python3', '/work/part.py', String(n)], '/work', { singleProcess: true, noEscape: true }));
+await client.submitBatch('parts', 'pool', tasks);
+```
+
+The job reaches the coordinator in one request and one commit, so the agent gets the whole
+burst at once. Tasks sent as separate jobs arrive one commit at a time, and the agent waits
+until they stop arriving before it starts them. Each task still runs, retries and reports its
+result on its own; the job has one priority, and `cancel` ends all of its tasks. Before
+sending, `submitBatch` rejects with `ValidationError` an empty array, a repeated task ID, more
+than `MAX_JOB_TASKS` (100,000) tasks, or a request over `MAX_REQUEST_BYTES` (3 MiB). The byte
+limit usually comes first: a small command task is about 300 bytes, so one request holds about
+10,000. Split a larger batch into several jobs. The coordinator accepts or refuses the whole
+job, and refuses a task ID that another job already uses. After a lost acknowledgement, send
+the same array again with the same job ID.
+
 Client files are strict TOML 1.0:
 
 ```toml

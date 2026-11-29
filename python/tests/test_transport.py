@@ -9,7 +9,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
-from cedegrid import Client, RemoteError, DeadlineExceeded, ValidationError, command_task, parse_json, stringify_json
+from cedegrid import Client, RemoteError, DeadlineExceeded, ValidationError, command_task, parse_json, stringify_json, MAX_JOB_TASKS, MAX_REQUEST_BYTES
 
 class TransportTests(unittest.TestCase):
     @classmethod
@@ -97,6 +97,41 @@ class TransportTests(unittest.TestCase):
                     self.assertEqual(set(grant),{'confirmed','requested_unix_ms'},case['id'])
                     self.assertTrue(grant['confirmed'],case['id'])
             self.assertEqual(sent['contention'],wire,case['id'])
+    def test_submit_batch_sends_one_job_and_refuses_before_sending(self):
+        client=self.client()
+        tasks=[command_task(f'batch-{i}',['worker',str(i)],'/home/user') for i in range(3)]
+        before=self.requests
+        body=client.submit_batch('job','pool',tasks,priority=5)['body']
+        self.assertEqual(self.requests,before+1)
+        self.assertEqual(body,{'op':'submit','job':{'job_id':'job','pool_id':'pool','priority':5,'tasks':tasks}})
+        # About 1.3 KiB a task, so 3000 of them pass 3 MiB.
+        large=[command_task(f'large-{i}',['worker','x'*1024],'/home/user') for i in range(3000)]
+        refused={
+            'empty':(('job','pool',[]),{}),
+            'not a list':(('job','pool',tasks[0]),{}),
+            'too many':(('job','pool',[tasks[0]]*(MAX_JOB_TASKS+1)),{}),
+            'no task ID':(('job','pool',[tasks[0],{'argv':['worker']}]),{}),
+            'duplicate':(('job','pool',(tasks[0],tasks[1],tasks[0])),{}),
+            'empty job ID':(('','pool',tasks),{}),
+            'empty pool ID':(('job','',tasks),{}),
+            'priority':(('job','pool',tasks),{'priority':2**31}),
+            'too large':(('job','pool',large),{}),
+        }
+        before=self.requests
+        for name,(args,options) in refused.items():
+            with self.assertRaises(ValidationError,msg=name) as caught:client.submit_batch(*args,**options)
+            self.assertEqual(caught.exception.code,'ERR_CEDEGRID_VALIDATION',name)
+        self.assertEqual(self.requests,before)
+        with self.assertRaises(ValidationError) as caught:client.submit_batch('job','pool',large)
+        self.assertIn('over the 3 MiB RPC limit',str(caught.exception))
+        with self.assertRaises(ValidationError) as caught:client.submit_batch('job','pool',[tasks[1],tasks[1]])
+        self.assertEqual(str(caught.exception),'task ID batch-1 appears more than once in the batch')
+    def test_batch_bounds_match_the_coordinator(self):
+        source=(Path(__file__).resolve().parents[2]/'src/coordinator.rs').read_text()
+        self.assertEqual(MAX_JOB_TASKS,100_000)
+        self.assertIn('job.tasks.len() <= 100_000',source)
+        self.assertEqual(MAX_REQUEST_BYTES,3*1024*1024)
+        self.assertIn('DefaultBodyLimit::max(3 * 1024 * 1024)',source)
     def test_wrong_ca_wrong_hostname_and_unauthorized_leaf(self):
         with self.assertRaises(RemoteError):self.client(ca=self.root/'wrong.pem').request('echo')
         original=self.endpoint;self.endpoint=original.replace('127.0.0.1','localhost')

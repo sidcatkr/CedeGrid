@@ -18,7 +18,7 @@ import uuid
 from .errors import RemoteError, ValidationError, DeadlineExceeded
 from .codec import integer, U64_MAX
 from .config import endpoint_origin, positive_number, load_client_config
-from .transport import exchange, remaining
+from .transport import MAX_REQUEST_BYTES, encode_request, exchange, remaining
 
 
 def _validate_int_field(name, value, *, minimum=None, maximum=U64_MAX):
@@ -51,6 +51,8 @@ TASK_STATUSES = ("queued", "assigned", "completed", "needs_reconciliation", "can
 TERMINAL_TASK_STATUSES = ("completed", "cancelled")
 CONTENTION_RESOURCES = ("cpu", "ram", "gpu_compute", "gpu_memory")
 CONTENTION_MODES = ("yield_first", "neutral", "performance", "aggressive")
+#: The most tasks the coordinator accepts in one job (`submit` in src/coordinator.rs).
+MAX_JOB_TASKS = 100_000
 
 
 def command_task(task_id: str, argv: list[str], cwd: str, *, cpu_millicores: int = 1000,
@@ -217,6 +219,36 @@ class Client:
 
     def submit(self, job_id: str, pool_id: str, tasks: list[dict], *, priority: int = 0) -> dict:
         return self.request("submit", job={"job_id": job_id, "pool_id": pool_id, "priority": priority, "tasks": tasks})
+
+    def submit_batch(self, job_id: str, pool_id: str, tasks: list[dict], *, priority: int = 0) -> dict:
+        """Submit many independent tasks as one job, in one request.
+
+        The job is one coordinator commit, so the agent receives the whole burst at once. The
+        batch is checked here before anything is sent; the coordinator accepts or refuses the
+        whole job.
+        """
+        for name, value in (("job_id", job_id), ("pool_id", pool_id)):
+            if type(value) is not str or not value or "\x00" in value:
+                raise ValidationError(f"{name} must be nonempty text without NUL")
+        if type(tasks) not in (list, tuple):
+            raise ValidationError("tasks must be a list of command_task tasks")
+        if not tasks:
+            raise ValidationError("a batch needs at least one task")
+        if len(tasks) > MAX_JOB_TASKS:
+            raise ValidationError(f"a batch holds at most {MAX_JOB_TASKS} tasks")
+        seen = set()
+        for task in tasks:
+            task_id = task.get("task_id") if type(task) is dict else None
+            if type(task_id) is not str or not task_id:
+                raise ValidationError("each batch task must be a command_task task with a task ID")
+            if task_id in seen:
+                raise ValidationError(f"task ID {task_id} appears more than once in the batch")
+            seen.add(task_id)
+        job = {"job_id": job_id, "pool_id": pool_id, "priority": priority, "tasks": list(tasks)}
+        size = len(encode_request("submit", {"job": job}))
+        if size > MAX_REQUEST_BYTES:
+            raise ValidationError(f"batch request is {size} bytes, over the 3 MiB RPC limit; split it into smaller jobs")
+        return self.request("submit", job=job)
 
     def status(self, job_id: str | None = None) -> dict:
         return self.request("status", job_id=job_id)

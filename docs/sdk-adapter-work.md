@@ -14,7 +14,8 @@ isolated environment, or set `PYTHONPATH` to that `python` directory.
 All requests use HTTPS mutual TLS and the actual version-one `/v1/rpc`
 contract in `src/protocol.rs`. Hostname verification remains enabled; redirects
 and environment proxies are disabled. The SDK provides `put_pool`, `submit`,
-`status`, `cancel`, `drain_node`, `resume`, `result`, `upload`, and checksummed `download`.
+`submit_batch` (many tasks as one job, checked before sending), `status`, `cancel`,
+`drain_node`, `resume`, `result`, `upload`, and checksummed `download`.
 `resume(task_id, side_effects_reconciled=False)` requires proven capacity release;
 unsafe retry requires explicit side-effect reconciliation.
 Submission IDs must be reused after an ambiguous acknowledgement. `command_task`

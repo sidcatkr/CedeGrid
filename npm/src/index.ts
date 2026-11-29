@@ -1,4 +1,4 @@
-export { Client, commandTask, TASK_STATUSES, TERMINAL_TASK_STATUSES, CONTENTION_RESOURCES, CONTENTION_MODES } from './client';
+export { Client, commandTask, TASK_STATUSES, TERMINAL_TASK_STATUSES, CONTENTION_RESOURCES, CONTENTION_MODES, MAX_JOB_TASKS, MAX_REQUEST_BYTES } from './client';
 export type { RpcReply, StatusCollection, StatusFilters, Artifact, CommandOptions, TaskStatus, ContentionResource, ContentionMode } from './client';
 export { WorkerContext, ManagedChild, spawnManaged, ResourceSignals } from './worker';
 export type { WorkerDescriptor, AttemptIdentity, SealedArtifact, PublicationHandle, SpawnOptions, SupervisorTransport, ResourceTargets, ResourceAllowance, GrantedCores } from './worker';

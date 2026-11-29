@@ -19,6 +19,11 @@
   admission, and the node's Yield First and Neutral jobs give what it needs as far as they can,
   so another user can get less than the node's mode promises (known limitation). Such tasks are
   placed only on agents that negotiated `contention/1`.
+- **Batch submit.** `Client.submit_batch(job_id, pool_id, tasks, priority=0)` (Python) and
+  `client.submitBatch(jobId, poolId, tasks, { priority })` (TypeScript) send many tasks as one
+  job in one request, so the agent gets the burst at once instead of one commit at a time. Both
+  check the batch before sending it: at least one task, no repeated task ID, at most
+  `MAX_JOB_TASKS` (100,000) tasks, and a request within `MAX_REQUEST_BYTES` (3 MiB).
 - **Measured GPU compute.** External GPU compute is measured from per-process samples when
   they account for the device within `contention.gpu_compute.attribution_tolerance_percent`
   (15) points; external users are grouped by UID. While an external process is listed,

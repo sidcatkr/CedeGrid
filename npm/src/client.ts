@@ -89,6 +89,14 @@ export const CONTENTION_RESOURCES = ['cpu', 'ram', 'gpu_compute', 'gpu_memory'] 
 export const CONTENTION_MODES = ['yield_first', 'neutral', 'performance', 'aggressive'] as const;
 export type ContentionResource = typeof CONTENTION_RESOURCES[number];
 export type ContentionMode = typeof CONTENTION_MODES[number];
+/** The most tasks the coordinator accepts in one job (`submit` in src/coordinator.rs). */
+export const MAX_JOB_TASKS = 100000;
+/** The largest RPC request body the coordinator accepts. */
+export const MAX_REQUEST_BYTES = 3 * 1024 * 1024;
+/** The exact body `request` sends for this operation. */
+function requestBody(op: string, payload: Record<string, unknown>): Buffer {
+    return Buffer.from(stringifyJson(protocolValue({ op, ...payload })));
+}
 export function textField(value: unknown, name: string, nonempty = false): asserts value is string { if (typeof value !== 'string' || value.includes('\0') || (nonempty && !value))
     throw new ValidationError(`${name} must be ${nonempty ? 'nonempty ' : ''}text without NUL`); }
 export function argvField(argv: unknown): asserts argv is string[] { if (!Array.isArray(argv) || !argv.length)
@@ -195,8 +203,8 @@ export class Client {
         textField(op, 'op', true);
         if ('op' in payload)
             throw new ValidationError('payload cannot override operation');
-        const body = Buffer.from(stringifyJson(protocolValue({ op, ...payload })));
-        if (body.length > 3 * 1024 * 1024)
+        const body = requestBody(op, payload);
+        if (body.length > MAX_REQUEST_BYTES)
             throw new RemoteError('RPC request exceeds 3 MiB', 'ERR_CEDEGRID_REQUEST_TOO_LARGE');
         const reserve = op === 'read_artifact' ? 2 * Number(integer(payload.max_bytes ?? 0n, 'max_bytes', 0n, 1048576n)) + 512 : 0;
         await this.pace(body.length + reserve, deadline);
@@ -246,6 +254,35 @@ export class Client {
     submit(jobId: string, poolId: string, tasks: Record<string, JsonValue>[], options: {
         priority?: IntegerInput;
     } = {}): Promise<RpcReply> { return this.request('submit', { job: { job_id: jobId, pool_id: poolId, tasks, priority: integer(options.priority ?? 0n, 'priority', -2147483648n, 2147483647n) } }); }
+    /** Submit many independent tasks as one job, in one request. The job is one coordinator
+     * commit, so the agent receives the whole burst at once. The batch is checked here before
+     * anything is sent; the coordinator accepts or refuses the whole job. */
+    async submitBatch(jobId: string, poolId: string, tasks: Record<string, JsonValue>[], options: {
+        priority?: IntegerInput;
+    } = {}): Promise<RpcReply> {
+        textField(jobId, 'jobId', true);
+        textField(poolId, 'poolId', true);
+        if (!Array.isArray(tasks))
+            throw new ValidationError('tasks must be an array of commandTask tasks');
+        if (!tasks.length)
+            throw new ValidationError('a batch needs at least one task');
+        if (tasks.length > MAX_JOB_TASKS)
+            throw new ValidationError(`a batch holds at most ${MAX_JOB_TASKS} tasks`);
+        const seen = new Set<string>();
+        for (const task of tasks) {
+            const taskId = task !== null && typeof task === 'object' && !Array.isArray(task) ? task.task_id : undefined;
+            if (typeof taskId !== 'string' || !taskId)
+                throw new ValidationError('each batch task must be a commandTask task with a task ID');
+            if (seen.has(taskId))
+                throw new ValidationError(`task ID ${taskId} appears more than once in the batch`);
+            seen.add(taskId);
+        }
+        const job = { job_id: jobId, pool_id: poolId, tasks: [...tasks], priority: integer(options.priority ?? 0n, 'priority', -2147483648n, 2147483647n) };
+        const size = requestBody('submit', { job }).length;
+        if (size > MAX_REQUEST_BYTES)
+            throw new ValidationError(`batch request is ${size} bytes, over the 3 MiB RPC limit; split it into smaller jobs`);
+        return this.request('submit', { job });
+    }
     status(jobId?: string): Promise<RpcReply> { return this.request('status', { job_id: jobId ?? null }); }
     statusPage(collection: StatusCollection, filters: StatusFilters = {}): Promise<RpcReply> { return this.request('status_page', { collection, job_id: filters.jobId ?? null, node_id: filters.nodeId ?? null, pool_id: filters.poolId ?? null, limit: integer(filters.limit ?? 100n, 'limit', 1n, 1000n), cursor: filters.cursor ?? null }); }
     async *iterStatus(collection: StatusCollection, filters: StatusFilters = {}): AsyncGenerator<RpcReply> { let cursor = filters.cursor; for (;;) {

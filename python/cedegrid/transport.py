@@ -9,6 +9,13 @@ from urllib.parse import urlsplit
 from .errors import DeadlineExceeded, RemoteError
 from .codec import parse_json, stringify_json, protocol_value
 
+#: The largest RPC request body the coordinator accepts.
+MAX_REQUEST_BYTES = 3 * 1024 * 1024
+
+def encode_request(op, payload):
+    """The exact body `exchange` sends for this operation."""
+    return stringify_json(protocol_value({"op": op, **payload})).encode("utf-8")
+
 def remaining(deadline):
     value = deadline - time.monotonic()
     if value <= 0:
@@ -29,8 +36,8 @@ def resolve(host, port, deadline):
     return addresses
 
 def exchange(client, op, payload, deadline):
-    data = stringify_json(protocol_value({"op": op, **payload})).encode("utf-8")
-    if len(data) > 3 * 1024 * 1024:
+    data = encode_request(op, payload)
+    if len(data) > MAX_REQUEST_BYTES:
         raise RemoteError("RPC request exceeds 3 MiB", code="ERR_CEDEGRID_REQUEST_TOO_LARGE")
     reserved = 2 * int(payload.get("max_bytes", 0)) + 512 if op == "read_artifact" else 0
     client.pacer.account(len(data) + reserved, deadline=deadline)

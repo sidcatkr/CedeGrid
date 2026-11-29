@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync, realpathSync, promise
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { parseJson, stringifyJson, integer, U64_MAX, I64_MAX, commandTask, loadClientConfig, PublicationUncertain, DownloadUncertain, WorkerContext, Client, CedeGridError, isCedeGridError, TASK_STATUSES, TERMINAL_TASK_STATUSES } from '../src';
+import { parseJson, stringifyJson, integer, U64_MAX, I64_MAX, commandTask, loadClientConfig, PublicationUncertain, DownloadUncertain, WorkerContext, Client, CedeGridError, ValidationError, isCedeGridError, TASK_STATUSES, TERMINAL_TASK_STATUSES, MAX_JOB_TASKS, MAX_REQUEST_BYTES } from '../src';
 import { createHash } from 'node:crypto';
 import { endpointOrigin } from '../src/config';
 import { protocolValue } from '../src/codec';
@@ -131,6 +131,39 @@ test('job specs carry contention only when it is set', () => {
             assert.equal(contention[name]?.confirmed, c.wire[name] ? true : undefined, `${c.id} ${name}`);
         assert.deepEqual(contention.modes, c.wire.modes, c.id);
     }
+});
+test('submitBatch sends one job and refuses a bad batch before sending', async () => {
+    const client = Object.create(Client.prototype) as Client;
+    const sent: [string, Record<string, unknown>][] = [];
+    client.request = async (op: string, payload: Record<string, unknown> = {}) => { sent.push([op, payload]); return { kind: 'ok' }; };
+    const tasks = [0, 1, 2].map(i => commandTask(`batch-${i}`, ['worker', String(i)], '/work'));
+    await client.submitBatch('job', 'pool', tasks, { priority: 5 });
+    assert.deepEqual(sent, [['submit', { job: { job_id: 'job', pool_id: 'pool', tasks, priority: 5n } }]]);
+    // About 1.3 KiB a task, so 3000 of them pass 3 MiB.
+    const large = Array.from({ length: 3000 }, (_, i) => commandTask(`large-${i}`, ['worker', 'x'.repeat(1024)], '/work'));
+    const refused: [string, string, string, unknown, { priority?: number }][] = [
+        ['empty', 'job', 'pool', [], {}],
+        ['not an array', 'job', 'pool', tasks[0], {}],
+        ['too many', 'job', 'pool', new Array(MAX_JOB_TASKS + 1).fill(tasks[0]), {}],
+        ['no task ID', 'job', 'pool', [tasks[0], { argv: ['worker'] }], {}],
+        ['duplicate', 'job', 'pool', [tasks[0], tasks[1], tasks[0]], {}],
+        ['empty job ID', '', 'pool', tasks, {}],
+        ['empty pool ID', 'job', '', tasks, {}],
+        ['priority', 'job', 'pool', tasks, { priority: 2 ** 31 }],
+        ['too large', 'job', 'pool', large, {}],
+    ];
+    for (const [name, jobId, poolId, batch, options] of refused)
+        await assert.rejects(client.submitBatch(jobId, poolId, batch as Record<string, any>[], options), (error: any) => error instanceof ValidationError && error.code === 'ERR_CEDEGRID_VALIDATION', name);
+    assert.equal(sent.length, 1);
+    await assert.rejects(client.submitBatch('job', 'pool', large), /over the 3 MiB RPC limit/);
+    await assert.rejects(client.submitBatch('job', 'pool', [tasks[1], tasks[1]]), { message: 'task ID batch-1 appears more than once in the batch' });
+});
+test('batch bounds match the coordinator', () => {
+    const source = readFileSync(join(__dirname, '..', '..', '..', 'src', 'coordinator.rs'), 'utf8');
+    assert.equal(MAX_JOB_TASKS, 100000);
+    assert(source.includes('job.tasks.len() <= 100_000'));
+    assert.equal(MAX_REQUEST_BYTES, 3 * 1024 * 1024);
+    assert(source.includes('DefaultBodyLimit::max(3 * 1024 * 1024)'));
 });
 test('strict HTTPS origin validation', () => {
     for (const origin of ['https://example.test', 'https://example.test/', 'https://[::1]:9443', 'https://localhost:65535'])
