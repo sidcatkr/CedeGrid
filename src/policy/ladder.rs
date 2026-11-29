@@ -338,6 +338,11 @@ impl<'a> Interval<'a> {
                     .collect()
             });
             let before = held.as_ref().map(BTreeSet::len);
+            // A job's own mode decides how it gives back, whatever the node's mode: a Yield
+            // First or Neutral run keeps at most its own mode's target (Principle II, FR-030).
+            let part = self
+                .ceiling(&ResourceKey::Cpu, allocation)
+                .map_or(part, |limit| part.min(limit));
             let fair = cores_for(part, lever).clamp(1, total);
             let shared = input.facts.get(id).is_some_and(|f| f.cpu_cgroup_shared);
             let wanted = if mode >= ContentionMode::Performance {

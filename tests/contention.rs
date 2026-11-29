@@ -8047,6 +8047,92 @@ mod core_lever {
             .unwrap_or_default()
     }
 
+    /// The granted CPU count after twelve intervals of a run in `job` mode on a node whose
+    /// default is `node`, beside another user using `external` of 8000.
+    fn grant_with_job_mode(
+        node: ContentionMode,
+        job: Option<ContentionMode>,
+        external: u64,
+    ) -> usize {
+        let mut config = config();
+        config.cpu.reserve_physical_cores = 0;
+        config.contention.default_mode = node;
+        config
+            .contention
+            .acknowledge_caution
+            .insert("performance_mode".into());
+        let mut engine = PolicyEngine::new();
+        let mut decision = None;
+        for i in 0..12u64 {
+            let mut snap = snapshot(8000);
+            snap.principals = Some(vec![
+                PrincipalUsage {
+                    uid: Some(1000),
+                    is_owner: true,
+                    ..PrincipalUsage::default()
+                },
+                PrincipalUsage {
+                    uid: Some(2000),
+                    cpu_millicores: external,
+                    ..PrincipalUsage::default()
+                },
+            ]);
+            let mut run = allocation(
+                "run",
+                AllocationClass::Opportunistic,
+                1000,
+                Some(8000 - external),
+            );
+            if let Some(job) = job {
+                run.modes = cedegrid::contention::ResourceKind::ALL
+                    .into_iter()
+                    .map(|kind| (kind, job))
+                    .collect();
+            }
+            let input = PolicyInput {
+                allocations: vec![run],
+                facts: BTreeMap::from([(
+                    "run".to_string(),
+                    AllocationFacts {
+                        cpu_cores: Some(lever()),
+                        ..AllocationFacts::default()
+                    },
+                )]),
+                ..PolicyInput::default()
+            };
+            decision = Some(engine.evaluate(&config, &snap, &input, i * 500).unwrap());
+        }
+        granted(&decision.unwrap()).len()
+    }
+
+    /// Modes are per job (Principle II): a Yield First run gives cores back beside a contending
+    /// user even on a node whose default is Performance, as much as on a Yield First node, and a
+    /// Performance run there keeps every core.
+    #[test]
+    fn a_yield_first_run_gives_cores_back_on_a_performance_node() {
+        let on_yield_first_node = grant_with_job_mode(ContentionMode::YieldFirst, None, 4000);
+        let per_job = grant_with_job_mode(
+            ContentionMode::Performance,
+            Some(ContentionMode::YieldFirst),
+            4000,
+        );
+        assert!(on_yield_first_node < 8, "{on_yield_first_node}");
+        assert_eq!(per_job, on_yield_first_node);
+        assert_eq!(
+            grant_with_job_mode(ContentionMode::Performance, None, 4000),
+            8
+        );
+        // Without contention the run keeps every core in either mode.
+        assert_eq!(
+            grant_with_job_mode(
+                ContentionMode::Performance,
+                Some(ContentionMode::YieldFirst),
+                0
+            ),
+            8
+        );
+    }
+
     fn paused(decision: &Decision) -> bool {
         decision
             .actions
