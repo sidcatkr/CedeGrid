@@ -10,8 +10,9 @@ exist on the submitting computer. Arbitrary executable files need no SDK runtime
 ## Plain commands
 
 For an agent-managed plain command, exit zero with confirmed family release
-produces a native result with bounded stdout/stderr artifacts. Each stream retains
-at most 4 MiB; excess bytes are drained. An unresolved result publication prevents
+produces a native result with bounded stdout/stderr artifacts. Each stream keeps
+its latest output in rotating log files ([execution work](execution-work.md));
+the pipes are always drained. An unresolved result publication prevents
 plain-command fallback. A retained or uncertain process never proves resource
 release simply because its numeric PID is absent from an old journal.
 

@@ -2141,3 +2141,41 @@ fn a_relative_subordinate_uid_file_resolves_against_the_configuration() {
         );
     }
 }
+
+/// A run's output log rotates at `logs.max_bytes` and keeps `logs.keep` files (003 FR-016):
+/// 64 MiB and 3 by default, at least 1 MiB, and 1 to 100 files; both keys are safe.
+#[test]
+fn the_output_log_rotation_keys_are_bounded() {
+    let defaults = parse_node("").unwrap();
+    assert_eq!(
+        (defaults.logs.max_bytes, defaults.logs.keep),
+        (64 * 1024 * 1024, 3)
+    );
+    assert_eq!(
+        (
+            Config::default().logs.max_bytes,
+            Config::default().logs.keep
+        ),
+        (64 * 1024 * 1024, 3)
+    );
+    let set = parse_node("[logs]\nmax_bytes = 1048576\nkeep = 100").unwrap();
+    assert_eq!((set.logs.max_bytes, set.logs.keep), (1024 * 1024, 100));
+    assert_eq!(parse_node("[logs]\nkeep = 1").unwrap().logs.keep, 1);
+    for (bad, key) in [
+        ("[logs]\nmax_bytes = 1048575", "logs.max_bytes"),
+        ("[logs]\nmax_bytes = 0", "logs.max_bytes"),
+        ("[logs]\nkeep = 0", "logs.keep"),
+        ("[logs]\nkeep = 101", "logs.keep"),
+    ] {
+        let error = parse_node(bad).expect_err(bad);
+        assert!(format!("{error:#}").contains(key), "{bad}: {error:#}");
+    }
+    assert!(parse_node("[logs]\nmax_size = 1048576").is_err());
+    for key in ["logs.max_bytes", "logs.keep"] {
+        assert_eq!(
+            config::key_class(key),
+            Some(config::KeyClass::Safe),
+            "{key}"
+        );
+    }
+}

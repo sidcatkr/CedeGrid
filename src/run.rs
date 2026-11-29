@@ -653,7 +653,7 @@ pub fn follow_to(
             interrupted as extern "C" fn(libc::c_int) as libc::sighandler_t,
         );
     }
-    let (mut stdout_offset, mut stderr_offset) = (0u64, 0u64);
+    let mut cursor = LogCursor::default();
     // A prefix the user gave becomes the whole ID with the first reply.
     let mut run_id = run_id.to_owned();
     // How many presses the viewer has acted on.
@@ -682,10 +682,8 @@ pub fn follow_to(
             }
             handled = presses;
         }
-        let reply = ask(
-            socket,
-            &serde_json::json!({"op": "logs", "run_id": run_id, "stdout_offset": stdout_offset, "stderr_offset": stderr_offset}),
-        )?;
+        let reply = ask(socket, &cursor.request(&run_id))?;
+        note_lost(&run_id, &reply);
         if let Some(whole) = reply["run_id"].as_str() {
             run_id = whole.to_owned();
         }
@@ -705,12 +703,9 @@ pub fn follow_to(
             stderr.write_all(err.as_bytes())?;
             stderr.flush()?;
         }
-        let next = (
-            reply["stdout_offset"].as_u64().unwrap_or(stdout_offset),
-            reply["stderr_offset"].as_u64().unwrap_or(stderr_offset),
-        );
-        let drained = next == (stdout_offset, stderr_offset);
-        (stdout_offset, stderr_offset) = next;
+        let next = cursor.advanced(&reply);
+        let drained = next == cursor;
+        cursor = next;
         if reply["ended"].as_bool().unwrap_or(false) && drained {
             return Ok(Some(reply));
         }
@@ -803,22 +798,69 @@ pub fn logs(run_id: &str, follow_on: bool) -> Result<i32> {
         follow(&socket, run_id, false)?;
         return Ok(0);
     }
-    let (mut stdout_offset, mut stderr_offset) = (0u64, 0u64);
+    let mut cursor = LogCursor::default();
     loop {
-        let reply = ask(
-            &socket,
-            &serde_json::json!({"op": "logs", "run_id": run_id, "stdout_offset": stdout_offset, "stderr_offset": stderr_offset}),
-        )?;
+        let reply = ask(&socket, &cursor.request(run_id))?;
+        note_lost(run_id, &reply);
         std::io::stdout().write_all(reply["stdout"].as_str().unwrap_or_default().as_bytes())?;
         std::io::stderr().write_all(reply["stderr"].as_str().unwrap_or_default().as_bytes())?;
-        let next = (
-            reply["stdout_offset"].as_u64().unwrap_or(stdout_offset),
-            reply["stderr_offset"].as_u64().unwrap_or(stderr_offset),
-        );
-        if next == (stdout_offset, stderr_offset) {
+        let next = cursor.advanced(&reply);
+        if next == cursor {
             return Ok(0);
         }
-        (stdout_offset, stderr_offset) = next;
+        cursor = next;
+    }
+}
+
+/// Where a viewer is in a run's two streams, as the agent's last `logs` reply put it
+/// (contracts/local-agent.md).
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LogCursor {
+    stdout_offset: u64,
+    stderr_offset: u64,
+    stdout_file: Option<u64>,
+    stderr_file: Option<u64>,
+}
+
+#[cfg(unix)]
+impl LogCursor {
+    /// The next `logs` request. A stream's file goes back only once a reply gave one, so an
+    /// agent that predates rotation never sees the field.
+    fn request(&self, run_id: &str) -> serde_json::Value {
+        let mut request = serde_json::json!({"op": "logs", "run_id": run_id, "stdout_offset": self.stdout_offset, "stderr_offset": self.stderr_offset});
+        if let Some(file) = self.stdout_file {
+            request["stdout_file"] = file.into();
+        }
+        if let Some(file) = self.stderr_file {
+            request["stderr_file"] = file.into();
+        }
+        request
+    }
+    /// Where the reply leaves the viewer; a value it does not give stays as it was.
+    fn advanced(&self, reply: &serde_json::Value) -> Self {
+        Self {
+            stdout_offset: reply["stdout_offset"]
+                .as_u64()
+                .unwrap_or(self.stdout_offset),
+            stderr_offset: reply["stderr_offset"]
+                .as_u64()
+                .unwrap_or(self.stderr_offset),
+            stdout_file: reply["stdout_file"].as_u64().or(self.stdout_file),
+            stderr_file: reply["stderr_file"].as_u64().or(self.stderr_file),
+        }
+    }
+}
+
+/// Says on stderr when log rotation removed output before the viewer showed it.
+#[cfg(unix)]
+fn note_lost(run_id: &str, reply: &serde_json::Value) {
+    for stream in ["stdout", "stderr"] {
+        if reply[format!("{stream}_lost")].as_bool() == Some(true) {
+            eprintln!(
+                "cedegrid: some {stream} of run {run_id} was rotated out of its log before it was shown"
+            );
+        }
     }
 }
 

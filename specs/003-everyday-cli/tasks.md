@@ -40,6 +40,7 @@ only when the user says so.
   - `logs.keep`: default 3, 1–100.
   - `evidence.max_threads_per_interval`: default 4096, at least 64.
   - `bottleneck.window_intervals`: default 10, 2–1000.
+  - *In part (2026-11-29):* `[logs]` (`LogsConfig`) with `max_bytes` and `keep`, both safe, validated in `Config::validate` and tested in tests/configuration.rs; the supervisor takes them from the run's configuration through `SupervisorOptions.logs`.
 
 ## Phase 2: Foundational (blocks every story)
 
@@ -73,7 +74,9 @@ only when the user says so.
   - logs rotate at `logs.max_bytes`, keeping `logs.keep` files;
   - the latest output is always kept;
   - dropped chunks are counted.
+  - *In part (2026-11-29):* the capture is the supervisor's, so these are `capture_tests` in src/supervision/unix.rs: a stalled disk never blocks the reader and the latest output is kept; files rotate at `max_bytes`, at most `keep` of them; a refused reservation reads the rest and counts it as dropped. `CaptureCharge::settle_rotation` has its ledger test in src/publication.rs, and `logs` across rotations its test in src/agent/local.rs.
 - [ ] T013 Implement src/agent/logs.rs (research R10).
+  - *In part (2026-11-29):* in the supervisor's capture (src/supervision/unix.rs). Each stream's reader drains the pipe into a 4 MiB backlog that drops its oldest chunk when full, and a writer rotates `stdout.log` and `stderr.log` to `.1` and on, charging each file to the spool: a rotation moves the charges, the removed file's becoming the new file's reservation, and what stays unused is released when the capture ends, after the files and the directory are synced. `logs` finds a reader's file by inode, reads on through newer files and reports `stdout_lost`/`stderr_lost`. R10's single `logs/<run>/output.log` is still to do: the streams stay two files in the attempt directory.
 
 ## Phase 3: User Story 1 - Run a script with one command (P1)
 

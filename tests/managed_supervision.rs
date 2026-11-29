@@ -58,6 +58,7 @@ fn options() -> SupervisorOptions {
         cpu_placement: None,
         sched_idle: false,
         nice: 10,
+        logs: Default::default(),
     }
 }
 
@@ -718,13 +719,15 @@ assert result['exit_code'] is None
     );
 }
 
+/// Each stream rotates at `logs.max_bytes` and keeps `logs.keep` files, so the latest output
+/// is what stays (003 FR-016).
 #[test]
-fn workload_stdout_and_stderr_are_retained_with_bounded_size() {
+fn workload_stdout_and_stderr_keep_their_latest_output_in_rotated_files() {
     let dir = tempfile::tempdir().unwrap();
     let store = StateStore::open(&dir.path().join("state")).unwrap();
     let mut request = request(
         dir.path(),
-        "import os;os.write(1,b'x'*(5*1024*1024));os.write(2,b'y'*(5*1024*1024))",
+        "import os;m=1024*1024;os.write(1,b'x'*(3*m)+b'z'*(2*m));os.write(2,b'y'*(3*m)+b'w'*(2*m))",
     );
     request.single_process = true;
     request.managed_child_limit = 0;
@@ -735,21 +738,30 @@ fn workload_stdout_and_stderr_are_retained_with_bounded_size() {
     let outcome = supervision::supervise(
         &request,
         &request.resources,
-        &options(),
+        &SupervisorOptions {
+            logs: cedegrid::config::LogsConfig {
+                max_bytes: 1024 * 1024,
+                keep: 2,
+            },
+            ..options()
+        },
         &store,
         &mut RootlessBackend::new(10),
         Path::new(env!("CARGO_BIN_EXE_cedegrid")),
     )
     .unwrap();
     assert_eq!(outcome.exit_code, Some(0));
-    assert_eq!(
-        fs::metadata(dir.path().join("stdout.log")).unwrap().len(),
-        4 * 1024 * 1024
-    );
-    assert_eq!(
-        fs::metadata(dir.path().join("stderr.log")).unwrap().len(),
-        4 * 1024 * 1024
-    );
+    assert_eq!(outcome.log_bytes_dropped, 0, "{outcome:?}");
+    for (stream, latest) in [("stdout", b'z'), ("stderr", b'w')] {
+        for name in [format!("{stream}.log"), format!("{stream}.log.1")] {
+            assert_eq!(
+                fs::read(dir.path().join(&name)).unwrap(),
+                vec![latest; 1024 * 1024],
+                "{name}"
+            );
+        }
+        assert!(!dir.path().join(format!("{stream}.log.2")).exists());
+    }
 }
 
 struct InjectJournal {

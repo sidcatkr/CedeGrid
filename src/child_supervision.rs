@@ -912,6 +912,7 @@ impl MediatedChild {
                     directory,
                     journal.namespace_guard(),
                     self.request.env.get("CEDEGRID_PUBLICATION_SPEC").map(|raw| serde_json::from_str(raw)).transpose()?,
+                    options.logs,
                 )?);
             }
             journal.prepare_managed_child(&self.id, &actual, &evidence)?;

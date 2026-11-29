@@ -576,6 +576,7 @@ pub struct Config {
     pub evidence: EvidenceConfig,
     pub bottleneck: BottleneckConfig,
     pub local: LocalConfig,
+    pub logs: LogsConfig,
 }
 
 /// The local agent that `cedegrid run` starts (003 contracts/local-agent.md).
@@ -589,6 +590,24 @@ pub struct LocalConfig {
 impl Default for LocalConfig {
     fn default() -> Self {
         Self { idle_exit_s: 600 }
+    }
+}
+
+/// Each run's captured output (003 FR-016): a stream's file rotates at `max_bytes`, and the
+/// stream keeps `keep` files, the current one included.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct LogsConfig {
+    pub max_bytes: u64,
+    pub keep: u32,
+}
+
+impl Default for LogsConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: 64 * 1024 * 1024,
+            keep: 3,
+        }
     }
 }
 
@@ -644,6 +663,7 @@ impl Default for Config {
             evidence: EvidenceConfig::default(),
             local: LocalConfig::default(),
             bottleneck: BottleneckConfig::default(),
+            logs: LogsConfig::default(),
         }
     }
 }
@@ -1519,6 +1539,9 @@ pub const KEY_CLASSES: &[(&str, KeyClass)] = {
         ("local.idle_exit_s", Safe),
         // It only flags own runs.
         ("bottleneck.window_intervals", Safe),
+        // Only own work's output is kept or rotated away.
+        ("logs.max_bytes", Safe),
+        ("logs.keep", Safe),
         ("cpu.nice", Safe),
         ("cpu.reserve_physical_cores", Safe),
         ("ram.reserve_mib", Caution("small_floor")),
@@ -2326,6 +2349,14 @@ impl Config {
         ensure!(
             self.local.idle_exit_s >= 1,
             "local.idle_exit_s must be at least 1"
+        );
+        ensure!(
+            self.logs.max_bytes >= 1024 * 1024,
+            "logs.max_bytes must be at least 1048576"
+        );
+        ensure!(
+            (1..=100).contains(&self.logs.keep),
+            "logs.keep must be between 1 and 100"
         );
         ensure!(
             self.node_id

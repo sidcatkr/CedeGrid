@@ -592,66 +592,355 @@ struct OutputCapture {
     readers: Vec<std::thread::JoinHandle<CaptureEnd>>,
 }
 
-/// How a capture of the workload's output ended: what it kept, what it reserved in the
-/// spool ledger, what it dropped past the cap or after an error, and the first error.
+/// How a capture of one stream ended: what its files hold, what it holds in the spool ledger,
+/// what it never wrote, and the first error.
 #[derive(Debug, Default)]
 struct CaptureEnd {
+    /// Bytes the stream's files hold, rotated ones included.
     retained: u64,
+    /// The stream's spool charge: each rotated file's size and the current file's reservation.
     reserved: u64,
+    /// Bytes the current file holds.
+    current: u64,
     dropped: u64,
     error: Option<String>,
 }
 
+/// One captured stream's files: the current one, then the rotated ones, newest first.
+trait StreamFiles: Send {
+    /// Append to the current file.
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()>;
+    /// Make the current file the newest rotated one, remove the one past `keep`, and start an
+    /// empty current file.
+    fn rotate(&mut self) -> Result<()>;
+}
+
+/// One captured stream's spool charge.
+trait StreamCharge: Send {
+    /// Charge more bytes to the current file.
+    fn reserve(&mut self, bytes: u64) -> Result<()>;
+    /// After a rotation, each file's charge, newest first: the new current file's, then each
+    /// rotated file's size. A rotation only moves charge.
+    fn rotated(&mut self, sizes: &[u64]) -> Result<()>;
+}
+
+impl StreamCharge for Option<crate::publication::CaptureCharge> {
+    fn reserve(&mut self, bytes: u64) -> Result<()> {
+        self.as_ref().map_or(Ok(()), |charge| charge.reserve(bytes))
+    }
+    fn rotated(&mut self, sizes: &[u64]) -> Result<()> {
+        self.as_ref()
+            .map_or(Ok(()), |charge| charge.settle_rotation(sizes))
+    }
+}
+
+/// A stream's files in the attempt directory: `<name>`, then `<name>.1` up to
+/// `<name>.<keep - 1>`, newest first (003 FR-016).
+struct RotatingFiles {
+    directory: PathBuf,
+    name: String,
+    keep: u32,
+    file: File,
+    /// How many rotated files exist.
+    rotated: u32,
+}
+
+impl RotatingFiles {
+    fn create(directory: &Path, name: &str, keep: u32) -> Result<Self> {
+        Ok(Self {
+            directory: directory.to_owned(),
+            name: name.to_owned(),
+            keep,
+            file: new_log_file(&directory.join(name))?,
+            rotated: 0,
+        })
+    }
+    fn path(&self, index: u32) -> PathBuf {
+        match index {
+            0 => self.directory.join(&self.name),
+            _ => self.directory.join(format!("{}.{index}", self.name)),
+        }
+    }
+    /// Flush every kept file and the directory to disk once the capture ends, so the files a
+    /// rotation removed are gone for good before their charge is released. A rotation itself
+    /// never waits for the disk.
+    fn sync(&self) -> io::Result<()> {
+        self.file.sync_all()?;
+        for index in 1..=self.rotated {
+            File::open(self.path(index))?.sync_all()?;
+        }
+        File::open(&self.directory)?.sync_all()
+    }
+}
+
+fn new_log_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+impl StreamFiles for RotatingFiles {
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.file.write_all(bytes)
+    }
+    fn rotate(&mut self) -> Result<()> {
+        for index in (0..=self.rotated).rev() {
+            if index + 1 >= self.keep {
+                fs::remove_file(self.path(index))?;
+            } else {
+                fs::rename(self.path(index), self.path(index + 1))?;
+            }
+        }
+        self.rotated = (self.rotated + 1).min(self.keep - 1);
+        self.file = new_log_file(&self.path(0))?;
+        Ok(())
+    }
+}
+
+/// Read output the log writer has not taken yet. When it holds more than its bound, the
+/// oldest chunk is dropped, so a slow disk or ledger never holds up the read side.
+#[derive(Default)]
+struct Backlog {
+    chunks: std::collections::VecDeque<Vec<u8>>,
+    bytes: u64,
+    /// Bytes dropped from the front, or as read once the writer stopped.
+    dropped: u64,
+    /// The pipe reached its end or failed.
+    closed: bool,
+    /// The writer stopped keeping output.
+    stopped: bool,
+}
+
+/// The backlog, even if a writer panicked while it held it: its fields stay consistent.
+fn locked(backlog: &std::sync::Mutex<Backlog>) -> std::sync::MutexGuard<'_, Backlog> {
+    backlog
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The most read output that waits for a slow disk or ledger before the oldest is dropped.
+const BACKLOG_BYTES: u64 = 4 * 1024 * 1024;
+/// The size of one read and of one backlog chunk.
+const READ_BYTES: usize = 16384;
+
 /// Read the workload's pipe to its end whatever happens to the log: the read side never
-/// closes early, so a workload never gets SIGPIPE or blocks because of log retention.
-/// Up to 4 MiB is kept, reserved in 1 MiB chunks; after a reserve or write error the rest
-/// is read and dropped.
+/// closes early or waits for the disk, so a workload never gets SIGPIPE or blocks because of
+/// log retention. A writer thread keeps the latest output in files that rotate at
+/// `limits.max_bytes`, `limits.keep` of them, and reserves spool first, in chunks of 1 MiB
+/// and up. Output
+/// it has not taken waits in a backlog of at most `backlog` bytes, whose oldest chunk is
+/// dropped when it is full. After a reserve, write or rotation error the rest is read and
+/// dropped.
 fn drain_pipe(
     reader: &mut dyn Read,
-    file: &mut dyn Write,
-    mut reserve: impl FnMut(u64) -> Result<()>,
+    files: &mut dyn StreamFiles,
+    limits: crate::config::LogsConfig,
+    charge: &mut dyn StreamCharge,
+    backlog: u64,
 ) -> CaptureEnd {
-    const LIMIT: u64 = 4 * 1024 * 1024;
-    const CHUNK: u64 = 1024 * 1024;
-    let mut end = CaptureEnd::default();
-    let mut buffer = [0; 16384];
-    loop {
-        let n = match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => n as u64,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+    let shared = (
+        std::sync::Mutex::new(Backlog::default()),
+        std::sync::Condvar::new(),
+    );
+    let lock = || locked(&shared.0);
+    let mut read_error = None;
+    let mut end = std::thread::scope(|scope| {
+        let writer = std::thread::Builder::new()
+            .name("cedegrid-log-write".into())
+            .spawn_scoped(scope, || write_backlog(&shared, files, limits, charge));
+        let writer = match writer {
+            Ok(writer) => Ok(writer),
             Err(error) => {
-                end.error
-                    .get_or_insert_with(|| format!("reading output: {error}"));
-                break;
+                lock().stopped = true;
+                Err(format!("starting the log writer: {error}"))
             }
         };
-        let mut keep = n.min(LIMIT.saturating_sub(end.retained));
-        if end.error.is_some() {
-            keep = 0;
-        }
-        if keep > 0 && end.retained + keep > end.reserved {
-            let chunk = CHUNK.max(keep).min(LIMIT - end.reserved);
-            match reserve(chunk) {
-                Ok(()) => end.reserved += chunk,
+        let mut buffer = [0; READ_BYTES];
+        loop {
+            let n = match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => {
-                    end.error = Some(format!("{error:#}"));
-                    keep = 0;
+                    read_error = Some(format!("reading output: {error}"));
+                    break;
+                }
+            };
+            let mut queue = lock();
+            if queue.stopped {
+                queue.dropped += n as u64;
+                continue;
+            }
+            match queue.chunks.back_mut() {
+                Some(last) if last.len() + n <= READ_BYTES => {
+                    last.extend_from_slice(&buffer[..n]);
+                }
+                _ => {
+                    let mut chunk = Vec::with_capacity(READ_BYTES);
+                    chunk.extend_from_slice(&buffer[..n]);
+                    queue.chunks.push_back(chunk);
                 }
             }
-        }
-        if keep > 0 {
-            if let Err(error) = file.write_all(&buffer[..keep as usize]) {
-                end.error = Some(format!("writing output log: {error}"));
-                keep = 0;
-            } else {
-                end.retained += keep;
+            queue.bytes += n as u64;
+            while queue.bytes > backlog {
+                let Some(oldest) = queue.chunks.pop_front() else {
+                    break;
+                };
+                queue.bytes -= oldest.len() as u64;
+                queue.dropped += oldest.len() as u64;
             }
+            drop(queue);
+            shared.1.notify_one();
         }
-        end.dropped += n - keep;
+        lock().closed = true;
+        shared.1.notify_one();
+        match writer {
+            Ok(writer) => writer.join().unwrap_or_else(|_| CaptureEnd {
+                error: Some("the log writer panicked".into()),
+                ..CaptureEnd::default()
+            }),
+            Err(error) => CaptureEnd {
+                error: Some(error),
+                ..CaptureEnd::default()
+            },
+        }
+    });
+    // What a writer that stopped early left in the backlog was never written either.
+    let queue = lock();
+    end.dropped += queue.dropped + queue.bytes;
+    drop(queue);
+    if end.error.is_none() {
+        end.error = read_error;
     }
     end
 }
+
+/// The log writer: takes chunks from the backlog and keeps them until the pipe ends or an
+/// error stops it, after which the reader drops what it reads.
+fn write_backlog(
+    shared: &(std::sync::Mutex<Backlog>, std::sync::Condvar),
+    files: &mut dyn StreamFiles,
+    limits: crate::config::LogsConfig,
+    charge: &mut dyn StreamCharge,
+) -> CaptureEnd {
+    let mut kept = Kept::default();
+    let mut end = CaptureEnd::default();
+    loop {
+        let chunk = {
+            let mut queue = locked(&shared.0);
+            loop {
+                if let Some(chunk) = queue.chunks.pop_front() {
+                    queue.bytes -= chunk.len() as u64;
+                    break Some(chunk);
+                }
+                if queue.closed {
+                    break None;
+                }
+                queue = shared
+                    .1
+                    .wait(queue)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if let Err((unwritten, error)) = kept.keep(&chunk, files, limits, charge) {
+            end.dropped += unwritten;
+            end.error = Some(error);
+            let mut queue = locked(&shared.0);
+            queue.stopped = true;
+            queue.dropped += queue.bytes;
+            queue.bytes = 0;
+            queue.chunks.clear();
+            break;
+        }
+    }
+    let rotated: u64 = kept.rotated.iter().sum();
+    end.retained = rotated + kept.written;
+    end.reserved = rotated + kept.reserved;
+    end.current = kept.written;
+    end
+}
+
+/// What the log writer has kept: the current file's bytes and charge, and each rotated
+/// file's size, newest first.
+#[derive(Debug, Default)]
+struct Kept {
+    written: u64,
+    reserved: u64,
+    rotated: Vec<u64>,
+}
+
+impl Kept {
+    /// Write `data`, rotating whenever the current file is full and charging bytes before
+    /// they are written. On an error: how much was not written, and why.
+    fn keep(
+        &mut self,
+        mut data: &[u8],
+        files: &mut dyn StreamFiles,
+        limits: crate::config::LogsConfig,
+        charge: &mut dyn StreamCharge,
+    ) -> Result<(), (u64, String)> {
+        const CHUNK: u64 = 1024 * 1024;
+        while !data.is_empty() {
+            let left = data.len() as u64;
+            if self.written >= limits.max_bytes {
+                files
+                    .rotate()
+                    .map_err(|error| (left, format!("rotating output log: {error:#}")))?;
+                let mut rotated = self.rotated.clone();
+                rotated.insert(0, self.written);
+                let removed = if rotated.len() >= limits.keep as usize {
+                    rotated.pop().unwrap_or(0)
+                } else {
+                    0
+                };
+                // The removed file's charge becomes the new file's reservation, so a rotation
+                // needs no fsync and no quota, and the stream holds at most `keep` files'
+                // worth. What the last file leaves unused is released once the capture ends,
+                // after the removals are synced.
+                let carried = removed;
+                let sizes: Vec<u64> = std::iter::once(carried)
+                    .chain(rotated.iter().copied())
+                    .collect();
+                // Until the ledger moves the charge, the old charges stand.
+                charge
+                    .rotated(&sizes)
+                    .map_err(|error| (left, format!("{error:#}")))?;
+                *self = Self {
+                    written: 0,
+                    reserved: carried,
+                    rotated,
+                };
+            }
+            let take = left.min(limits.max_bytes - self.written);
+            if self.written + take > self.reserved {
+                // Doubling chunks keep the ledger commits per file few.
+                let chunk = CHUNK
+                    .max(take)
+                    .max(self.reserved)
+                    .min(limits.max_bytes - self.reserved);
+                charge
+                    .reserve(chunk)
+                    .map_err(|error| (left, format!("{error:#}")))?;
+                self.reserved += chunk;
+            }
+            if let Err(error) = files.append(&data[..take as usize]) {
+                // The file may hold part of it, so its charge stays.
+                self.written += take;
+                return Err((left, format!("writing output log: {error}")));
+            }
+            self.written += take;
+            data = &data[take as usize..];
+        }
+        Ok(())
+    }
+}
+
 impl OutputCapture {
     fn start(
         output: impl Read + Send + 'static,
@@ -659,17 +948,12 @@ impl OutputCapture {
         directory: &Path,
         guard: Option<crate::namespace::NamespaceGuard>,
         publication: Option<crate::publication::NativePublisherSettings>,
+        limits: crate::config::LogsConfig,
     ) -> Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
         let capture = |mut reader: Box<dyn Read + Send>, name: &str| -> Result<_> {
-            let path = directory.join(name);
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)?;
+            let mut files = RotatingFiles::create(directory, name, limits.keep)?;
             let guard = guard.clone();
-            let charge = publication
+            let mut charge = publication
                 .as_ref()
                 .map(|settings| {
                     crate::publication::CaptureCharge::new(
@@ -683,17 +967,20 @@ impl OutputCapture {
                 .name("cedegrid-log-drain".into())
                 .spawn(move || -> CaptureEnd {
                     let _guard = guard;
-                    let mut end = drain_pipe(&mut reader, &mut file, |bytes| {
-                        charge
-                            .as_ref()
-                            .map_or(Ok(()), |charge| charge.reserve(bytes))
-                    });
-                    let settled = match &charge {
-                        Some(charge) if end.reserved > end.retained => charge.settle(end.retained),
-                        _ => Ok(()),
-                    };
-                    let synced = file.sync_all().map_err(anyhow::Error::from);
-                    if let Err(error) = settled.and(synced)
+                    let mut end =
+                        drain_pipe(&mut reader, &mut files, limits, &mut charge, BACKLOG_BYTES);
+                    // Unused charge is released only after the files and removals are synced.
+                    let done =
+                        files
+                            .sync()
+                            .map_err(anyhow::Error::from)
+                            .and_then(|()| match &charge {
+                                Some(charge) if end.reserved > end.retained => {
+                                    charge.settle(end.current)
+                                }
+                                _ => Ok(()),
+                            });
+                    if let Err(error) = done
                         && end.error.is_none()
                     {
                         end.error = Some(format!("{error:#}"));
@@ -1647,6 +1934,10 @@ pub(super) fn supervise(
             && options.release_confirm_timeout_ms > 0,
         "preparation timeout, release confirmation timeout and lease must be positive"
     );
+    ensure!(
+        options.logs.max_bytes > 0 && (1..=100).contains(&options.logs.keep),
+        "output logs need a positive size and 1 to 100 files"
+    );
     crate::supervision::launch_trace("supervise_start", &request.assignment_id);
     let gpu_release = crate::telemetry::GpuReleaseGuard::prepare(&request.resources)?;
     check_reaping_policy()?;
@@ -1892,6 +2183,7 @@ pub(super) fn supervise(
                     .get("CEDEGRID_PUBLICATION_SPEC")
                     .map(|raw| serde_json::from_str(raw))
                     .transpose()?,
+                options.logs,
             )?);
         } else {
             drop(output);
@@ -4335,6 +4627,8 @@ mod spell_tests {
 #[cfg(test)]
 mod capture_tests {
     use super::*;
+    use crate::config::LogsConfig;
+    use std::sync::{Arc, Condvar, Mutex};
 
     /// Yields `chunks` reads of 16 KiB, then EOF, and counts what was read.
     struct Source {
@@ -4352,14 +4646,71 @@ mod capture_tests {
             Ok(n)
         }
     }
-    struct FailingSink;
-    impl Write for FailingSink {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(io::Error::other("disk full"))
+    /// Yields `data` in reads of at most `piece` bytes.
+    struct Pieces {
+        data: Vec<u8>,
+        at: usize,
+        piece: usize,
+    }
+    impl Read for Pieces {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let n = buffer.len().min(self.piece).min(self.data.len() - self.at);
+            buffer[..n].copy_from_slice(&self.data[self.at..self.at + n]);
+            self.at += n;
+            Ok(n)
         }
-        fn flush(&mut self) -> io::Result<()> {
+    }
+    impl StreamFiles for Vec<u8> {
+        fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.extend_from_slice(bytes);
             Ok(())
         }
+        fn rotate(&mut self) -> Result<()> {
+            bail!("no rotation at this size")
+        }
+    }
+    struct FailingSink;
+    impl StreamFiles for FailingSink {
+        fn append(&mut self, _: &[u8]) -> io::Result<()> {
+            Err(io::Error::other("disk full"))
+        }
+        fn rotate(&mut self) -> Result<()> {
+            bail!("no rotation at this size")
+        }
+    }
+    /// A spool ledger for one stream: each file's charge, newest first, and the most it held.
+    #[derive(Default)]
+    struct Ledger {
+        reservations: Vec<u64>,
+        /// Reservations after this many are refused.
+        refuse_after: Option<usize>,
+        rows: Vec<u64>,
+        most: u64,
+    }
+    impl StreamCharge for Ledger {
+        fn reserve(&mut self, bytes: u64) -> Result<()> {
+            if self
+                .refuse_after
+                .is_some_and(|after| self.reservations.len() >= after)
+            {
+                bail!("quota full");
+            }
+            self.reservations.push(bytes);
+            if self.rows.is_empty() {
+                self.rows.push(0);
+            }
+            self.rows[0] += bytes;
+            self.most = self.most.max(self.rows.iter().sum());
+            Ok(())
+        }
+        fn rotated(&mut self, sizes: &[u64]) -> Result<()> {
+            ensure!(sizes.iter().sum::<u64>() <= self.rows.iter().sum::<u64>());
+            self.rows = sizes.to_vec();
+            Ok(())
+        }
+    }
+    fn unlimited() -> LogsConfig {
+        LogsConfig::default()
     }
 
     /// A capture error never ends the read side early: the workload's writes keep draining,
@@ -4368,14 +4719,30 @@ mod capture_tests {
     fn a_capture_error_keeps_draining_and_counts_what_it_drops() {
         let mut source = Source { chunks: 8, read: 0 };
         let mut kept = Vec::new();
-        let end = drain_pipe(&mut source, &mut kept, |_| anyhow::bail!("quota full"));
+        let mut refusing = Ledger {
+            refuse_after: Some(0),
+            ..Ledger::default()
+        };
+        let end = drain_pipe(
+            &mut source,
+            &mut kept,
+            unlimited(),
+            &mut refusing,
+            BACKLOG_BYTES,
+        );
         assert_eq!(source.read, 8 * 16384, "read to the end");
         assert!(kept.is_empty());
         assert_eq!(end.dropped, 8 * 16384);
         assert!(end.error.unwrap().contains("quota full"));
 
         let mut source = Source { chunks: 8, read: 0 };
-        let end = drain_pipe(&mut source, &mut FailingSink, |_| Ok(()));
+        let end = drain_pipe(
+            &mut source,
+            &mut FailingSink,
+            unlimited(),
+            &mut Ledger::default(),
+            BACKLOG_BYTES,
+        );
         assert_eq!(source.read, 8 * 16384);
         assert!(end.error.unwrap().contains("disk full"));
 
@@ -4385,16 +4752,169 @@ mod capture_tests {
             chunks: 70,
             read: 0,
         };
-        let mut reservations = Vec::new();
+        let mut ledger = Ledger::default();
         let mut kept = Vec::new();
-        let end = drain_pipe(&mut source, &mut kept, |bytes| {
-            reservations.push(bytes);
-            Ok(())
-        });
+        let end = drain_pipe(
+            &mut source,
+            &mut kept,
+            unlimited(),
+            &mut ledger,
+            BACKLOG_BYTES,
+        );
         assert_eq!(kept.len(), 70 * 16384);
         assert!(end.error.is_none() && end.dropped == 0);
-        assert_eq!(reservations, [1024 * 1024, 1024 * 1024]);
+        assert_eq!(ledger.reservations, [1024 * 1024, 1024 * 1024]);
         assert_eq!((end.retained, end.reserved), (70 * 16384, 2 * 1024 * 1024));
+    }
+
+    /// Output past `max_bytes` rotates the file instead of being dropped (003 FR-016): the
+    /// latest output survives in at most `keep` files, and the stream's charge never exceeds
+    /// what those files hold at once.
+    #[test]
+    fn rotation_keeps_the_latest_output_in_at_most_keep_files() {
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        for keep in [1u32, 2, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut files = RotatingFiles::create(dir.path(), "stdout.log", keep).unwrap();
+            let mut ledger = Ledger::default();
+            let mut source = Pieces {
+                data: data.clone(),
+                at: 0,
+                piece: 37,
+            };
+            let limits = LogsConfig {
+                max_bytes: 100,
+                keep,
+            };
+            let end = drain_pipe(&mut source, &mut files, limits, &mut ledger, BACKLOG_BYTES);
+            assert!(end.error.is_none() && end.dropped == 0, "{end:?}");
+            let mut kept = Vec::new();
+            for index in (0..keep).rev() {
+                kept.extend(fs::read(files.path(index)).unwrap());
+            }
+            assert_eq!(kept, data[1000 - 100 * keep as usize..], "keep {keep}");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), keep as usize);
+            // Once `keep` files exist, each rotation hands the removed file's charge to the
+            // new one, so no more reservations are needed.
+            assert_eq!(ledger.reservations, vec![100; keep as usize]);
+            assert!(ledger.most <= 100 * u64::from(keep), "keep {keep}");
+            assert_eq!(ledger.rows.iter().sum::<u64>(), end.reserved);
+            assert_eq!(
+                (end.retained, end.current),
+                (100 * u64::from(keep), 100),
+                "keep {keep}"
+            );
+        }
+    }
+
+    /// A refused reservation stops keeping output but not reading it: what the rotated files
+    /// hold stays, and the rest is read to the end and counted as dropped.
+    #[test]
+    fn a_refused_reservation_after_rotations_counts_the_rest_as_dropped() {
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = RotatingFiles::create(dir.path(), "stdout.log", 3).unwrap();
+        let mut ledger = Ledger {
+            refuse_after: Some(2),
+            ..Ledger::default()
+        };
+        let mut source = Pieces {
+            data: data.clone(),
+            at: 0,
+            piece: 64,
+        };
+        let limits = LogsConfig {
+            max_bytes: 100,
+            keep: 3,
+        };
+        let end = drain_pipe(&mut source, &mut files, limits, &mut ledger, BACKLOG_BYTES);
+        assert_eq!(source.at, 1000, "read to the end");
+        assert!(end.error.unwrap().contains("quota full"));
+        assert_eq!(end.dropped, 800);
+        assert_eq!(fs::read(files.path(2)).unwrap(), data[..100]);
+        assert_eq!(fs::read(files.path(1)).unwrap(), data[100..200]);
+        assert!(fs::read(files.path(0)).unwrap().is_empty());
+        assert_eq!((end.retained, end.reserved), (200, 200));
+    }
+
+    /// Holds its first write until the pipe has been read to its end, as a stalled disk
+    /// would, and gives up after ten seconds.
+    struct StalledDisk {
+        open: Arc<(Mutex<bool>, Condvar)>,
+        kept: Vec<u8>,
+        held: bool,
+        gave_up: bool,
+    }
+    impl StreamFiles for StalledDisk {
+        fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+            if !self.held {
+                self.held = true;
+                let (lock, opened) = &*self.open;
+                let (_open, wait) = opened
+                    .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(10), |open| {
+                        !*open
+                    })
+                    .unwrap();
+                self.gave_up = wait.timed_out();
+            }
+            self.kept.extend_from_slice(bytes);
+            Ok(())
+        }
+        fn rotate(&mut self) -> Result<()> {
+            bail!("no rotation at this size")
+        }
+    }
+    /// Opens the stalled disk once the pipe reaches its end.
+    struct OpensAtEnd {
+        inner: Pieces,
+        open: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl Read for OpensAtEnd {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buffer)?;
+            if n == 0 {
+                *self.open.0.lock().unwrap() = true;
+                self.open.1.notify_all();
+            }
+            Ok(n)
+        }
+    }
+
+    /// A writer faster than the disk is never blocked: the pipe is read to its end while the
+    /// disk is stalled, the backlog drops its oldest chunks, and the latest output is kept.
+    #[test]
+    fn a_stalled_disk_never_blocks_the_reader_and_keeps_the_latest_output() {
+        let chunk = 16384;
+        let data: Vec<u8> = (0..64 * chunk).map(|i| (i / chunk) as u8).collect();
+        let open = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut source = OpensAtEnd {
+            inner: Pieces {
+                data: data.clone(),
+                at: 0,
+                piece: chunk,
+            },
+            open: open.clone(),
+        };
+        let mut disk = StalledDisk {
+            open,
+            kept: Vec::new(),
+            held: false,
+            gave_up: false,
+        };
+        let backlog = 4 * chunk as u64;
+        let end = drain_pipe(
+            &mut source,
+            &mut disk,
+            unlimited(),
+            &mut Ledger::default(),
+            backlog,
+        );
+        assert!(!disk.gave_up, "the reader waited for the disk");
+        assert_eq!(source.inner.at, data.len(), "read to the end");
+        assert!(end.error.is_none());
+        assert!(disk.kept.ends_with(&data[data.len() - backlog as usize..]));
+        assert!(end.dropped > 0);
+        assert_eq!(end.dropped + disk.kept.len() as u64, data.len() as u64);
     }
 }
 

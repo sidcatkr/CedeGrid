@@ -950,6 +950,43 @@ impl CaptureCharge {
         )?;
         Ok(())
     }
+    /// After this capture's log rotated (003 FR-016): charge the file and each rotated copy
+    /// `<path>.N` the size `sizes[N]` gives, in one transaction. The caller has removed the
+    /// oldest file and synced the directory; a rotation only lowers or moves charge.
+    pub fn settle_rotation(&self, sizes: &[u64]) -> Result<()> {
+        let base = self.path.to_str().context("non-UTF8 capture path")?;
+        let paths: Vec<String> = (0..sizes.len())
+            .map(|index| match index {
+                0 => base.to_owned(),
+                _ => format!("{base}.{index}"),
+            })
+            .collect();
+        let tx =
+            Transaction::new_unchecked(&self.store.connection, TransactionBehavior::Immediate)?;
+        let mut before = 0u64;
+        for path in &paths {
+            let bytes: Option<i64> = tx
+                .query_row(
+                    "SELECT bytes FROM local_spool_entries WHERE path=?1",
+                    [path],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            before = before
+                .checked_add(u64::try_from(bytes.unwrap_or(0))?)
+                .context("charged byte count overflow")?;
+        }
+        let after = sizes
+            .iter()
+            .try_fold(0u64, |sum, bytes| sum.checked_add(*bytes))
+            .context("charged byte count overflow")?;
+        ensure!(after <= before, "a log rotation cannot add spool charge");
+        for (path, bytes) in paths.iter().zip(sizes) {
+            tx.execute("INSERT INTO local_spool_entries(path,bytes,assignment_id) VALUES (?1,?2,?3) ON CONFLICT(path) DO UPDATE SET bytes=excluded.bytes",params![path,db(*bytes)?,self.assignment])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
     /// Reserves every entry's bytes in one transaction, against the node-wide quota as
     /// `reserve` does, so a launch's files cost one ledger commit (006 SC-001).
     pub fn reserve_paths(&self, entries: &[(&Path, u64)]) -> Result<()> {
@@ -1105,6 +1142,54 @@ mod tests {
         .unwrap();
         room.reserve_paths(&[(&context, 60), (&spec, 70)]).unwrap();
         assert_eq!((recorded(&context), recorded(&spec)), (Some(60), Some(70)));
+    }
+    /// A rotated log's charge follows its files: the current file's moves to `.1`, the oldest
+    /// file's is released, and a rotation that would add charge is refused (003 FR-016).
+    #[test]
+    fn a_log_rotation_moves_and_releases_charge_but_never_adds_it() {
+        let temp = crate::namespace::TestStateDir(
+            tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap(),
+        );
+        let root = temp.path().join("state");
+        let store = StateStore::open(&root).unwrap();
+        let log = root.join("attempts/a/stdout.log");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let charge = CaptureCharge::for_download(
+            &root,
+            StorageProfile::WalFull,
+            store.namespace_guard(),
+            &log,
+            u64::MAX,
+        )
+        .unwrap();
+        let rows = || -> Vec<Option<i64>> {
+            ["", ".1", ".2"]
+                .iter()
+                .map(|suffix| {
+                    store
+                        .connection
+                        .query_row(
+                            "SELECT bytes FROM local_spool_entries WHERE path=?1",
+                            [format!("{}{suffix}", log.display())],
+                            |row| row.get(0),
+                        )
+                        .ok()
+                })
+                .collect()
+        };
+        charge.reserve(100).unwrap();
+        charge.settle_rotation(&[0, 100]).unwrap();
+        assert_eq!(rows(), [Some(0), Some(100), None]);
+        charge.reserve(100).unwrap();
+        charge.settle_rotation(&[0, 100, 100]).unwrap();
+        assert_eq!(rows(), [Some(0), Some(100), Some(100)]);
+        // The third rotation removes the oldest file: its 100 bytes are released.
+        charge.reserve(100).unwrap();
+        charge.settle_rotation(&[0, 100, 100]).unwrap();
+        assert_eq!(rows(), [Some(0), Some(100), Some(100)]);
+        let error = charge.settle_rotation(&[0, 150, 100]).unwrap_err();
+        assert!(format!("{error:#}").contains("cannot add"), "{error:#}");
+        assert_eq!(rows(), [Some(0), Some(100), Some(100)]);
     }
     #[test]
     fn first_input_reservation_counts_retained_quarantine_without_a_publisher() {

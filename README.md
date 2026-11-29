@@ -247,8 +247,9 @@ alive after the grace get SIGKILL. Processes outside the family outlive the run,
 they keep its cgroup leaf nonempty. In Tracked, a helper that starts and exits between two
 discoveries is not counted as own CPU. Under the subreaper an orphan's `getppid()` is the
 supervisor, not 1.
-Agent-managed stdout/stderr retain bounded 4 MiB prefixes per stream while excess
-output is drained. Standalone `supervise` retains its original stream behavior.
+Agent-managed stdout/stderr keep their latest output per stream in log files that rotate
+at `logs.max_bytes` (64 MiB), `logs.keep` (3) of them, and the pipes are always drained.
+Standalone `supervise` retains its original stream behavior.
 GPU execution requires fresh NVML attribution and post-exit release confirmation;
 missing or ambiguous telemetry refuses release. Hardware behavior remains a native
 validation gate.

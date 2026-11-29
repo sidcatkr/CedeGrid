@@ -205,13 +205,14 @@ impl LocalCoordinator {
         }
     }
 
-    /// A run's state and the output it wrote past the offsets: the supervisor captures each
-    /// stream into the attempt's directory, where it stays after the run ends.
+    /// A run's state and the output it wrote past each stream's position: the supervisor
+    /// captures each stream into the attempt's directory, where it stays after the run ends,
+    /// and rotates it (003 FR-016).
     pub fn logs(
         &self,
         run_id: &str,
-        stdout_offset: u64,
-        stderr_offset: u64,
+        stdout: LogPosition,
+        stderr: LogPosition,
     ) -> Result<serde_json::Value> {
         let record = match self.operator_request(Request::Status {
             job_id: Some(run_id.to_owned()),
@@ -223,23 +224,14 @@ impl LocalCoordinator {
             Response::Error { message } => bail!("{message}"),
             other => bail!("unexpected reply: {other:?}"),
         };
-        let read = |name: &str, offset: u64| -> Result<(String, u64)> {
-            let Some(assignment) = &record.assignment_id else {
-                return Ok((String::new(), offset));
-            };
-            let path = self.attempts.join(assignment).join(name);
-            let Ok(mut file) = std::fs::File::open(&path) else {
-                return Ok((String::new(), offset));
-            };
-            use std::io::{Read, Seek, SeekFrom};
-            file.seek(SeekFrom::Start(offset))?;
-            let mut bytes = Vec::new();
-            file.take(MAX_LOG_CHUNK).read_to_end(&mut bytes)?;
-            let next = offset + u64::try_from(bytes.len())?;
-            Ok((String::from_utf8_lossy(&bytes).into_owned(), next))
+        let read = |name: &str, at: LogPosition| -> Result<StreamRead> {
+            match &record.assignment_id {
+                Some(assignment) => read_stream(&self.attempts.join(assignment), name, at),
+                None => Ok(StreamRead::unchanged(at)),
+            }
         };
-        let (stdout, stdout_next) = read("stdout.log", stdout_offset)?;
-        let (stderr, stderr_next) = read("stderr.log", stderr_offset)?;
+        let out = read("stdout.log", stdout)?;
+        let err = read("stderr.log", stderr)?;
         let view = self.view(&record);
         Ok(serde_json::json!({
             "run_id": run_id,
@@ -247,10 +239,14 @@ impl LocalCoordinator {
             "exit_code": view.exit_code,
             "signal": view.signal,
             "ended": view.ended(),
-            "stdout": stdout,
-            "stderr": stderr,
-            "stdout_offset": stdout_next,
-            "stderr_offset": stderr_next,
+            "stdout": out.text,
+            "stderr": err.text,
+            "stdout_offset": out.next.offset,
+            "stderr_offset": err.next.offset,
+            "stdout_file": out.next.file,
+            "stderr_file": err.next.file,
+            "stdout_lost": out.lost,
+            "stderr_lost": err.lost,
         }))
     }
 
@@ -729,14 +725,180 @@ pub enum LocalRequest {
     },
     /// The control level this agent's launches get (FR-040).
     Level,
-    /// A run's captured output from the given byte offsets, and whether it has ended.
+    /// A run's captured output from the given positions, and whether it has ended. A
+    /// `*_file` is sent back only as an earlier reply gave it, so older agents never see one.
     Logs {
         run_id: String,
         #[serde(default)]
         stdout_offset: u64,
         #[serde(default)]
         stderr_offset: u64,
+        #[serde(default)]
+        stdout_file: Option<u64>,
+        #[serde(default)]
+        stderr_file: Option<u64>,
     },
+}
+
+/// Where a reader is in one captured stream: the kept file it read last, by inode, and the
+/// offset in it. Without a file, the offset is in the current file, as older agents gave it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogPosition {
+    pub file: Option<u64>,
+    pub offset: u64,
+}
+
+/// What one `logs` request read from a stream, and where to read from next.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StreamRead {
+    pub text: String,
+    pub next: LogPosition,
+    /// A rotation removed output past the reader's position before it was read.
+    pub lost: bool,
+}
+
+impl StreamRead {
+    fn unchanged(at: LogPosition) -> Self {
+        Self {
+            text: String::new(),
+            next: at,
+            lost: false,
+        }
+    }
+}
+
+/// One kept file of a stream, held open so that its inode is not reused while it is read.
+struct KeptFile {
+    file: std::fs::File,
+    inode: u64,
+    len: u64,
+}
+
+fn inode(metadata: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.ino()
+}
+
+/// The kept file at `path` and its inode, or `None` where nothing is there.
+fn open_kept(path: &Path) -> Result<Option<KeptFile>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("cannot open {}", path.display())),
+    };
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file(),
+        "{} is not a regular file",
+        path.display()
+    );
+    Ok(Some(KeptFile {
+        inode: inode(&metadata),
+        len: metadata.len(),
+        file,
+    }))
+}
+
+/// The inode at `path` now, or `None` where nothing is there.
+fn inode_at(path: &Path) -> Result<Option<u64>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(inode(&metadata))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
+/// A stream's kept files, oldest first: `<name>.N` down to `<name>.1`, then `<name>`. The
+/// listing is taken again until every name still names the file opened under it, so it
+/// shows the files between two rotations; `None` if rotations kept it from settling.
+fn kept_files(directory: &Path, name: &str) -> Result<Option<Vec<KeptFile>>> {
+    // `logs.keep` is at most 100 files.
+    const LAST: usize = 101;
+    let path = |index: usize| match index {
+        0 => directory.join(name),
+        _ => directory.join(format!("{name}.{index}")),
+    };
+    for _ in 0..8 {
+        let mut found: Vec<(usize, KeptFile)> = Vec::new();
+        let (mut index, mut missing) = (0, 0);
+        // A rotation in progress leaves at most one name free, so two in a row end the list.
+        while missing < 2 && index <= LAST {
+            match open_kept(&path(index))? {
+                Some(kept) => {
+                    found.push((index, kept));
+                    missing = 0;
+                }
+                None => missing += 1,
+            }
+            index += 1;
+        }
+        let mut settled = true;
+        for probed in 0..index {
+            let opened = found
+                .iter()
+                .find(|(at, _)| *at == probed)
+                .map(|(_, kept)| kept.inode);
+            settled &= inode_at(&path(probed))? == opened;
+        }
+        if settled {
+            return Ok(Some(
+                found.into_iter().rev().map(|(_, kept)| kept).collect(),
+            ));
+        }
+    }
+    Ok(None)
+}
+
+/// Reads at most [`MAX_LOG_CHUNK`] of a stream from `at`, through its rotated files in order.
+/// The reader's file is found by its inode; one that is gone was removed by rotation, and
+/// the read starts at the oldest kept file. Without a file, an offset past the current file's
+/// end is one rotation old: the rest of `.1` comes first.
+fn read_stream(directory: &Path, name: &str, at: LogPosition) -> Result<StreamRead> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Some(mut files) = kept_files(directory, name)? else {
+        return Ok(StreamRead::unchanged(at));
+    };
+    let Some(newest) = files.len().checked_sub(1) else {
+        return Ok(StreamRead::unchanged(at));
+    };
+    let (mut index, mut offset, lost) = match at.file {
+        Some(inode) => match files.iter().position(|kept| kept.inode == inode) {
+            Some(index) if at.offset <= files[index].len => (index, at.offset, false),
+            // Removed, or a newer file reuses its inode: the reader cannot be placed.
+            _ => (0, 0, true),
+        },
+        None if at.offset == 0 => (0, 0, false),
+        None if files[newest].len >= at.offset => (newest, at.offset, false),
+        None if newest > 0 && files[newest - 1].len >= at.offset => (newest - 1, at.offset, false),
+        None => (0, 0, true),
+    };
+    let mut bytes = Vec::new();
+    loop {
+        let budget = MAX_LOG_CHUNK - u64::try_from(bytes.len())?;
+        let file = &mut files[index].file;
+        file.seek(SeekFrom::Start(offset))?;
+        let read = file.take(budget).read_to_end(&mut bytes)?;
+        offset += u64::try_from(read)?;
+        if index == newest || u64::try_from(bytes.len())? >= MAX_LOG_CHUNK {
+            break;
+        }
+        // Every file but the newest is complete: go on to the next newer one.
+        index += 1;
+        offset = 0;
+    }
+    Ok(StreamRead {
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+        next: LogPosition {
+            file: Some(files[index].inode),
+            offset,
+        },
+        lost,
+    })
 }
 
 /// The most of each stream one `logs` reply carries.
@@ -831,10 +993,21 @@ pub fn answer(local: &LocalCoordinator, request: LocalRequest) -> serde_json::Va
             run_id,
             stdout_offset,
             stderr_offset,
-        } => match local
-            .resolve_run(&run_id)
-            .and_then(|run_id| local.logs(&run_id, stdout_offset, stderr_offset))
-        {
+            stdout_file,
+            stderr_file,
+        } => match local.resolve_run(&run_id).and_then(|run_id| {
+            local.logs(
+                &run_id,
+                LogPosition {
+                    file: stdout_file,
+                    offset: stdout_offset,
+                },
+                LogPosition {
+                    file: stderr_file,
+                    offset: stderr_offset,
+                },
+            )
+        }) {
             Ok(reply) => reply,
             Err(error) => refusal("ERR_CEDEGRID_LOGS", format!("{error:#}")),
         },
@@ -952,6 +1125,130 @@ mod tests {
         let mut config = default_config().unwrap();
         config.local.idle_exit_s = 0;
         assert!(config.validate().is_err());
+    }
+
+    /// `logs` follows a stream across rotations (003 FR-016): a reader in a rotated file reads
+    /// its rest and then each newer file, a reader whose file was removed is told output was
+    /// lost and starts at the oldest kept file, and an offset without a file is read as one in
+    /// the current file, as older agents gave it.
+    #[test]
+    fn logs_follows_a_stream_across_rotations() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |index: usize| match index {
+            0 => dir.path().join("stdout.log"),
+            _ => dir.path().join(format!("stdout.log.{index}")),
+        };
+        // The capture's rotation with `keep` files: shift up, the oldest past `keep` goes.
+        let rotate = |keep: usize, next: &[u8]| {
+            for index in (0..keep).rev() {
+                if path(index).exists() {
+                    if index + 1 >= keep {
+                        std::fs::remove_file(path(index)).unwrap();
+                    } else {
+                        std::fs::rename(path(index), path(index + 1)).unwrap();
+                    }
+                }
+            }
+            std::fs::write(path(0), next).unwrap();
+        };
+        let append = |bytes: &[u8]| {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(path(0))
+                .unwrap()
+                .write_all(bytes)
+                .unwrap();
+        };
+        let read = |at: LogPosition| read_stream(dir.path(), "stdout.log", at).unwrap();
+        let inode = |index: usize| super::inode(&std::fs::metadata(path(index)).unwrap());
+
+        // Nothing captured yet: nothing to read, and the position stays.
+        assert_eq!(
+            read(LogPosition::default()),
+            StreamRead::unchanged(LogPosition::default())
+        );
+        std::fs::write(path(0), b"aaaa").unwrap();
+        let first = read(LogPosition::default());
+        assert_eq!((first.text.as_str(), first.lost), ("aaaa", false));
+        assert_eq!(
+            first.next,
+            LogPosition {
+                file: Some(inode(0)),
+                offset: 4
+            }
+        );
+        append(b"bb");
+        // Held open, so that no newer file takes its inode once rotation removes it.
+        let (a, _a) = (inode(0), std::fs::File::open(path(0)).unwrap());
+        let more = read(first.next);
+        assert_eq!(more.text, "bb");
+        // One rotation: the rest of `.1`, then the new file.
+        rotate(3, b"cc");
+        let rotated = read(more.next);
+        assert_eq!((rotated.text.as_str(), rotated.lost), ("cc", false));
+        assert_eq!(
+            rotated.next,
+            LogPosition {
+                file: Some(inode(0)),
+                offset: 2
+            }
+        );
+        // Without a file, the same offset is past the shorter current file, so `.1` holds it.
+        let legacy = read(LogPosition {
+            file: None,
+            offset: 6,
+        });
+        assert_eq!((legacy.text.as_str(), legacy.lost), ("cc", false));
+        // Two rotations between reads: the reader's file is now `.2`.
+        append(b"dd");
+        rotate(3, b"ee");
+        rotate(3, b"ff");
+        assert_eq!(read(rotated.next).text, "ddeeff");
+        // A fresh reader starts at the oldest kept file.
+        assert_eq!(read(LogPosition::default()).text, "ccddeeff");
+        // The reader's file is removed.
+        let behind = LogPosition {
+            file: Some(inode(2)),
+            offset: 1,
+        };
+        let _behind = std::fs::File::open(path(2)).unwrap();
+        rotate(3, b"gg");
+        let lost = read(behind);
+        assert_eq!((lost.text.as_str(), lost.lost), ("eeffgg", true));
+        let gone = read(LogPosition {
+            file: Some(a),
+            offset: 2,
+        });
+        assert!(gone.lost);
+        // One file kept: without a file, a shorter current file and no `.1` mean lost output.
+        let single = tempfile::tempdir().unwrap();
+        std::fs::write(single.path().join("stdout.log"), b"zz").unwrap();
+        let alone = read_stream(
+            single.path(),
+            "stdout.log",
+            LogPosition {
+                file: None,
+                offset: 9,
+            },
+        )
+        .unwrap();
+        assert_eq!((alone.text.as_str(), alone.lost), ("zz", true));
+        // A rotation in progress leaves `.1` free while `.2` exists; the listing reaches it.
+        std::fs::rename(path(2), path(3)).unwrap();
+        std::fs::rename(path(1), path(2)).unwrap();
+        assert!(!path(1).exists());
+        assert_eq!(read(LogPosition::default()).text, "eeffgg");
+        // Replies are bounded: a large rotated file is read in parts that keep their place.
+        let large = tempfile::tempdir().unwrap();
+        let big = vec![b'x'; MAX_LOG_CHUNK as usize + 10];
+        std::fs::write(large.path().join("stdout.log.1"), &big).unwrap();
+        std::fs::write(large.path().join("stdout.log"), b"yy").unwrap();
+        let part = read_stream(large.path(), "stdout.log", LogPosition::default()).unwrap();
+        assert_eq!(part.text.len() as u64, MAX_LOG_CHUNK);
+        let rest = read_stream(large.path(), "stdout.log", part.next).unwrap();
+        assert_eq!(rest.text, format!("{}yy", "x".repeat(10)));
+        assert!(!rest.lost);
     }
 
     /// A run counts as stopped only once its outcome confirms release; a non-replay-safe run's

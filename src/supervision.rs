@@ -67,6 +67,8 @@ pub struct SupervisorOptions {
     pub cpu_placement: Option<u32>,
     /// The run starts in the idle scheduling class and keeps it until a restart (003 FR-046).
     pub sched_idle: bool,
+    /// When each captured stream rotates and how many files it keeps (003 FR-016).
+    pub logs: crate::config::LogsConfig,
 }
 impl Default for SupervisorOptions {
     fn default() -> Self {
@@ -85,6 +87,7 @@ impl Default for SupervisorOptions {
             nofile_soft: None,
             cpu_placement: None,
             sched_idle: false,
+            logs: crate::config::LogsConfig::default(),
         }
     }
 }
@@ -108,7 +111,8 @@ pub struct ExecutionOutcome {
     /// The leaf's `memory.events` `oom_kill` count at release, in Full (FR-076).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaf_oom_kills: Option<u64>,
-    /// Output bytes not kept, past the retention cap or after a capture error.
+    /// Output bytes never written to the log: past a stalled disk's buffer or after a capture
+    /// error. Bytes a rotation removed later are not counted.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub log_bytes_dropped: u64,
     /// Why output capture stopped keeping bytes, if it did; the run's result is unaffected.
