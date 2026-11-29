@@ -574,6 +574,21 @@ pub struct Config {
     pub execution: ExecutionConfig,
     pub contention: ContentionConfig,
     pub evidence: EvidenceConfig,
+    pub local: LocalConfig,
+}
+
+/// The local agent that `cedegrid run` starts (003 contracts/local-agent.md).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct LocalConfig {
+    /// A local agent exits after this many seconds with no runs; a cluster agent never does.
+    pub idle_exit_s: u64,
+}
+
+impl Default for LocalConfig {
+    fn default() -> Self {
+        Self { idle_exit_s: 600 }
+    }
 }
 
 /// Contention evidence the telemetry reads (003 FR-050).
@@ -610,6 +625,7 @@ impl Default for Config {
             execution: ExecutionConfig::default(),
             contention: ContentionConfig::default(),
             evidence: EvidenceConfig::default(),
+            local: LocalConfig::default(),
         }
     }
 }
@@ -1482,6 +1498,7 @@ pub const KEY_CLASSES: &[(&str, KeyClass)] = {
         ("storage_profile", Safe),
         ("monitor.interval_ms", Bounded),
         ("evidence.max_threads_per_interval", Bounded),
+        ("local.idle_exit_s", Safe),
         ("cpu.nice", Safe),
         ("cpu.reserve_physical_cores", Safe),
         ("ram.reserve_mib", Caution("small_floor")),
@@ -2278,6 +2295,10 @@ impl Config {
         ensure!(
             (64..=1_048_576).contains(&self.evidence.max_threads_per_interval),
             "evidence.max_threads_per_interval must be between 64 and 1048576"
+        );
+        ensure!(
+            self.local.idle_exit_s >= 1,
+            "local.idle_exit_s must be at least 1"
         );
         ensure!(
             self.node_id

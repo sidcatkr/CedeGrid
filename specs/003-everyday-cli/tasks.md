@@ -35,7 +35,7 @@ only when the user says so.
   - G7: GPU utilization under CPU contention with and without SCHED_IDLE.
   - G8: evidence scan cost.
 - [ ] T003 [P] Add config keys in src/config.rs, each under `#[serde(default, deny_unknown_fields)]` and validated in `Config::validate`; tests first in tests/configuration.rs.
-  - `local.idle_exit_s`: default 600, at least 1.
+  - `local.idle_exit_s`: default 600, at least 1. *(Done 2026-11-29: `LocalConfig`; a local agent's file goes over the local defaults, and the agent exits after this long with no run that is not over.)*
   - `logs.max_bytes`: default 67108864, at least 1048576.
   - `logs.keep`: default 3, 1–100.
   - `evidence.max_threads_per_interval`: default 4096, at least 64.

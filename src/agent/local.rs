@@ -436,6 +436,24 @@ pub fn default_config() -> Result<crate::config::Config> {
     Ok(config)
 }
 
+/// A local agent's configuration file over the local defaults: a file that names no state
+/// directory or node mode keeps `default_config`'s, so a file holding only `[local]` changes
+/// nothing else.
+pub fn local_table(table: &mut toml::Table) -> Result<()> {
+    let defaults = default_config()?;
+    if !table.contains_key("state_dir") {
+        let state = defaults
+            .state_dir
+            .to_str()
+            .context("the default state directory is not UTF-8")?;
+        table.insert("state_dir".into(), toml::Value::String(state.into()));
+    }
+    if !table.contains_key("node_mode") {
+        table.insert("node_mode".into(), toml::Value::String("guaranteed".into()));
+    }
+    Ok(())
+}
+
 /// The user's socket: `$XDG_RUNTIME_DIR/cedegrid/agent.sock`, else
 /// `~/.local/state/cedegrid/agent.sock` (contracts/local-agent.md).
 pub fn socket_path() -> Result<PathBuf> {
@@ -633,6 +651,27 @@ mod tests {
         )
         .unwrap();
     }
+    /// A local agent's file goes over the local defaults, and `local.idle_exit_s` is at least 1.
+    #[test]
+    fn a_local_file_keeps_the_local_defaults_it_does_not_name() {
+        let mut table: toml::Table =
+            toml::from_str("config_version = 1\n[local]\nidle_exit_s = 3\n").unwrap();
+        local_table(&mut table).unwrap();
+        assert_eq!(table["node_mode"].as_str(), Some("guaranteed"));
+        assert_eq!(
+            table["state_dir"].as_str().map(PathBuf::from),
+            Some(default_config().unwrap().state_dir)
+        );
+        let mut named: toml::Table =
+            toml::from_str("state_dir = \"elsewhere\"\nnode_mode = \"opportunistic\"\n").unwrap();
+        local_table(&mut named).unwrap();
+        assert_eq!(named["state_dir"].as_str(), Some("elsewhere"));
+        assert_eq!(named["node_mode"].as_str(), Some("opportunistic"));
+        let mut config = default_config().unwrap();
+        config.local.idle_exit_s = 0;
+        assert!(config.validate().is_err());
+    }
+
     /// A run counts as stopped only once its outcome confirms release; a non-replay-safe run's
     /// coordinator flag alone does not make it unknown, and a missing outcome does.
     #[test]

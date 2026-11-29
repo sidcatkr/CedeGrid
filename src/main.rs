@@ -675,11 +675,17 @@ async fn async_main(cli: Cli) -> Result<()> {
         Some(jobs) => cedegrid::config::load_for_run_with(&cli.config, |table| {
             cedegrid::system_mode::unit_table(table, jobs)
         })?,
-        // A local agent with no configuration file runs with every default (003 US1).
-        None if matches!(&cli.command, Command::Agent { local: true, .. })
-            && !cli.config.exists() =>
-        {
-            (cedegrid::agent::local::default_config()?, Vec::new())
+        // A local agent with no configuration file runs with every default (003 US1); a file
+        // it has goes over those defaults.
+        None if matches!(&cli.command, Command::Agent { local: true, .. }) => {
+            if cli.config.exists() {
+                cedegrid::config::load_for_run_with(
+                    &cli.config,
+                    cedegrid::agent::local::local_table,
+                )?
+            } else {
+                (cedegrid::agent::local::default_config()?, Vec::new())
+            }
         }
         None => read_config_reporting(&cli.config)?,
     };

@@ -594,6 +594,8 @@ struct AgentLoop<'a> {
     /// The host's `oom_kill` count at the last three samples, oldest first (FR-076).
     oom_kills: std::collections::VecDeque<Option<u64>>,
     stopping: Option<Instant>,
+    /// Since when a local agent has had no run that is not over (003 `local.idle_exit_s`).
+    idle_since: Option<Instant>,
     last_spool_check: Instant,
     spool_full: bool,
     admitted_parallelism: usize,
@@ -1707,6 +1709,26 @@ impl AgentLoop<'_> {
                 slot.core_lever = super::launch::core_lever(&slot.assignment.request);
             }
         }
+    }
+
+    /// Whether a local agent has had no run that is not over for `local.idle_exit_s`: then it
+    /// exits, and `run` starts another when needed. A cluster agent never idles out, and a run
+    /// whose state cannot be read counts as not over.
+    fn idle_out(&mut self) -> bool {
+        let Transport::Local(local) = &self.client.transport else {
+            return false;
+        };
+        let quiet = self.slots.is_empty()
+            && self.preparations.is_empty()
+            && local
+                .runs()
+                .is_ok_and(|runs| runs.iter().all(|run| run.ended()));
+        if !quiet {
+            self.idle_since = None;
+            return false;
+        }
+        let since = *self.idle_since.get_or_insert_with(Instant::now);
+        since.elapsed() >= Duration::from_secs(self.config.local.idle_exit_s)
     }
 
     /// Ends at once each run whose stop the user forced (003 `stop --force`): its supervisor
@@ -3197,6 +3219,7 @@ pub async fn run(
         negotiated: NegotiatedFeatures::default(),
         oom_kills: std::collections::VecDeque::new(),
         stopping: None,
+        idle_since: None,
         last_spool_check: Instant::now(),
         spool_full: false,
         admitted_parallelism: 0,
@@ -3369,6 +3392,14 @@ pub async fn run(
                 }))?;
             }
             Err(error) => return Err(error),
+        }
+        if state.stopping.is_none() && state.idle_out() {
+            emit(&serde_json::json!({
+                "event": "idle_exit",
+                "detail": format!("no runs for {} s", state.config.local.idle_exit_s),
+            }))?;
+            state.stopping = Some(Instant::now());
+            break;
         }
         let launched = std::sync::Arc::clone(&state.wakes.prepared);
         let finished = std::sync::Arc::clone(&state.wakes.finished);
