@@ -21,9 +21,12 @@ pub struct RunArgs {
     /// RAM to reserve, in MiB (default 512).
     #[arg(long)]
     pub ram_mib: Option<u64>,
-    /// GPU memory to reserve on a GPU, as GPU=MiB; repeat for more GPUs.
-    #[arg(long = "gpu-vram-mib", value_name = "GPU=MIB")]
+    /// GPU memory to reserve on a GPU, as GPU=MiB, or MiB on the device --gpu picks.
+    #[arg(long = "gpu-vram-mib", value_name = "[GPU=]MIB")]
     pub gpu_vram_mib: Vec<String>,
+    /// The GPU to run on: a device index, or auto for the one with the most free memory.
+    #[arg(long, value_name = "N|auto")]
+    pub gpu: Option<String>,
     /// An environment value for the run, as NAME=VALUE, or NAME to pass this shell's value.
     #[arg(long = "env", value_name = "NAME[=VALUE]")]
     pub env: Vec<String>,
@@ -114,11 +117,21 @@ pub fn config_path() -> Result<PathBuf> {
     Ok(base.join("cedegrid").join("cedegrid.toml"))
 }
 
-/// The task this run submits, its environment values and its effective settings.
+/// A `--gpu` choice the agent's GPU list resolves: the device index or `auto`, and the MiB to
+/// reserve on it.
+pub type GpuChoice = Option<(String, u64)>;
+
+/// The task this run submits, its environment values, its effective settings and any `--gpu`
+/// choice still to resolve.
 pub fn task(
     args: &RunArgs,
     cwd: &Path,
-) -> Result<(LaunchRequest, BTreeMap<String, String>, scope::Resolved)> {
+) -> Result<(
+    LaunchRequest,
+    BTreeMap<String, String>,
+    scope::Resolved,
+    GpuChoice,
+)> {
     let resolved = scope::resolve(args, cwd)?;
     let class = match resolved.allocation_class.as_str() {
         "guaranteed" => AllocationClass::Guaranteed,
@@ -126,12 +139,29 @@ pub fn task(
         other => bail!("--allocation-class must be guaranteed or opportunistic, not {other}"),
     };
     let mut gpu_memory_mib = BTreeMap::new();
+    let mut on_chosen = None;
     for item in &resolved.gpu_vram_mib {
-        let (gpu, mib) = item
-            .split_once('=')
-            .with_context(|| format!("--gpu-vram-mib takes GPU=MIB, not {item}"))?;
-        gpu_memory_mib.insert(gpu.to_owned(), mib.parse().context("--gpu-vram-mib MiB")?);
+        match item.split_once('=') {
+            Some((gpu, mib)) => {
+                gpu_memory_mib.insert(gpu.to_owned(), mib.parse().context("--gpu-vram-mib MiB")?);
+            }
+            None if resolved.gpu.is_some() => {
+                on_chosen = Some(item.parse::<u64>().context("--gpu-vram-mib MiB")?);
+            }
+            None => bail!("--gpu-vram-mib takes GPU=MIB, or MIB with --gpu, not {item}"),
+        }
     }
+    let choice = match &resolved.gpu {
+        Some(_) if !gpu_memory_mib.is_empty() => {
+            bail!("--gpu picks one device; give its memory as --gpu-vram-mib MIB")
+        }
+        Some(gpu) if gpu == "auto" || gpu.parse::<usize>().is_ok() => {
+            // Nothing extra is reserved unless asked; the run's use is measured either way.
+            Some((gpu.clone(), on_chosen.unwrap_or(0)))
+        }
+        Some(gpu) => bail!("--gpu takes a device index or auto, not {gpu}"),
+        None => None,
+    };
     let mut env = BTreeMap::new();
     for name in PASSED {
         if let Some(value) = std::env::var_os(name) {
@@ -182,7 +212,40 @@ pub fn task(
         "contention": contention(&resolved.modes, args)?,
         "threads": resolved.threads,
     }))?;
-    Ok((task, env, resolved))
+    Ok((task, env, resolved, choice))
+}
+
+/// The device a `--gpu` choice names in the agent's GPU list (`top`'s `host.gpus`, in NVML
+/// index order): index N, or for `auto` the one with the most free memory. A device whose use is
+/// unknown is never the free one.
+pub fn pick_gpu(choice: &str, gpus: &[serde_json::Value]) -> Result<String> {
+    ensure!(!gpus.is_empty(), "this host has no GPU the agent can see");
+    let uuid = |gpu: &serde_json::Value| -> Result<String> {
+        Ok(gpu["uuid"]
+            .as_str()
+            .context("the agent listed a GPU without a UUID")?
+            .to_owned())
+    };
+    if choice != "auto" {
+        let index: usize = choice.parse().context("--gpu index")?;
+        let gpu = gpus.get(index).with_context(|| {
+            format!("--gpu {index}: this host has GPUs 0 to {}", gpus.len() - 1)
+        })?;
+        return uuid(gpu);
+    }
+    let free = |gpu: &&serde_json::Value| {
+        Some(
+            gpu["memory_total_mib"]
+                .as_u64()?
+                .saturating_sub(gpu["memory_used_mib"].as_u64()?),
+        )
+    };
+    let best = gpus
+        .iter()
+        .filter(|gpu| free(gpu).is_some())
+        .max_by_key(|gpu| free(gpu))
+        .context("no GPU's memory use is known yet; give --gpu N")?;
+    uuid(best)
 }
 
 /// The run's per-job modes and 006 options, as the SDKs send them: each option only with its
@@ -366,7 +429,7 @@ pub fn main(args: RunArgs) -> Result<i32> {
             Err(error) => return refused(3, error),
         }
     }
-    let (task, env, resolved) = match task(&args, &cwd) {
+    let (mut task, env, resolved, choice) = match task(&args, &cwd) {
         Ok(built) => built,
         Err(error) => return refused(3, error),
     };
@@ -393,6 +456,29 @@ pub fn main(args: RunArgs) -> Result<i32> {
         Ok(socket) => socket,
         Err(error) => return refused(4, error),
     };
+    if let Some((gpu, mib)) = &choice {
+        // The agent's first interval lists the GPUs; a new agent gets up to 3 s for it.
+        let end = Instant::now() + Duration::from_secs(3);
+        let gpus = loop {
+            let top = ask(&socket, &serde_json::json!({"op": "top"}))?;
+            if let Some(gpus) = top["host"]["gpus"].as_array() {
+                break gpus.clone();
+            }
+            if Instant::now() >= end {
+                return refused(
+                    3,
+                    anyhow::anyhow!("the agent has not listed this host's GPUs yet"),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        match pick_gpu(gpu, &gpus) {
+            Ok(uuid) => {
+                task.resources.gpu_memory_mib = BTreeMap::from([(uuid, *mib)]);
+            }
+            Err(error) => return refused(3, error),
+        }
+    }
     let reply = ask(
         &socket,
         &serde_json::json!({"op": "run", "task": task, "env": env}),
@@ -725,5 +811,40 @@ mod tests {
             .unwrap();
         assert!(unprotected.unprotected.is_some_and(|grant| grant.confirmed));
         assert!(unprotected.modes.is_empty());
+    }
+
+    /// `--gpu N` names device N; `auto` takes the most free memory among known devices; with
+    /// none, or only unknown ones, the run is refused (FR-027).
+    #[test]
+    fn a_gpu_choice_names_one_device() {
+        let gpu = |uuid: &str, total: u64, used: Option<u64>| serde_json::json!({"uuid": uuid, "memory_total_mib": total, "memory_used_mib": used});
+        let gpus = [
+            gpu("GPU-a", 8000, Some(6000)),
+            gpu("GPU-b", 8000, Some(1000)),
+            gpu("GPU-c", 24000, None),
+        ];
+        assert_eq!(pick_gpu("0", &gpus).unwrap(), "GPU-a");
+        assert_eq!(pick_gpu("2", &gpus).unwrap(), "GPU-c");
+        assert!(pick_gpu("3", &gpus).is_err());
+        assert_eq!(pick_gpu("auto", &gpus).unwrap(), "GPU-b");
+        assert!(pick_gpu("auto", &gpus[2..]).is_err());
+        assert!(pick_gpu("auto", &[]).is_err());
+        // --gpu takes its memory as a bare MiB, and refuses a second device.
+        let (task, _, _, choice) = super::task(
+            &parse(&["--gpu", "auto", "--gpu-vram-mib", "2048"]),
+            Path::new("/"),
+        )
+        .unwrap();
+        assert_eq!(choice, Some(("auto".to_owned(), 2048)));
+        assert!(task.resources.gpu_memory_mib.is_empty());
+        assert!(
+            super::task(
+                &parse(&["--gpu", "0", "--gpu-vram-mib", "GPU-a=1"]),
+                Path::new("/")
+            )
+            .is_err()
+        );
+        assert!(super::task(&parse(&["--gpu-vram-mib", "2048"]), Path::new("/")).is_err());
+        assert!(super::task(&parse(&["--gpu", "first"]), Path::new("/")).is_err());
     }
 }

@@ -105,6 +105,7 @@ the run appears in `ps` within 5 s and finishes like a bare run.
 - [ ] T023 [US1] Give local runs the same worker context as SDK tasks in src/agent/local.rs and src/agent/service.rs.
 - [ ] T024 [P] [US1] Test first in tests/run_cli.rs: `--gpu N` uses device N if admission allows; `--gpu auto` picks the least-loaded admitted device; with no admitted device the run is refused.
 - [ ] T025 [US1] Implement GPU selection in src/run.rs through the agent's admission (FR-027).
+  - *In part (2026-11-29):* `run --gpu N|auto` picks the device from the agent's `top` GPU list (index N, or the most free memory among devices whose use is known), reserves `--gpu-vram-mib MIB` on it (0 by default), and refuses with exit 3 when no device fits; admission then holds or starts the run as for any GPU task. The schema's `gpu` field for SDK tasks waits for the user's decision on the GPU group (start-time placement).
 
 ## Phase 4: User Story 2 - See and control own runs (P1)
 

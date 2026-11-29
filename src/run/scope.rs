@@ -26,6 +26,8 @@ pub struct Resolved {
     pub env: Vec<String>,
     pub modes: Vec<String>,
     pub threads: Option<String>,
+    /// `--gpu`: a device index or `auto`.
+    pub gpu: Option<String>,
     /// The one-line notice naming the entry that applied (FR-021), printed first.
     pub notice: Option<String>,
     pub sources: Vec<Source>,
@@ -74,6 +76,7 @@ pub fn resolve(args: &RunArgs, _cwd: &Path) -> Result<Resolved> {
         env: args.env.clone(),
         modes: args.modes.clone(),
         threads: args.threads.clone(),
+        gpu: args.gpu.clone(),
         notice: None,
         sources,
     })

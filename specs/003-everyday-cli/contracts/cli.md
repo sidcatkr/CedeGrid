@@ -16,7 +16,10 @@ error object with code `ERR_CEDEGRID_ROOT`, and exit 3.
 - Options: one flag per task-schema field ([task-schema.md](task-schema.md)), plus:
   - `--from-json <file>`: the existing job JSON; flags override its fields;
   - `-p NAME`, `--no-setup`, `--save`, `--save-env`, `--explain`;
-  - `--gpu N|auto`, `--threads auto`, `--tty`, `-d`, `--require-containment`.
+  - `--gpu N|auto`, `--threads auto`, `--tty`, `-d`, `--require-containment`. `--gpu N` takes
+    device N in NVML order, `--gpu auto` the device with the most free memory whose use is
+    known; `--gpu-vram-mib MIB` sets what is reserved on it (0 by default), and no fitting
+    device exits 3.
   - The schema's 004 and 006 fields keep the SDK's names: `--mode`, `--unprotected` with
     `--confirm-unprotected`, `--admit-immediately` with `--confirm-admit-immediately`. `--save`
     never stores either opt-in (004 `ERR_CEDEGRID_UNPROTECTED_NOT_STORABLE`).
