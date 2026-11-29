@@ -1671,6 +1671,11 @@ impl AgentLoop<'_> {
         self.note_cedegrid_cpu(&mut snapshot);
         mark = self.cost.charge("cedegrid_clocks", mark);
         restrict_gpu_scope(&mut snapshot, &agent.capacity);
+        // Own work's per-CPU use takes its CPUs out of the contended set (003 FR-057).
+        let own_per_cpu = self.sample_threads();
+        self.collector
+            .collector
+            .fill_contended_cpus(&mut snapshot, own_per_cpu.as_ref());
         // Limits that depend on the host are checked once; the agent stops if they fail.
         if !self.host_checked {
             config
@@ -1729,17 +1734,15 @@ impl AgentLoop<'_> {
 
     /// Reads each running run's threads and feeds its bottleneck detector (003 FR-062,
     /// research R13): the run's verified family only, read-only, against the cores it may use.
-    fn watch_bottlenecks(&mut self, decision: &crate::model::Decision) {
+    /// Reads each running run's threads for this interval, before the policy: the per-CPU use
+    /// of all own work, summed, for the contended set (003 FR-057), or None when any run's
+    /// reading is unknown. Each run keeps its reading for the bottleneck watch.
+    fn sample_threads(&mut self) -> Option<BTreeMap<u32, u64>> {
         let max_threads = self.config.evidence.max_threads_per_interval as usize;
         let now_ns = self.start.elapsed().as_nanos() as u64;
-        let scope = self
-            .agent
-            .cpu_affinity
-            .as_ref()
-            .map(Vec::len)
-            .filter(|count| *count > 0)
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
-        for (id, slot) in self.slots.iter_mut() {
+        let mut own = Some(BTreeMap::<u32, u64>::new());
+        for slot in self.slots.values_mut() {
+            slot.last_reading = None;
             let Some(leader) = slot.prepared.as_ref().and_then(|r| r.identity.clone()) else {
                 continue;
             };
@@ -1756,11 +1759,40 @@ impl AgentLoop<'_> {
                     .into_iter()
                     .map(|(_, member)| (member.pid, member.start_time)),
             );
-            let granted = decision.granted_cores.get(id).map_or(scope, Vec::len);
-            let reading = slot
+            slot.last_reading = slot
                 .threads
                 .as_mut()
                 .and_then(|threads| threads.sample(&processes, leader.pid, max_threads, now_ns));
+            own = match (own, &slot.last_reading) {
+                (Some(mut sum), Some(reading)) => {
+                    for (cpu, millicores) in &reading.per_cpu_millicores {
+                        *sum.entry(*cpu).or_default() += millicores;
+                    }
+                    Some(sum)
+                }
+                _ => None,
+            };
+        }
+        own
+    }
+
+    fn watch_bottlenecks(&mut self, decision: &crate::model::Decision) {
+        let scope = self
+            .agent
+            .cpu_affinity
+            .as_ref()
+            .map(Vec::len)
+            .filter(|count| *count > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+        for (id, slot) in self.slots.iter_mut() {
+            let Some(leader) = slot.prepared.as_ref().and_then(|r| r.identity.clone()) else {
+                continue;
+            };
+            if slot.exited {
+                continue;
+            }
+            let granted = decision.granted_cores.get(id).map_or(scope, Vec::len);
+            let reading = slot.last_reading.clone();
             // An idle-class run that is runnable yet gets almost no CPU is starved: other work
             // in its CPU cgroup takes it all (003 FR-046). Unknown is never starved.
             let idle_class = slot.prepared.as_ref().is_some_and(|record| {
