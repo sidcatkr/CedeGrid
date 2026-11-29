@@ -5301,31 +5301,22 @@ fn the_unit_agent_reads_its_configuration_from_the_users_config_dir() {
     assert_eq!(unit_config_dir(Some(OsStr::new("relative")), None), None);
 }
 
-/// The unit runs the cluster agent where the user configured one, else this account's local
-/// agent for `cedegrid run`, with or without a configuration file (003 Q1).
+/// The unit runs the agent only where the user configured both files; otherwise it holds its
+/// cgroups (005 T022).
 #[test]
-fn the_unit_runs_the_local_agent_without_a_cluster_deployment() {
-    use cedegrid::system_mode::{UnitAgent, unit_agent};
+fn the_unit_runs_an_agent_only_with_both_configuration_files() {
+    use cedegrid::system_mode::unit_agent;
     let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
     let (node, deployment) = (
         dir.path().join("cedegrid.toml"),
         dir.path().join("deployment.toml"),
     );
     assert_eq!(unit_agent(None), None);
-    assert_eq!(
-        unit_agent(Some(dir.path())),
-        Some(UnitAgent::Local { node: node.clone() })
-    );
+    assert_eq!(unit_agent(Some(dir.path())), None);
     std::fs::write(&node, "config_version = 1\n").unwrap();
-    assert_eq!(
-        unit_agent(Some(dir.path())),
-        Some(UnitAgent::Local { node: node.clone() })
-    );
+    assert_eq!(unit_agent(Some(dir.path())), None);
     std::fs::write(&deployment, "").unwrap();
-    assert_eq!(
-        unit_agent(Some(dir.path())),
-        Some(UnitAgent::Cluster { node, deployment })
-    );
+    assert_eq!(unit_agent(Some(dir.path())), Some((node, deployment)));
 }
 
 #[test]

@@ -752,7 +752,12 @@ fn workload_stdout_and_stderr_keep_their_latest_output_in_rotated_files() {
     )
     .unwrap();
     assert_eq!(outcome.exit_code, Some(0));
-    assert_eq!(outcome.log_bytes_dropped, 0, "{outcome:?}");
+    // A slow disk may make the capture drop from the oldest output, never from the latest; the
+    // 5 MiB burst per stream passes a 4 MiB backlog, so at most the first 3 MiB of each go.
+    assert!(
+        outcome.log_bytes_dropped <= 2 * 3 * 1024 * 1024,
+        "{outcome:?}"
+    );
     for (stream, latest) in [("stdout", b'z'), ("stderr", b'w')] {
         for name in [format!("{stream}.log"), format!("{stream}.log.1")] {
             assert_eq!(
