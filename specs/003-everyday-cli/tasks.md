@@ -234,7 +234,9 @@ Native gates and docs:
 **Independent test**: quickstart scenario 8.
 
 - [ ] T063 [P] [US7] Test first in tests/run_cli.rs, with fake per-thread usage: a bottleneck is flagged when one thread stays at 90% or more of a core while less than half of the other granted cores are used, for `bottleneck.window_intervals`. Causes are named, the flag appears within three monitor intervals after the window (SC-008), and the end-of-run summary shows it.
+  - *In part (001 thread, 2026-11-29):* the pure detector and its tests in `src/bottleneck.rs` (window, rule, causes, message with the separate-tasks hint, flag JSON); the end-to-end `run` case waits for the agent half.
 - [ ] T064 [US7] Implement detection in src/telemetry/managed.rs, and show it in `ps`, `top` and the summary (research R13).
+  - *In part (001 thread, 2026-11-29):* the read-only per-thread reading in `src/telemetry/threads.rs` (beside `managed.rs`) and `[bottleneck] window_intervals`; the agent loop, `ps`, `top` and the summary are the agent half.
 - [ ] T065 [P] [US7] Test first in tests/run_cli.rs: `--threads auto` sets `OMP_NUM_THREADS`, `MKL_NUM_THREADS` and `OPENBLAS_NUM_THREADS` to the granted core count. It overrides inherited values only, and `--explain` shows the source `threads_auto`. The SDK field matches.
 - [ ] T066 [US7] Implement `--threads auto` in src/run/scope.rs and src/run/env.rs, and the separate-tasks hint in the bottleneck message (FR-062).
 

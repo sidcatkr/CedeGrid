@@ -574,6 +574,7 @@ pub struct Config {
     pub execution: ExecutionConfig,
     pub contention: ContentionConfig,
     pub evidence: EvidenceConfig,
+    pub bottleneck: BottleneckConfig,
 }
 
 /// Contention evidence the telemetry reads (003 FR-050).
@@ -588,6 +589,22 @@ impl Default for EvidenceConfig {
     fn default() -> Self {
         Self {
             max_threads_per_interval: 4096,
+        }
+    }
+}
+
+/// Single-core bottleneck detection (003 FR-060, research R13).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct BottleneckConfig {
+    /// Consecutive monitor intervals the rule must hold before a run is flagged.
+    pub window_intervals: u32,
+}
+
+impl Default for BottleneckConfig {
+    fn default() -> Self {
+        Self {
+            window_intervals: 10,
         }
     }
 }
@@ -610,6 +627,7 @@ impl Default for Config {
             execution: ExecutionConfig::default(),
             contention: ContentionConfig::default(),
             evidence: EvidenceConfig::default(),
+            bottleneck: BottleneckConfig::default(),
         }
     }
 }
@@ -1482,6 +1500,8 @@ pub const KEY_CLASSES: &[(&str, KeyClass)] = {
         ("storage_profile", Safe),
         ("monitor.interval_ms", Bounded),
         ("evidence.max_threads_per_interval", Bounded),
+        // It only flags own runs.
+        ("bottleneck.window_intervals", Safe),
         ("cpu.nice", Safe),
         ("cpu.reserve_physical_cores", Safe),
         ("ram.reserve_mib", Caution("small_floor")),
@@ -2278,6 +2298,13 @@ impl Config {
         ensure!(
             (64..=1_048_576).contains(&self.evidence.max_threads_per_interval),
             "evidence.max_threads_per_interval must be between 64 and 1048576"
+        );
+        let window = crate::bottleneck::WINDOW_INTERVALS;
+        ensure!(
+            window.contains(&self.bottleneck.window_intervals),
+            "bottleneck.window_intervals must be between {} and {}",
+            window.start(),
+            window.end()
         );
         ensure!(
             self.node_id

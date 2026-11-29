@@ -851,6 +851,7 @@ fn every_configuration_key_is_classified() {
         ("lifecycle.drain_timeout_ms", KeyClass::Bounded),
         ("contention.ram.hint_deadline_s", KeyClass::Bounded),
         ("cpu.nice", KeyClass::Safe),
+        ("bottleneck.window_intervals", KeyClass::Safe),
         // A risk to own work only (FR-023).
         ("ram.prefer_own_oom_victim", KeyClass::Safe),
     ] {
@@ -1093,6 +1094,33 @@ fn an_unset_sample_age_is_derived_from_the_interval() {
     )
     .expect_err("a window of two intervals");
     assert!(format!("{error:#}").contains("derived"), "{error:#}");
+}
+
+/// The bottleneck window defaults to ten intervals and loads from 2 to 1000; an unknown key in
+/// the section is refused (003 FR-060, R13).
+#[test]
+fn the_bottleneck_window_is_bounded() {
+    assert_eq!(Config::default().bottleneck.window_intervals, 10);
+    assert_eq!(parse_node("").unwrap().bottleneck.window_intervals, 10);
+    for window in [2, 25, 1000] {
+        let config = parse_node(&format!("[bottleneck]\nwindow_intervals = {window}")).unwrap();
+        assert_eq!(config.bottleneck.window_intervals, window);
+    }
+    for window in [0, 1, 1500] {
+        let error = parse_node(&format!("[bottleneck]\nwindow_intervals = {window}"))
+            .expect_err("out of range");
+        assert!(
+            format!("{error:#}").contains("bottleneck.window_intervals must be between 2 and 1000"),
+            "{error:#}"
+        );
+    }
+    for bad in [
+        "[bottleneck]\nwindow = 10",
+        "[bottleneck]\nwindow_intervals = -1",
+        "[bottleneck]\nwindow_intervals = \"10\"",
+    ] {
+        assert!(parse_node(bad).is_err(), "accepted: {bad}");
+    }
 }
 
 /// An explicit sample age at or below the monitor interval would let the per-process cursor

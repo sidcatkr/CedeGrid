@@ -20,12 +20,14 @@ mod managed;
 #[cfg(target_os = "linux")]
 mod processes;
 mod runqueue;
+mod threads;
 // The System mode broker maps subordinate user IDs with the same parser.
 pub(crate) mod subuid;
 pub(crate) mod topology;
 pub use managed::{CedegridCpu, ManagedCollector};
 #[cfg(target_os = "linux")]
 pub use managed::{own_process_cpu_ns, supervisor_cpu_ns};
+pub use threads::{RunThreads, ThreadReading};
 
 const MIB: u64 = 1024 * 1024;
 

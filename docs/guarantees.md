@@ -348,6 +348,14 @@ most the last one a readable list gave (`fair_share_held` when that holds it dow
 external process keeps its memory peak, until the list reads again. With no readable list before
 it, the share is computed as for one unattributed principal.
 
+A single-core bottleneck is a finding, not a step. For a run's verified processes only, CedeGrid
+reads each thread's CPU time from `/proc/<pid>/task/<tid>/stat`, read only, at most
+`evidence.max_threads_per_interval` threads; a run with more threads, or a process it cannot
+read, gives no reading, which never counts toward a bottleneck. A run is flagged when its busiest
+thread holds at least 90% of a core while it uses less than half of its other granted cores for
+`bottleneck.window_intervals` (10) intervals in a row; one granted core never flags. The flag
+names likely causes and changes nothing.
+
 Under saturation, a contending principal whose unknown demand is below one margin step
 is probed: own work steps down by the mode's margin per response window, and a principal
 whose usage does not grow into the freed capacity is recorded as satisfied at its usage
