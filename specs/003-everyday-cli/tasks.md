@@ -240,7 +240,9 @@ Native gates and docs:
 **Independent test**: quickstart scenario 8.
 
 - [ ] T063 [P] [US7] Test first in tests/run_cli.rs, with fake per-thread usage: a bottleneck is flagged when one thread stays at 90% or more of a core while less than half of the other granted cores are used, for `bottleneck.window_intervals`. Causes are named, the flag appears within three monitor intervals after the window (SC-008), and the end-of-run summary shows it.
+  - *In part (001 thread, 2026-11-29):* the pure detector and its tests in `src/bottleneck.rs` (window, rule, causes, message with the separate-tasks hint, flag JSON); the end-to-end `run` case waits for the agent half.
 - [ ] T064 [US7] Implement detection in src/telemetry/managed.rs, and show it in `ps`, `top` and the summary (research R13).
+  - *In part (001 thread, 2026-11-29):* the read-only per-thread reading in `src/telemetry/threads.rs` (beside `managed.rs`) and `[bottleneck] window_intervals`; the agent loop, `ps`, `top` and the summary are the agent half.
 - [ ] T065 [P] [US7] Test first in tests/run_cli.rs: `--threads auto` sets `OMP_NUM_THREADS`, `MKL_NUM_THREADS` and `OPENBLAS_NUM_THREADS` to the granted core count. It overrides inherited values only, and `--explain` shows the source `threads_auto`. The SDK field matches.
 - [ ] T066 [US7] Implement `--threads auto` in src/run/scope.rs and src/run/env.rs, and the separate-tasks hint in the bottleneck message (FR-062).
 
@@ -292,13 +294,15 @@ failing test first, then the code.
 **Independent test**: quickstart scenarios 10, 11 and 12, and the two gates below.
 
 Root refusal (FR-082, SC-011):
-- [ ] T086 [P] [US5] Test first in tests/cli.rs (`root_refusal_*`) and a unit test of the refusal function in src/main.rs: at effective UID 0 every subcommand, the hidden `__worker-gate` and `__assignment-supervisor` included, prints one stderr line saying to run the same command as the user without `sudo` and exits 3; with `--json` it prints `{"error": {"code": "ERR_CEDEGRID_ROOT", ...}}`; at any other UID nothing changes. The refusal is a pure function of the effective UID. Per FR-082, SC-011 (missing)
-  - *In part (converge, 2026-11-26):* `system_mode::root_refusal` refuses at effective UID 0 from `main`, before the hidden dispatch, tested in `tests/system_mode.rs`; the `--json` error object and exit 3 of contracts/cli.md remain.
-- [ ] T087 [US5] Implement one `geteuid` read at the top of `main` in src/main.rs, before the hidden dispatch, which still runs before clap, Tokio, any thread and the launcher terminal handoff, and add `ERR_CEDEGRID_ROOT` to the CLI's error codes, until T086 passes. Per FR-082, research R18 (missing)
-  - *In part (converge, 2026-11-26):* see T086.
-- [ ] T088 [P] [US5] Test first in tests/control_level.rs (`control_level_ignores_sudo`): detection gives the same level with and without `SUDO_UID`, `SUDO_USER` and `SUDO_COMMAND` set and for any install path, and its recorded inputs hold none of them. Per FR-082 (missing)
-- [ ] T089 [US5] Make src/control_level.rs (T011) take only the user manager, delegation and the authorized controls, until T088 passes. Per FR-082 (missing)
+- [X] T086 [P] [US5] Test first in tests/cli.rs (`root_refusal_*`) and a unit test of the refusal function in src/main.rs: at effective UID 0 every subcommand, the hidden `__worker-gate` and `__assignment-supervisor` included, prints one stderr line saying to run the same command as the user without `sudo` and exits 3; with `--json` it prints `{"error": {"code": "ERR_CEDEGRID_ROOT", ...}}`; at any other UID nothing changes. The refusal is a pure function of the effective UID. Per FR-082, SC-011 (missing)
+  - *Done (2026-11-29):* the integration tests are in tests/root_refusal.rs, not tests/cli.rs, and the unit tests of `system_mode::root_refusal_line` in src/system_mode.rs; as any other user the binary's tests check that every command still reaches its own handling, and the T090 step checks the refusal as root.
+- [X] T087 [US5] Implement one `geteuid` read at the top of `main` in src/main.rs, before the hidden dispatch, which still runs before clap, Tokio, any thread and the launcher terminal handoff, and add `ERR_CEDEGRID_ROOT` to the CLI's error codes, until T086 passes. Per FR-082, research R18 (missing)
+  - *Done (2026-11-29):* `system_mode::root_refusal_line` decides from the effective UID and the raw arguments, with `ROOT_REFUSAL_CODE` (`ERR_CEDEGRID_ROOT`) and `ROOT_REFUSAL_EXIT` (3).
+- [X] T088 [P] [US5] Test first in tests/control_level.rs (`control_level_ignores_sudo`): detection gives the same level with and without `SUDO_UID`, `SUDO_USER` and `SUDO_COMMAND` set and for any install path, and its recorded inputs hold none of them. Per FR-082 (missing)
+- [X] T089 [US5] Make src/control_level.rs (T011) take only the user manager, delegation and the authorized controls, until T088 passes. Per FR-082 (missing)
+  - *Done (2026-11-29):* `control_level::Inputs`, `inputs_now` and `detect_from` hold what detection reads; `detect_now` is `detect_from(&inputs_now())`, and the `systemctl --user` probe gets no `SUDO_*` variable.
 - [ ] T090 [US5] Add a step to .github/workflows/ci.yml on the Ubuntu runner: `sudo -n target/debug/cedegrid <command>` for every subcommand, expecting the one line and exit 3. Per SC-011 (missing)
+  - *In part (2026-11-29):* the step is in the `native` job on the Linux runners, with the commands read from `--help` and the hidden ones named; its first run on GitHub is pending.
 - [X] T091 [US5] Extend T067's test in tests/cli.rs with `✓ runs as a user other than root`, then add the check in src/explain.rs. Per FR-071, FR-082 (missing)
 
 Install channel (FR-073, SC-012):

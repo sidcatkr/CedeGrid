@@ -29,6 +29,11 @@ subordinate_uid_file = "/etc/subuid" # a UID in an owner's range counts as the o
 max_threads_per_interval = 4096     # 64-1048576; the run-queue scan reads this many threads per
                                     # interval and rotates through the rest (FR-091)
 
+[bottleneck]
+window_intervals = 10               # 2-1000; intervals a run's busiest thread holds a core while
+                                    # less than half of its other granted cores is used before
+                                    # it is flagged (003 FR-060)
+
 [contention.cpu]                    # also [contention.ram], [contention.gpu_compute], [contention.gpu_memory];
                                     # keys marked cpu, ram or memory apply only there, others are rejected
 mode = "neutral"                    # optional override of default_mode, must be <= max_mode

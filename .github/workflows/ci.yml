@@ -31,6 +31,45 @@ jobs:
       - run: cargo +stable fmt --all -- --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked -- --test-threads=1
+      # 003 SC-011: as root, every command refuses with one line on stderr and exit 3, the hidden
+      # ones included. GitHub's Linux runners allow passwordless sudo.
+      - name: Refuse every command as root
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo +stable build --locked --bin cedegrid
+          bin=target/debug/cedegrid
+          line='cedegrid: refusing to run as root; run the same command as your own user, without sudo'
+          json='{"error":{"code":"ERR_CEDEGRID_ROOT","message":"refusing to run as root; run the same command as your own user, without sudo"}}'
+          # The subcommands the help lists, read from the binary so the list cannot drift.
+          listed=$("$bin" --help | awk '/^Commands:$/ { on = 1; next } on && /^$/ { exit } on && /^  [^ ]/ { print $1 }')
+          for expected in run doctor help; do
+            grep -qx "$expected" <<<"$listed" || { echo "::error::cedegrid --help lists no $expected command"; exit 1; }
+          done
+          failed=0
+          check() {
+            want=$1
+            shift
+            status=0
+            sudo -n "$bin" "$@" </dev/null >"$RUNNER_TEMP/out" 2>"$RUNNER_TEMP/err" || status=$?
+            if [ "$status" -eq 3 ] && [ ! -s "$RUNNER_TEMP/out" ] && [ "$(wc -l <"$RUNNER_TEMP/err")" -eq 1 ] && [ "$(cat "$RUNNER_TEMP/err")" = "$want" ]; then
+              echo "refused: cedegrid $*"
+            else
+              echo "::error::sudo -n cedegrid $* exited $status with: $(cat "$RUNNER_TEMP/out" "$RUNNER_TEMP/err")"
+              failed=1
+            fi
+          }
+          check "$line"
+          check "$json" --json
+          # Then those it does not list: the ones dispatched before argument parsing and clap's
+          # hidden one. The broker's own subcommand is the one exception and is not run.
+          for command in $listed __worker-gate __assignment-supervisor __system-agent __idle-executor storage-qualification-child; do
+            check "$line" "$command"
+            check "$json" "$command" --json
+          done
+          # A --json after -- is the user's command's own.
+          check "$line" run -- tool --json
+          exit "$failed"
       - run: PYTHONPATH="$PWD/python" "$CEDEGRID_TEST_PYTHON" -m unittest discover -s tests -p 'test_*.py'
       - run: PYTHONPATH="$PWD/python" "$CEDEGRID_TEST_PYTHON" -m unittest discover -s python/tests -p 'test_*.py'
       - run: cargo +stable run --locked -- --config examples/node.toml doctor

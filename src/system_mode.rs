@@ -562,14 +562,40 @@ pub fn reply_timeout(request: &Request) -> Duration {
 /// The most the client reads of a reply.
 const MAX_REPLY_BYTES: u64 = 64 * 1024;
 
-/// The line a command run as root refuses with, or `None` when it may run (FR-015, 003 FR-082).
+/// The code of the error object a command run as root prints with `--json` (003 FR-082).
+pub const ROOT_REFUSAL_CODE: &str = "ERR_CEDEGRID_ROOT";
+
+/// The exit status of a command refused as root (003 contracts/cli.md).
+pub const ROOT_REFUSAL_EXIT: i32 = 3;
+
+/// Why a command run as root refuses, or `None` when it may run (FR-015, 003 FR-082).
 ///
 /// The broker's own subcommand, started by its unit as root, is the one exception.
 pub fn root_refusal(euid: u32, first_arg: Option<&OsStr>) -> Option<String> {
     if euid != 0 || first_arg == Some(OsStr::new(BROKER_SUBCOMMAND)) {
         return None;
     }
-    Some("refusing to run as root; run cedegrid as your own user, without sudo".to_owned())
+    Some("refusing to run as root; run the same command as your own user, without sudo".to_owned())
+}
+
+/// The one stderr line a command run as root prints before it exits with
+/// [`ROOT_REFUSAL_EXIT`], or `None` when it may run (003 FR-082, contracts/cli.md).
+///
+/// `args` are the raw arguments after the program name, read before clap runs. A `--json` among
+/// them selects the error object, except after `--`, where the arguments belong to the user's
+/// command.
+pub fn root_refusal_line<S: AsRef<OsStr>>(euid: u32, args: &[S]) -> Option<String> {
+    let message = root_refusal(euid, args.first().map(AsRef::as_ref))?;
+    let json = args
+        .iter()
+        .map(AsRef::as_ref)
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--json");
+    Some(if json {
+        serde_json::json!({"error": {"code": ROOT_REFUSAL_CODE, "message": message}}).to_string()
+    } else {
+        format!("cedegrid: {message}")
+    })
 }
 
 /// What came back from asking the broker.
@@ -1316,5 +1342,120 @@ mod tests {
             exchange(&mut stream, &Request::Start { mode: None }, timeout),
             Outcome::NoAnswer(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod root_refusal_tests {
+    use super::*;
+
+    const LINE: &str =
+        "cedegrid: refusing to run as root; run the same command as your own user, without sudo";
+
+    fn line(euid: u32, args: &[&str]) -> Option<String> {
+        root_refusal_line(euid, args)
+    }
+
+    fn error_object(line: &str) -> serde_json::Value {
+        serde_json::from_str(line).unwrap_or_else(|error| panic!("{line}: {error}"))
+    }
+
+    /// 003 T086: at UID 0 every command, the hidden ones included, gets the same one line.
+    #[test]
+    fn root_refuses_every_command_with_one_line() {
+        let commands: [&[&str]; 14] = [
+            &[],
+            &["run", "--", "true"],
+            &["run", "script.sh"],
+            &["doctor"],
+            &["setup", "script.sh"],
+            &["system", "status"],
+            &["agent", "--local"],
+            &["--config", "node.toml", "observe"],
+            &["--help"],
+            &["--version"],
+            &["__worker-gate"],
+            &["__assignment-supervisor", "spec", "marker"],
+            &[crate::broker::AGENT_SUBCOMMAND],
+            &[crate::broker::IDLE_EXECUTOR_SUBCOMMAND],
+        ];
+        for args in commands {
+            assert_eq!(line(0, args).as_deref(), Some(LINE), "{args:?}");
+        }
+        assert!(!LINE.contains('\n') && !LINE.contains('\u{b7}'));
+    }
+
+    /// `--json` before any `--` selects the contract's error object, with the same message.
+    #[test]
+    fn root_with_json_prints_the_error_object() {
+        let commands: [&[&str]; 5] = [
+            &["--json"],
+            &["run", "--json", "--", "tool"],
+            &["--config", "node.toml", "setup", "--json", "script.sh"],
+            &["__worker-gate", "--json"],
+            &["run", "--json", "--", "tool", "--", "--json"],
+        ];
+        for args in commands {
+            let line = line(0, args).unwrap();
+            assert!(!line.contains('\n'), "{line}");
+            assert_eq!(
+                error_object(&line),
+                serde_json::json!({"error": {
+                    "code": "ERR_CEDEGRID_ROOT",
+                    "message": root_refusal(0, None).unwrap(),
+                }}),
+                "{args:?}"
+            );
+        }
+    }
+
+    /// After `--` the arguments are the user's command's own, and only the exact flag counts.
+    #[test]
+    fn json_after_the_separator_belongs_to_the_command() {
+        let commands: [&[&str]; 5] = [
+            &["run", "--", "tool", "--json"],
+            &["run", "--detach", "--", "--json"],
+            &["--", "--json"],
+            &["run", "--jsonl", "--", "tool"],
+            &["run", "--json=true", "--", "tool"],
+        ];
+        for args in commands {
+            assert_eq!(line(0, args).as_deref(), Some(LINE), "{args:?}");
+        }
+    }
+
+    /// Any other effective UID runs every command unchanged; the broker's own subcommand, and
+    /// only as the first argument, is the one exception at UID 0.
+    #[test]
+    fn other_users_and_the_broker_are_not_refused() {
+        let commands: [&[&str]; 6] = [
+            &[],
+            &["run", "--json", "--", "tool"],
+            &["doctor"],
+            &["__worker-gate"],
+            &["__assignment-supervisor", "spec"],
+            &[BROKER_SUBCOMMAND],
+        ];
+        for euid in [1, u32::MAX] {
+            for args in commands {
+                assert_eq!(line(euid, args), None, "{euid} {args:?}");
+            }
+        }
+        assert_eq!(line(0, &[BROKER_SUBCOMMAND]), None);
+        assert_eq!(line(0, &[BROKER_SUBCOMMAND, "--json"]), None);
+        assert_eq!(line(0, &["run", BROKER_SUBCOMMAND]).as_deref(), Some(LINE));
+        assert_eq!(line(0, &["--", BROKER_SUBCOMMAND]).as_deref(), Some(LINE));
+    }
+
+    /// Arguments that are not UTF-8 are refused like any other.
+    #[cfg(unix)]
+    #[test]
+    fn arguments_that_are_not_utf8_are_refused_too() {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = OsStr::from_bytes(b"\xff\xfe");
+        assert_eq!(root_refusal_line(0, &[odd]).as_deref(), Some(LINE));
+        let json = root_refusal_line(0, &[odd, OsStr::new("--json")]).unwrap();
+        assert_eq!(error_object(&json)["error"]["code"], ROOT_REFUSAL_CODE);
+        assert_eq!(root_refusal_line(1, &[odd]), None);
     }
 }

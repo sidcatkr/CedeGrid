@@ -574,6 +574,7 @@ pub struct Config {
     pub execution: ExecutionConfig,
     pub contention: ContentionConfig,
     pub evidence: EvidenceConfig,
+    pub bottleneck: BottleneckConfig,
     pub local: LocalConfig,
 }
 
@@ -607,6 +608,22 @@ impl Default for EvidenceConfig {
     }
 }
 
+/// Single-core bottleneck detection (003 FR-060, research R13).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct BottleneckConfig {
+    /// Consecutive monitor intervals the rule must hold before a run is flagged.
+    pub window_intervals: u32,
+}
+
+impl Default for BottleneckConfig {
+    fn default() -> Self {
+        Self {
+            window_intervals: 10,
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -626,6 +643,7 @@ impl Default for Config {
             contention: ContentionConfig::default(),
             evidence: EvidenceConfig::default(),
             local: LocalConfig::default(),
+            bottleneck: BottleneckConfig::default(),
         }
     }
 }
@@ -1499,6 +1517,8 @@ pub const KEY_CLASSES: &[(&str, KeyClass)] = {
         ("monitor.interval_ms", Bounded),
         ("evidence.max_threads_per_interval", Bounded),
         ("local.idle_exit_s", Safe),
+        // It only flags own runs.
+        ("bottleneck.window_intervals", Safe),
         ("cpu.nice", Safe),
         ("cpu.reserve_physical_cores", Safe),
         ("ram.reserve_mib", Caution("small_floor")),
@@ -2295,6 +2315,13 @@ impl Config {
         ensure!(
             (64..=1_048_576).contains(&self.evidence.max_threads_per_interval),
             "evidence.max_threads_per_interval must be between 64 and 1048576"
+        );
+        let window = crate::bottleneck::WINDOW_INTERVALS;
+        ensure!(
+            window.contains(&self.bottleneck.window_intervals),
+            "bottleneck.window_intervals must be between {} and {}",
+            window.start(),
+            window.end()
         );
         ensure!(
             self.local.idle_exit_s >= 1,

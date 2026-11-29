@@ -4,7 +4,7 @@
 //! and Tracked otherwise, with one sentence saying why.
 
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// How much a run is contained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -48,36 +48,85 @@ pub struct Detected {
 /// (FR-041); for tests and native gates only.
 pub const FORCE_TRACKED: &str = "CEDEGRID_TEST_FORCE_TRACKED";
 
-/// The level on this host now.
-pub fn detect_now() -> Detected {
-    if std::env::var_os(FORCE_TRACKED).as_deref() == Some(std::ffi::OsStr::new("1")) {
+/// Everything detection reads: whether this agent runs in its System mode unit, whose controls
+/// the broker authorized, and the user's service manager with the cgroup delegation under it.
+/// No `SUDO_*` variable, install path or binary owner is among them (FR-082).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Inputs {
+    /// `FORCE_TRACKED=1` is set.
+    pub force_tracked: bool,
+    /// This agent runs in its System mode unit.
+    pub in_unit: bool,
+    /// The real user ID whose manager is read.
+    pub uid: u32,
+    /// The cgroup v2 root, or `None` on a platform without cgroup delegation.
+    pub cgroup_root: Option<PathBuf>,
+    /// Whether `systemctl --user` answers, or `None` when the level did not depend on it.
+    pub manager_answers: Option<bool>,
+}
+
+/// What detection reads on this host now.
+pub fn inputs_now() -> Inputs {
+    let force_tracked =
+        std::env::var_os(FORCE_TRACKED).as_deref() == Some(std::ffi::OsStr::new("1"));
+    let in_unit = crate::system_mode::in_unit();
+    #[cfg(unix)]
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    // No platform without user IDs reaches the manager check.
+    #[cfg(not(unix))]
+    let uid = 0;
+    #[cfg(target_os = "linux")]
+    let cgroup_root = Some(PathBuf::from("/sys/fs/cgroup"));
+    // The manager is asked only when the level depends on its answer.
+    #[cfg(target_os = "linux")]
+    let answers = (!force_tracked && !in_unit).then(manager_answers);
+    #[cfg(not(target_os = "linux"))]
+    let (cgroup_root, answers) = (None, None);
+    Inputs {
+        force_tracked,
+        in_unit,
+        uid,
+        cgroup_root,
+        manager_answers: answers,
+    }
+}
+
+/// The level from what detection read; a manager that was not asked counts as silent.
+pub fn detect_from(inputs: &Inputs) -> Detected {
+    let sharing = || {
+        inputs
+            .cgroup_root
+            .as_deref()
+            .map_or(Sharing::Unknown, sharing_in)
+    };
+    if inputs.force_tracked {
         return Detected {
             level: ControlLevel::Tracked,
             reason: format!("{FORCE_TRACKED}=1 forces Tracked"),
-            contenders_share_cgroup: sharing_now(),
+            contenders_share_cgroup: sharing(),
         };
     }
-    if crate::system_mode::in_unit() {
+    if inputs.in_unit {
         return Detected {
             level: ControlLevel::System,
             reason: "this agent runs in its System mode unit".to_owned(),
-            contenders_share_cgroup: sharing_now(),
+            contenders_share_cgroup: sharing(),
         };
     }
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: getuid has no preconditions and cannot fail.
-        let uid = unsafe { libc::getuid() };
-        detect_in(Path::new("/sys/fs/cgroup"), uid, manager_answers())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Detected {
+    match &inputs.cgroup_root {
+        Some(root) => detect_in(root, inputs.uid, inputs.manager_answers.unwrap_or(false)),
+        None => Detected {
             level: ControlLevel::Tracked,
             reason: "this platform has no cgroup delegation".to_owned(),
             contenders_share_cgroup: Sharing::Unknown,
-        }
+        },
     }
+}
+
+/// The level on this host now.
+pub fn detect_now() -> Detected {
+    detect_from(&inputs_now())
 }
 
 /// The level from a cgroup v2 root, the user ID and whether `systemctl --user` answers: Full
@@ -152,28 +201,23 @@ pub fn sharing_in(cgroup_root: &Path) -> Sharing {
     }
 }
 
-fn sharing_now() -> Sharing {
-    #[cfg(target_os = "linux")]
-    {
-        sharing_in(Path::new("/sys/fs/cgroup"))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Sharing::Unknown
-    }
-}
-
 /// Whether the user's service manager answers, asked read-only with a short bound.
 #[cfg(target_os = "linux")]
 fn manager_answers() -> bool {
     use std::process::{Command, Stdio};
-    let Ok(mut child) = Command::new("systemctl")
+    let mut command = Command::new("systemctl");
+    command
         .args(["--user", "--no-pager", "show", "--property=Version"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    // Asked as this process's own user, with no variable sudo set (FR-082).
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"SUDO_") {
+            command.env_remove(key);
+        }
+    }
+    let Ok(mut child) = command.spawn() else {
         return false;
     };
     let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
