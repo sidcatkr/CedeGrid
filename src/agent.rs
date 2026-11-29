@@ -797,6 +797,8 @@ struct ChildSlot {
     threads: Option<crate::telemetry::RunThreads>,
     detector: Option<crate::bottleneck::Detector>,
     bottleneck: Option<crate::bottleneck::Bottleneck>,
+    /// Since when an idle-class run has been runnable with almost no CPU (003 FR-046).
+    starved_since: Option<std::time::SystemTime>,
 }
 
 /// What the slot pass last read from the journal for a slot, at which change key; while the
@@ -2786,6 +2788,7 @@ mod drain_tests {
             threads: None,
             detector: None,
             bottleneck: None,
+            starved_since: None,
         }
     }
 

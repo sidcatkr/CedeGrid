@@ -797,6 +797,14 @@ pub fn process_start_time(pid: u32) -> Option<u64> {
     start_time_of(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
 
+/// Whether a process is runnable now (state `R`), with its start time, so the caller can tell
+/// it is still the same process; `None` when it is gone or the line does not parse. Read-only.
+pub fn process_runnable(pid: u32) -> Option<(bool, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let state = stat.rsplit_once(')')?.1.split_whitespace().next()?;
+    Some((state == "R", start_time_of(&stat)?))
+}
+
 /// Field 22 of a `/proc/<pid>/stat` line: the 20th after the command's closing parenthesis.
 pub fn start_time_of(stat: &str) -> Option<u64> {
     stat.rsplit_once(')')?

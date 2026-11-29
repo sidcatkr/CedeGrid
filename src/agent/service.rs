@@ -660,6 +660,9 @@ struct AgentLoop<'a> {
     readopt: Vec<(ExecutionRecord, Instant, Duration)>,
 }
 
+/// Below this much CPU a runnable idle-class run counts as starved (003 FR-046).
+const STARVED_MILLICORES: u64 = 50;
+
 impl AgentLoop<'_> {
     /// Where a task starts while the placement window is open: the CPU of the node's scope with
     /// the fewest own tasks, counting the leaders running now, by the CPU each last ran on, and
@@ -1758,6 +1761,24 @@ impl AgentLoop<'_> {
                 .threads
                 .as_mut()
                 .and_then(|threads| threads.sample(&processes, leader.pid, max_threads, now_ns));
+            // An idle-class run that is runnable yet gets almost no CPU is starved: other work
+            // in its CPU cgroup takes it all (003 FR-046). Unknown is never starved.
+            let idle_class = slot.prepared.as_ref().is_some_and(|record| {
+                record
+                    .evidence
+                    .iter()
+                    .any(|evidence| evidence.control == "cpu.sched_idle" && evidence.applied)
+            });
+            let starved = idle_class
+                && reading
+                    .as_ref()
+                    .is_some_and(|reading| reading.run_millicores < STARVED_MILLICORES)
+                && crate::kernel::process_runnable(leader.pid) == Some((true, leader.start_time));
+            slot.starved_since = match (starved, slot.starved_since) {
+                (true, None) => Some(std::time::SystemTime::now()),
+                (true, since) => since,
+                (false, _) => None,
+            };
             if let Some(detector) = slot.detector.as_mut() {
                 slot.bottleneck = detector.observe(reading.map(|reading| {
                     reading.with_granted_cores(u32::try_from(granted).unwrap_or(u32::MAX))
@@ -1777,6 +1798,14 @@ impl AgentLoop<'_> {
                     && let Ok(flag) = serde_json::to_value(bottleneck)
                 {
                     flags.push(flag);
+                }
+                if let Some(since) = slot.starved_since {
+                    let since_unix_ms = since
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |at| at.as_millis() as u64);
+                    flags.push(
+                        serde_json::json!({"kind": "starved", "since_unix_ms": since_unix_ms}),
+                    );
                 }
                 for (kind, threads) in [
                     ("own_affinity", &slot.own_mask_threads),
