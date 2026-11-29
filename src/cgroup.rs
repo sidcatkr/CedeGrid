@@ -1240,6 +1240,7 @@ impl LaunchBackend for CgroupBackend {
                 parent_death_signal: None,
                 cpu_placement: None,
                 sched_idle: false,
+                tty: false,
             })
         }
         #[cfg(not(target_os = "linux"))]

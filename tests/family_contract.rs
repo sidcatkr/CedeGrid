@@ -107,6 +107,7 @@ Path('leader-exit-time').write_text(str(time.clock_gettime_ns(time.CLOCK_MONOTON
         nofile_soft: None,
         cpu_placement: None,
         sched_idle: false,
+        tty: false,
         logs: Default::default(),
     };
     let start = monotonic_now();

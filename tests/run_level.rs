@@ -146,8 +146,11 @@ fn a_tracked_run_says_so_in_one_line() {
         "{stderr}"
     );
     assert!(!stderr.contains('\u{b7}'), "{stderr}");
-    // The run's own line names the same level.
-    assert!(stderr.contains("(Tracked: "), "{stderr}");
+    // The start line says where the run went and leaves the why to the notice.
+    assert!(
+        stderr.contains("started through this account's local agent\n"),
+        "{stderr}"
+    );
     // --json prints no text line, and names the level in its object.
     let output = home.tracked(&["run", "--json", "--", "true"]);
     let stderr = text(&output.stderr);

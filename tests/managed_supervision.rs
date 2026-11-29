@@ -57,6 +57,7 @@ fn options() -> SupervisorOptions {
         nofile_soft: None,
         cpu_placement: None,
         sched_idle: false,
+        tty: false,
         nice: 10,
         logs: Default::default(),
     }

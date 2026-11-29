@@ -85,6 +85,10 @@ pub struct RunArgs {
     /// Refuse to start unless the run is contained: the Full level or System mode.
     #[arg(long)]
     pub require_containment: bool,
+    /// Give the run a pseudo-terminal for its input and output, so tools that check for a
+    /// terminal behave as at a prompt; its output then has one stream.
+    #[arg(long)]
+    pub tty: bool,
     /// Return at once instead of waiting for the run to end.
     #[arg(short = 'd', long)]
     pub detach: bool,
@@ -535,7 +539,7 @@ pub fn main(args: RunArgs) -> Result<i32> {
     }
     let reply = ask(
         &socket,
-        &serde_json::json!({"op": "run", "task": task, "env": env}),
+        &serde_json::json!({"op": "run", "task": task, "env": env, "tty": args.tty}),
     )?;
     let run_id = reply["run_id"]
         .as_str()
@@ -550,15 +554,19 @@ pub fn main(args: RunArgs) -> Result<i32> {
             .to_owned(),
     );
     if !args.json {
-        // One line on where the run went and how it is contained (FR-040).
-        let (agent, name) = match level.as_str() {
-            Some("system") => ("System mode agent", "System mode"),
-            Some("full") => ("local agent", "Full"),
-            _ => ("local agent", "Tracked"),
+        // One line on where the run went and, when contained, how (FR-040); a Tracked run's
+        // own line follows and says why.
+        let agent = if level.as_str() == Some("system") {
+            "System mode agent"
+        } else {
+            "local agent"
         };
-        eprintln!(
-            "cedegrid: run {run_id} started through this account's {agent} ({name}: {reason})"
-        );
+        let how = match level.as_str() {
+            Some("system") => format!(" (System mode: {reason})"),
+            Some("full") => format!(" (Full: {reason})"),
+            _ => String::new(),
+        };
+        eprintln!("cedegrid: run {run_id} started through this account's {agent}{how}");
         if let Some(notice) = crate::control_level::tracked_notice(&run_id, &agent_level) {
             eprintln!("cedegrid: {notice}");
         }
@@ -1105,4 +1113,3 @@ mod tests {
         }
     }
 }
-

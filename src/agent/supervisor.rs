@@ -538,6 +538,7 @@ pub fn assignment_supervisor(spec_path: &Path) -> Result<()> {
         nofile_soft: spec.nofile_soft,
         cpu_placement: spec.cpu_placement,
         sched_idle: spec.sched_idle,
+        tty: spec.tty,
         logs: spec.config.logs,
     };
     let result = supervision::supervise_controlled(

@@ -241,6 +241,10 @@ pub(super) async fn start_assignment(
     // no file here either: the supervisor gets them over its pipe (003 FR-009). The request
     // keeps the names only. A run whose values this agent no longer holds, after a restart,
     // is refused rather than started without them.
+    let run_tty = match &client.transport {
+        Transport::Local(local) => local.take_tty(&assignment.request.task_id),
+        Transport::Remote(_) => false,
+    };
     let run_env = match &client.transport {
         Transport::Local(local) => local.take_env(&assignment.request.task_id),
         Transport::Remote(_) => None,
@@ -415,6 +419,7 @@ pub(super) async fn start_assignment(
         cpu_placement,
         sched_idle: sched_idle(config, &assignment.request),
         env_on_pipe: run_env.is_some(),
+        tty: run_tty,
     };
     let path = output.join("supervisor-spec.json");
     client.write_lines_new(&[(&context_path, context), (&path, json_line(&spec)?)])?;

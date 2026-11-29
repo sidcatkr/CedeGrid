@@ -110,7 +110,8 @@ the run appears in `ps` within 5 s and finishes like a bare run.
   - Ctrl-C once drains; Ctrl-C twice force-stops verified processes only;
   - `-d` detaches;
   - `--tty` gives the job a terminal.
-- [ ] T021 [US1] Implement src/run/view.rs, and `--tty` in src/agent/local.rs (FR-015, FR-016).
+- [x] T021 [US1] Implement src/run/view.rs, and `--tty` in src/agent/local.rs (FR-015, FR-016).
+  - *Done (2026-11-29):* the viewer is `follow`/`follow_to` in src/run.rs. `run --tty` asks the agent for a terminal: the supervisor opens a pseudo-terminal, gives the gate the slave as its standard error, and the gate gives it to the workload for all three streams and makes it the controlling terminal in its own session; the master is captured as the run's one output stream. Test `a_tty_run_gets_a_terminal`.
 - [x] T022 [P] [US1] Test first in tests/run_cli.rs: a script that imports the SDK receives resource targets, the allowance and drain under `run` exactly as an SDK task does.
   - *Done (2026-11-29):* `an_sdk_script_under_run_sees_its_context_and_the_drain`.
 - [x] T023 [US1] Give local runs the same worker context as SDK tasks in src/agent/local.rs and src/agent/service.rs.

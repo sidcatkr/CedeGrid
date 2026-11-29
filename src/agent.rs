@@ -115,6 +115,9 @@ pub struct SupervisorSpec {
     /// this file (003 FR-009); the gate waits for them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub env_on_pipe: bool,
+    /// The run gets a pseudo-terminal (003 FR-016, `run --tty`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tty: bool,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]

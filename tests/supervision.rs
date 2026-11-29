@@ -257,6 +257,7 @@ impl LaunchBackend for Backend {
             parent_death_signal: None,
             cpu_placement: None,
             sched_idle: false,
+            tty: false,
         })
     }
     fn preparation_evidence(&self) -> Vec<ControlEvidence> {
@@ -337,6 +338,7 @@ fn options() -> SupervisorOptions {
         nofile_soft: None,
         cpu_placement: None,
         sched_idle: false,
+        tty: false,
         logs: Default::default(),
     }
 }

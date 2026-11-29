@@ -1179,6 +1179,7 @@ fn run_supervisor(config: &Config, job: &Path) -> Result<()> {
         nofile_soft: None,
         cpu_placement: None,
         sched_idle: false,
+        tty: false,
         logs: config.logs,
     };
     let outcome = match supervision::supervise(

@@ -117,6 +117,7 @@ fn owned_cuda_context_is_observed_then_released_after_drain() {
         nofile_soft: None,
         cpu_placement: None,
         sched_idle: false,
+        tty: false,
         logs: Default::default(),
     };
     let mut control = GpuReadyDrain {

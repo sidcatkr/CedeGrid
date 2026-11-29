@@ -764,6 +764,8 @@ fn drain_pipe(
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                // A pseudo-terminal's master reads EIO once every slave is closed: the end.
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
                 Err(error) => {
                     read_error = Some(format!("reading output: {error}"));
                     break;
@@ -2003,6 +2005,8 @@ pub(super) fn supervise(
         // would yield to nothing else (003 FR-046).
         setup.sched_idle =
             options.sched_idle && setup.cgroup_path.is_none() && cfg!(target_os = "linux");
+        // A terminal only where its output is captured (`run --tty`, 003 FR-016).
+        setup.tty = options.tty && request.env.contains_key("CEDEGRID_OUTPUT_DIR");
         // Without its supervisor an Opportunistic run can be neither yielded nor drained,
         // and a replacement would start beside it; Guaranteed work goes on (FR-078). The
         // kernel sends it when the thread that spawned the gate exits, not the process: the
@@ -2047,18 +2051,30 @@ pub(super) fn supervise(
             "launch request exceeds private protocol limit"
         );
         payload.push(b'\n');
+        // With a terminal, the gate's standard error is the terminal's slave end, which the
+        // workload gets for all three streams; this supervisor keeps the master.
+        let terminal = if gate.setup.tty {
+            Some(open_terminal()?)
+        } else {
+            None
+        };
         let mut gate_command = Command::new(executable);
         let raw_child = gate_command
             .arg("__worker-gate")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(if request.env.contains_key("CEDEGRID_OUTPUT_DIR") {
-                Stdio::piped()
-            } else {
-                Stdio::inherit()
+            .stderr(match &terminal {
+                Some((_, slave)) => Stdio::from(slave.try_clone()?),
+                None if request.env.contains_key("CEDEGRID_OUTPUT_DIR") => Stdio::piped(),
+                None => Stdio::inherit(),
             })
             .spawn()
             .context("cannot spawn trusted worker gate")?;
+        // Only the gate holds the slave now, so the master reads its end when the run's do.
+        let terminal = terminal.map(|(master, slave)| {
+            drop(slave);
+            master
+        });
         crate::supervision::launch_trace("gate_spawned", &request.assignment_id);
         child = Some(OwnedChild::new(raw_child));
         let owned = child.as_mut().expect("just installed child");
@@ -2161,13 +2177,25 @@ pub(super) fn supervise(
             // Identity is fully consumed before this reader takes the gate stdout pipe.
             // Reset O_NONBLOCK for the dedicated drain thread; no process reaping there.
             clear_nonblocking(output.as_raw_fd())?;
+            // With a terminal the run's output is one stream, on the master; the gate's
+            // standard output carries nothing after its identity.
+            let (stdout_source, stderr_source): (Box<dyn Read + Send>, Box<dyn Read + Send>) =
+                match terminal {
+                    Some(master) => (Box::new(master), Box::new(output)),
+                    None => (
+                        Box::new(output),
+                        Box::new(
+                            owned
+                                .child
+                                .stderr
+                                .take()
+                                .context("missing workload stderr pipe")?,
+                        ),
+                    ),
+                };
             capture = Some(OutputCapture::start(
-                output,
-                owned
-                    .child
-                    .stderr
-                    .take()
-                    .context("missing workload stderr pipe")?,
+                stdout_source,
+                stderr_source,
                 &request
                     .env
                     .get("CEDEGRID_PUBLICATION_SPEC")
@@ -3180,21 +3208,45 @@ pub(super) fn worker_gate() -> Result<()> {
         .env("CEDEGRID_ASSIGNMENT_ID", &gate.request.assignment_id)
         .env("CEDEGRID_TASK_ID", &gate.request.task_id)
         .env("CEDEGRID_ATTEMPT_GENERATION", gate.generation.to_string())
-        .env("CEDEGRID_DRAIN_FILE", &gate.drain_file)
-        .stdin(Stdio::from(File::open("/dev/null")?))
-        .stdout(
-            if gate
-                .request
-                .env
-                .get("CEDEGRID_CAPTURE_OUTPUT")
-                .is_some_and(|v| v == "1")
-            {
-                Stdio::inherit()
-            } else {
-                Stdio::from(OpenOptions::new().write(true).open("/dev/null")?)
-            },
-        )
-        .stderr(Stdio::inherit());
+        .env("CEDEGRID_DRAIN_FILE", &gate.drain_file);
+    if gate.setup.tty {
+        // The terminal on the gate's standard error is the workload's for all three streams
+        // and, in the gate's own new session, its controlling terminal (`run --tty`).
+        // SAFETY: TIOCSCTTY on this gate's own descriptor; a refusal leaves output working.
+        unsafe { libc::ioctl(2, libc::TIOCSCTTY as _, 0) };
+        use std::os::fd::FromRawFd;
+        // SAFETY: dup of this gate's own standard error.
+        let terminal = || -> Result<Stdio> {
+            let fd = unsafe { libc::dup(2) };
+            ensure!(
+                fd >= 0,
+                "cannot share the run's terminal: {}",
+                io::Error::last_os_error()
+            );
+            // SAFETY: a new descriptor owned here.
+            Ok(Stdio::from(unsafe { File::from_raw_fd(fd) }))
+        };
+        command
+            .stdin(terminal()?)
+            .stdout(terminal()?)
+            .stderr(Stdio::inherit());
+    } else {
+        command
+            .stdin(Stdio::from(File::open("/dev/null")?))
+            .stdout(
+                if gate
+                    .request
+                    .env
+                    .get("CEDEGRID_CAPTURE_OUTPUT")
+                    .is_some_and(|v| v == "1")
+                {
+                    Stdio::inherit()
+                } else {
+                    Stdio::from(OpenOptions::new().write(true).open("/dev/null")?)
+                },
+            )
+            .stderr(Stdio::inherit());
+    }
     if let Some(path) = &gate.resource_target_file {
         command.env("CEDEGRID_RESOURCE_TARGET_FILE", path);
     }
@@ -3506,6 +3558,39 @@ fn own_cpu_mask() -> Result<Vec<u32>> {
     {
         bail!("CPU affinity per thread is Linux only")
     }
+}
+
+/// A new pseudo-terminal pair, both ends closed on exec here: the master stays with this
+/// supervisor and the slave goes to the gate only as its standard error.
+fn open_terminal() -> Result<(File, File)> {
+    use std::os::fd::FromRawFd;
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty writes two new descriptors; the name, termios and size are not used.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    ensure!(
+        rc == 0,
+        "cannot open a terminal for the run: {}",
+        io::Error::last_os_error()
+    );
+    // SAFETY: both descriptors were just opened and are owned here alone.
+    let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+    for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+        // SAFETY: sets close-on-exec on a descriptor this process owns.
+        ensure!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == 0,
+            "cannot mark the run's terminal close-on-exec: {}",
+            io::Error::last_os_error()
+        );
+    }
+    Ok((master, slave))
 }
 
 /// What the lever does with one thread.

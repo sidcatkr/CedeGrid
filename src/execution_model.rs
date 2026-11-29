@@ -198,6 +198,10 @@ pub struct GateSetup {
     /// inherits it. Best effort: the supervisor records what took effect (003 FR-046).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sched_idle: bool,
+    /// The workload's standard input, output and error are the pseudo-terminal the gate gets
+    /// as its standard error, which becomes its controlling terminal (003 FR-016, `--tty`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tty: bool,
 }
 
 pub trait ExecutionJournal {

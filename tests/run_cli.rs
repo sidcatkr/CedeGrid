@@ -1146,3 +1146,19 @@ print('no drain', flush=True)
     // It ended by itself during the drain, before any TERM.
     assert_eq!(record["exit_code"], 0, "{record}");
 }
+
+/// FR-016: `run --tty` gives the job a terminal for its input and output; without it the job
+/// has none.
+#[test]
+fn a_tty_run_gets_a_terminal() {
+    let home = Home::new();
+    let python = python();
+    let probe = "import sys; print('tty', sys.stdin.isatty(), sys.stdout.isatty())";
+    let done = home.cedegrid(&["run", "--tty", "--", &python, "-c", probe]);
+    assert_eq!(done.code(), Some(0), "{}", done.stderr);
+    // A terminal ends its lines with a carriage return too.
+    assert_eq!(done.stdout.replace('\r', ""), "tty True True\n");
+    let done = home.cedegrid(&["run", "--", &python, "-c", probe]);
+    assert_eq!(done.code(), Some(0), "{}", done.stderr);
+    assert_eq!(done.stdout, "tty False False\n");
+}

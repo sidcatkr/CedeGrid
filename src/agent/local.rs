@@ -41,6 +41,8 @@ pub struct LocalCoordinator {
     stopping: Mutex<std::collections::BTreeSet<String>>,
     /// Runs whose stop the user forced, not yet passed to their supervisors.
     forced: Mutex<std::collections::BTreeSet<String>>,
+    /// Runs that asked for a pseudo-terminal, not yet launched (`run --tty`).
+    ttys: Mutex<std::collections::BTreeSet<String>>,
     /// What the agent last saw and decided, for `ps` and `top`.
     seen: Mutex<Seen>,
     /// The control level, detected once: detection asks the user's service manager.
@@ -129,6 +131,7 @@ impl LocalCoordinator {
             waiting: AtomicUsize::new(0),
             stopping: Mutex::default(),
             forced: Mutex::default(),
+            ttys: Mutex::default(),
             seen: Mutex::default(),
             level: std::sync::OnceLock::new(),
             interval_ms: crate::config::MonitorConfig::default().interval_ms,
@@ -161,6 +164,14 @@ impl LocalCoordinator {
     }
 
     /// A run's environment values for its launch, taken once.
+    /// Whether the run asked for a pseudo-terminal; asked once, at its launch.
+    pub(super) fn take_tty(&self, task_id: &str) -> bool {
+        self.ttys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(task_id)
+    }
+
     pub(super) fn take_env(&self, task_id: &str) -> Option<BTreeMap<String, String>> {
         self.env
             .lock()
@@ -174,6 +185,7 @@ impl LocalCoordinator {
         &self,
         mut task: LaunchRequest,
         env: BTreeMap<String, String>,
+        tty: bool,
     ) -> Result<String> {
         let run_id = format!("run-{}", uuid::Uuid::new_v4().simple());
         task.task_id = run_id.clone();
@@ -192,14 +204,22 @@ impl LocalCoordinator {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(run_id.clone(), env);
+        if tty {
+            self.ttys
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(run_id.clone());
+        }
         match self.operator_request(Request::Submit { job }) {
             Ok(Response::Error { message }) => {
                 self.take_env(&run_id);
+                self.take_tty(&run_id);
                 bail!("the run was refused: {message}")
             }
             Ok(_) => Ok(run_id),
             Err(error) => {
                 self.take_env(&run_id);
+                self.take_tty(&run_id);
                 Err(error)
             }
         }
@@ -714,6 +734,9 @@ pub enum LocalRequest {
         task: Box<LaunchRequest>,
         #[serde(default)]
         env: BTreeMap<String, String>,
+        /// Give the run a pseudo-terminal (`run --tty`).
+        #[serde(default)]
+        tty: bool,
     },
     Ps,
     Top,
@@ -962,7 +985,7 @@ fn refusal(code: &str, message: String) -> serde_json::Value {
 /// The reply to one request, as JSON.
 pub fn answer(local: &LocalCoordinator, request: LocalRequest) -> serde_json::Value {
     match request {
-        LocalRequest::Run { task, env } => match local.submit_run(*task, env) {
+        LocalRequest::Run { task, env, tty } => match local.submit_run(*task, env, tty) {
             Ok(run_id) => {
                 let level = local.level();
                 serde_json::json!({

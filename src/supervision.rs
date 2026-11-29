@@ -67,6 +67,8 @@ pub struct SupervisorOptions {
     pub cpu_placement: Option<u32>,
     /// The run starts in the idle scheduling class and keeps it until a restart (003 FR-046).
     pub sched_idle: bool,
+    /// The run gets a pseudo-terminal for its standard streams (003 FR-016, `run --tty`).
+    pub tty: bool,
     /// When each captured stream rotates and how many files it keeps (003 FR-016).
     pub logs: crate::config::LogsConfig,
 }
@@ -87,6 +89,7 @@ impl Default for SupervisorOptions {
             nofile_soft: None,
             cpu_placement: None,
             sched_idle: false,
+            tty: false,
             logs: crate::config::LogsConfig::default(),
         }
     }
