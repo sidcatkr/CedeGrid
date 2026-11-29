@@ -1100,3 +1100,49 @@ fn a_one_thread_run_on_many_cores_is_flagged_as_a_bottleneck() {
     );
     home.cedegrid(&["stop", "--force", &id]).ok();
 }
+
+/// T022: a script that uses the SDK under `run` gets the same worker context as an SDK task:
+/// its context and target file are there, and a `stop` reaches it as a drain it can see
+/// before the TERM, so it can save its work and end on its own.
+#[test]
+fn an_sdk_script_under_run_sees_its_context_and_the_drain() {
+    let home = Home::new();
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("python");
+    let script = r#"import os, sys, time
+from cedegrid import WorkerContext
+context = WorkerContext.from_env()
+print('context', context.identity['task_id'].startswith('run-'), flush=True)
+print('target', bool(os.environ.get('CEDEGRID_RESOURCE_TARGET_FILE')), flush=True)
+end = time.monotonic() + 30
+while time.monotonic() < end:
+    if context.draining():
+        print('drained', flush=True)
+        sys.exit(0)
+    time.sleep(0.05)
+print('no drain', flush=True)
+"#;
+    let job = [
+        python(),
+        "-u".to_owned(),
+        "-c".to_owned(),
+        script.to_owned(),
+    ];
+    let pythonpath = format!("PYTHONPATH={}", sdk.display());
+    let mut flags = vec!["run", "--env", pythonpath.as_str(), "--"];
+    flags.extend(job.iter().map(String::as_str));
+    let mut viewer = Process::spawn(home.command(&flags));
+    viewer.wait_for_output("target True\n", LIMIT);
+    let id = home.only_run();
+    home.cedegrid(&["stop", &id]).ok();
+    let done = viewer.finish(LIMIT);
+    assert!(done.stdout.contains("context True\n"), "{}", done.stdout);
+    assert!(
+        done.stdout.contains("drained\n"),
+        "{}\n{}",
+        done.stdout,
+        done.stderr
+    );
+    let (record, _) = home.wait_ended(&id, LIMIT);
+    // It ended by itself during the drain, before any TERM.
+    assert_eq!(record["exit_code"], 0, "{record}");
+}
