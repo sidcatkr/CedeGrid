@@ -1,7 +1,8 @@
 //! 003 FR-040, FR-047, research R2: the control level from the host's state, read only.
 
 use cedegrid::control_level::{
-    ControlLevel, Sharing, detect_from, detect_in, inputs_now, sharing_in,
+    ControlLevel, Detected, Sharing, detect_from, detect_in, inputs_now, require_containment,
+    sharing_in, tracked_notice,
 };
 use std::fs;
 use std::path::Path;
@@ -160,4 +161,52 @@ fn control_level_probe() {
         "sudo_seen": sudo_seen,
     });
     fs::write(out, report.to_string()).unwrap();
+}
+
+fn detected(level: ControlLevel, reason: &str) -> Detected {
+    Detected {
+        level,
+        reason: reason.to_owned(),
+        contenders_share_cgroup: Sharing::Unknown,
+    }
+}
+
+/// A Tracked run says in one line that it is tracked rather than contained, and why; Full and
+/// System runs print no such line (FR-040, US6 scenario 2).
+#[test]
+fn only_a_tracked_run_gets_the_one_line_notice() {
+    let tracked = detected(
+        ControlLevel::Tracked,
+        "the user's service manager does not answer (systemctl --user)",
+    );
+    let notice = tracked_notice("run-1", &tracked).unwrap();
+    assert_eq!(
+        notice,
+        "run run-1 is tracked, not contained, because the user's service manager does not answer (systemctl --user)"
+    );
+    assert!(!notice.contains('\n') && !notice.contains('\u{b7}'));
+    for level in [ControlLevel::Full, ControlLevel::System] {
+        assert_eq!(tracked_notice("run-1", &detected(level, "delegated")), None);
+    }
+}
+
+/// `--require-containment` refuses Tracked with its code and reason, and lets Full and System
+/// runs start (FR-040, US6 scenario 3).
+#[test]
+fn require_containment_refuses_only_tracked() {
+    let error = require_containment(&detected(
+        ControlLevel::Tracked,
+        "this platform has no cgroup delegation",
+    ))
+    .unwrap_err()
+    .to_string();
+    assert_eq!(
+        error,
+        "ERR_CEDEGRID_CONTAINMENT_REQUIRED: the run would be tracked, not contained, because this platform has no cgroup delegation"
+    );
+    for level in [ControlLevel::Full, ControlLevel::System] {
+        require_containment(&detected(level, "delegated")).unwrap();
+        assert!(level.contains());
+    }
+    assert!(!ControlLevel::Tracked.contains());
 }

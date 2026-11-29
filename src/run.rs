@@ -82,6 +82,9 @@ pub struct RunArgs {
     /// Print each effective setting and where it came from; with a command, then run it.
     #[arg(long)]
     pub explain: bool,
+    /// Refuse to start unless the run is contained: the Full level or System mode.
+    #[arg(long)]
+    pub require_containment: bool,
     /// Return at once instead of waiting for the run to end.
     #[arg(short = 'd', long)]
     pub detach: bool,
@@ -218,7 +221,8 @@ pub fn task(
         "managed_child_limit": args.managed_child_limit,
         "max_attempts": resolved.max_attempts,
         "required_controls": args.required_controls,
-        "allow_fallback": true,
+        // A run that must be contained never falls back to a rootless launch (FR-040).
+        "allow_fallback": !args.require_containment,
         // Where the agent has the lever, the run gives CPU back by cores, not pauses (FR-043).
         "core_lever": true,
         "contention": contention(&resolved.modes, args)?,
@@ -521,6 +525,14 @@ pub fn main(args: RunArgs) -> Result<i32> {
             Err(error) => return refused(3, error),
         }
     }
+    // The agent's own level, before anything starts: --require-containment refuses a Tracked
+    // run (FR-040).
+    let agent_level = crate::agent::local::level(&socket);
+    if args.require_containment
+        && let Err(error) = crate::control_level::require_containment(&agent_level)
+    {
+        return refused(3, error);
+    }
     let reply = ask(
         &socket,
         &serde_json::json!({"op": "run", "task": task, "env": env}),
@@ -547,6 +559,9 @@ pub fn main(args: RunArgs) -> Result<i32> {
         eprintln!(
             "cedegrid: run {run_id} started through this account's {agent} ({name}: {reason})"
         );
+        if let Some(notice) = crate::control_level::tracked_notice(&run_id, &agent_level) {
+            eprintln!("cedegrid: {notice}");
+        }
     }
     if args.detach {
         if args.json {

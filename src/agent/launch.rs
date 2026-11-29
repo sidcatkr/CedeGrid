@@ -611,7 +611,8 @@ pub(super) fn core_lever(request: &LaunchRequest) -> Option<crate::model::CoreLe
 #[cfg(target_os = "linux")]
 fn host_level() -> &'static crate::control_level::Detected {
     static HOST: std::sync::OnceLock<crate::control_level::Detected> = std::sync::OnceLock::new();
-    HOST.get_or_init(crate::control_level::detect_now)
+    // The level this agent chose at its start (T038): at Full its runs are in its scope.
+    HOST.get_or_init(crate::control_level::agent_level)
 }
 
 /// Whether a task starts in the idle scheduling class (003 FR-046, research R6): Opportunistic

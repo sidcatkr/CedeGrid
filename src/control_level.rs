@@ -3,11 +3,11 @@
 //! broker unit, Full where the user's service manager delegates the CPU and memory controllers,
 //! and Tracked otherwise, with one sentence saying why.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// How much a run is contained.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlLevel {
     Full,
@@ -24,10 +24,15 @@ impl ControlLevel {
             ControlLevel::System => "System mode",
         }
     }
+
+    /// Whether runs at this level are contained: Full and System are, Tracked is not.
+    pub fn contains(self) -> bool {
+        self != ControlLevel::Tracked
+    }
 }
 
 /// Whether other users' work shares the run's CPU cgroup (FR-047).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sharing {
     Yes,
@@ -36,7 +41,7 @@ pub enum Sharing {
 }
 
 /// The level, why, and whether contenders share the CPU cgroup.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Detected {
     pub level: ControlLevel,
     /// One sentence.
@@ -47,6 +52,56 @@ pub struct Detected {
 /// Forces Tracked on a host with delegation, so both levels can be measured side by side
 /// (FR-041); for tests and native gates only.
 pub const FORCE_TRACKED: &str = "CEDEGRID_TEST_FORCE_TRACKED";
+
+/// The level this agent's launches get, recorded once at its start (T038).
+static AGENT: std::sync::OnceLock<Detected> = std::sync::OnceLock::new();
+
+/// Records the level this agent's launches get; the first record stays for the agent's life.
+pub fn set_agent_level(level: ControlLevel, reason: String) {
+    // A second record would change nothing, so its refusal is not an error.
+    let _ = AGENT.set(Detected {
+        level,
+        reason,
+        contenders_share_cgroup: sharing_now(),
+    });
+}
+
+/// Whether other users share the CPU cgroup on this host now, read-only.
+fn sharing_now() -> Sharing {
+    #[cfg(target_os = "linux")]
+    {
+        sharing_in(Path::new("/sys/fs/cgroup"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Sharing::Unknown
+    }
+}
+
+/// The level this agent's launches get: as recorded at its start, else as this host gives now.
+pub fn agent_level() -> Detected {
+    AGENT.get().cloned().unwrap_or_else(detect_now)
+}
+
+/// The one line a Tracked run prints at start (FR-040); none at Full or in System mode.
+pub fn tracked_notice(run_id: &str, detected: &Detected) -> Option<String> {
+    (!detected.level.contains()).then(|| {
+        format!(
+            "run {run_id} is tracked, not contained, because {}",
+            detected.reason
+        )
+    })
+}
+
+/// `--require-containment` (FR-040): only Full and System runs may start.
+pub fn require_containment(detected: &Detected) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        detected.level.contains(),
+        "ERR_CEDEGRID_CONTAINMENT_REQUIRED: the run would be tracked, not contained, because {}",
+        detected.reason
+    );
+    Ok(())
+}
 
 /// Everything detection reads: whether this agent runs in its System mode unit, whose controls
 /// the broker authorized, and the user's service manager with the cgroup delegation under it.

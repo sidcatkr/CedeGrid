@@ -16,11 +16,15 @@
    in 0.3.0: `run` then starts a rootless local agent beside it, with its own state.
 3. A local agent exits after `local.idle_exit_s` (default 600) with no runs. A cluster agent
    never idles out.
+4. Where the host gives the Full level, a local agent first runs itself in a new delegated scope
+   of the user's service manager, and its runs' cgroups go under that scope (research R2). Its
+   level stays the same for its life.
 
 ## Requests (one JSON object per line; one response per request)
 | Request | Response |
 |---|---|
 | `{"op":"run","task":{…},"env":{…},"tty":bool}` | `{"run_id", "control_level", "control_reason"}` or an error. `env` is used at launch and never stored. |
+| `{"op":"level"}` | `{"control_level","control_reason","contenders_share_cgroup"}`: the level this agent's launches get. `run` asks it before it submits, and treats an agent that does not answer it as Tracked. |
 | `{"op":"ps"}` | `{"runs":[{"run_id","state","exit_code","signal"}]}` |
 | `{"op":"logs","run_id","stdout_offset","stderr_offset"}` | `{"run_id","state","exit_code","signal","ended","stdout","stderr","stdout_offset","stderr_offset"}`: at most 64 KiB of each stream past its offset, and the offsets to ask from next. `logs -f` and the `run` viewer ask again until `ended` and nothing new comes. |
 | `{"op":"stop","run_id","force":bool}` | `{"run_id","state":"draining"}` |

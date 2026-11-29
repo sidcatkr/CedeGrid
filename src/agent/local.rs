@@ -325,7 +325,7 @@ impl LocalCoordinator {
 
     /// The control level of this agent's runs.
     pub fn level(&self) -> &crate::control_level::Detected {
-        self.level.get_or_init(crate::control_level::detect_now)
+        self.level.get_or_init(crate::control_level::agent_level)
     }
 
     /// This user's runs as `ps --json` and `top` show them: each run's state, and while it is
@@ -652,6 +652,29 @@ pub fn socket_candidates() -> Result<Vec<PathBuf>> {
     })
 }
 
+/// The control level of the agent on `socket`, asked before a run starts (FR-040). An agent
+/// that does not say counts as Tracked, so a run is never presented as contained by default.
+#[cfg(unix)]
+pub fn level(socket: &Path) -> crate::control_level::Detected {
+    use crate::control_level::{ControlLevel, Detected, Sharing};
+    let reply = crate::run::ask(socket, &serde_json::json!({"op": "level"}));
+    let detected = reply.ok().and_then(|reply| {
+        Some(Detected {
+            level: serde_json::from_value(reply.get("control_level")?.clone()).ok()?,
+            reason: reply.get("control_reason")?.as_str()?.to_owned(),
+            contenders_share_cgroup: reply
+                .get("contenders_share_cgroup")
+                .and_then(|sharing| serde_json::from_value(sharing.clone()).ok())
+                .unwrap_or(Sharing::Unknown),
+        })
+    });
+    detected.unwrap_or_else(|| Detected {
+        level: ControlLevel::Tracked,
+        reason: "the local agent did not report its control level".to_owned(),
+        contenders_share_cgroup: Sharing::Unknown,
+    })
+}
+
 /// Makes the socket's directory, mode 0700 and owned by this user, or refuses: the directory
 /// keeps other users out, beside the peer check on each connection.
 #[cfg(unix)]
@@ -704,6 +727,8 @@ pub enum LocalRequest {
         #[serde(default)]
         force: bool,
     },
+    /// The control level this agent's launches get (FR-040).
+    Level,
     /// A run's captured output from the given byte offsets, and whether it has ended.
     Logs {
         run_id: String,
@@ -786,6 +811,14 @@ pub fn answer(local: &LocalCoordinator, request: LocalRequest) -> serde_json::Va
             }
             Err(error) => refusal("ERR_CEDEGRID_RUN_REFUSED", format!("{error:#}")),
         },
+        LocalRequest::Level => {
+            let level = crate::control_level::agent_level();
+            serde_json::json!({
+                "control_level": level.level,
+                "control_reason": level.reason,
+                "contenders_share_cgroup": level.contenders_share_cgroup,
+            })
+        }
         LocalRequest::Ps => match local.detailed_runs() {
             Ok(runs) => serde_json::json!({ "runs": runs }),
             Err(error) => refusal("ERR_CEDEGRID_LOCAL", format!("{error:#}")),
@@ -855,6 +888,51 @@ mod tests {
         )
         .unwrap();
     }
+    /// The agent says its level on request, and an agent that does not say counts as Tracked,
+    /// so `--require-containment` refuses and no run is presented as contained (FR-040).
+    #[test]
+    fn an_agent_that_does_not_say_its_level_counts_as_tracked() {
+        use crate::control_level::{ControlLevel, require_containment};
+        use std::io::{BufRead, BufReader, Write};
+        let dir = crate::namespace::TestStateDir(
+            tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap(),
+        );
+        let local = LocalCoordinator::open(
+            dir.path(),
+            crate::state::StorageProfile::default(),
+            LOCAL_NODE,
+            4,
+        )
+        .unwrap();
+        let reply = answer(&local, LocalRequest::Level);
+        assert!(
+            reply["control_level"].is_string() && reply["control_reason"].is_string(),
+            "{reply}"
+        );
+        let sockets = tempfile::tempdir().unwrap();
+        let socket = sockets.path().join("a.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            for reply in [
+                r#"{"error":{"code":"ERR_CEDEGRID_LOCAL_REQUEST","message":"unknown variant level"}}"#,
+                r#"{"control_level":"full","control_reason":"the configured delegated cgroup subtree holds this agent's runs"}"#,
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                assert_eq!(line.trim_end(), r#"{"op":"level"}"#);
+                writeln!(stream, "{reply}").unwrap();
+            }
+        });
+        let unsaid = level(&socket);
+        assert_eq!(unsaid.level, ControlLevel::Tracked);
+        assert!(require_containment(&unsaid).is_err());
+        let full = level(&socket);
+        assert_eq!(full.level, ControlLevel::Full, "{}", full.reason);
+        require_containment(&full).unwrap();
+        server.join().unwrap();
+    }
+
     /// A local agent's file goes over the local defaults, and `local.idle_exit_s` is at least 1.
     #[test]
     fn a_local_file_keeps_the_local_defaults_it_does_not_name() {

@@ -465,6 +465,11 @@ fn main() -> Result<()> {
     if let Command::Supervise { job } = &cli.command {
         return run_supervisor(&read_config(&cli.config)?, job);
     }
+    // A local agent at the Full level enters its delegated scope before any thread starts; this
+    // may replace the process with the same command in the scope (003 T037, research R2).
+    if matches!(&cli.command, Command::Agent { local: true, .. }) {
+        cedegrid::agent::full::enter();
+    }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -715,6 +720,10 @@ async fn async_main(cli: Cli) -> Result<()> {
             eprintln!("cedegrid: warning: {warning}");
         }
         cedegrid::system_mode::set_in_unit();
+    }
+    // Every agent chooses once the level its launches get (003 T038).
+    if matches!(&cli.command, Command::Agent { .. }) {
+        cedegrid::agent::full::select(&mut config);
     }
     // Load-time warnings go to stderr, where they never mix with JSON output.
     for warning in &config_warnings {

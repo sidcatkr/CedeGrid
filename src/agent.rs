@@ -27,6 +27,7 @@ use std::{
 };
 
 mod client;
+pub mod full;
 mod history;
 mod launch;
 pub mod local;
