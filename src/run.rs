@@ -56,6 +56,10 @@ pub struct RunArgs {
     /// The second confirmation for --unprotected.
     #[arg(long)]
     pub confirm_unprotected: bool,
+    /// With auto, set OpenMP, MKL and OpenBLAS thread counts to the CPUs the run may use at
+    /// launch, unless --env sets them.
+    #[arg(long, value_parser = ["auto"])]
+    pub threads: Option<String>,
     /// Return at once instead of waiting for the run to end.
     #[arg(short = 'd', long)]
     pub detach: bool,
@@ -153,6 +157,7 @@ pub fn task(args: &RunArgs, cwd: &Path) -> Result<(LaunchRequest, BTreeMap<Strin
         // Where the agent has the lever, the run gives CPU back by cores, not pauses (FR-043).
         "core_lever": true,
         "contention": contention(args)?,
+        "threads": args.threads,
     }))?;
     Ok((task, env))
 }

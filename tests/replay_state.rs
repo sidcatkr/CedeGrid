@@ -30,6 +30,7 @@ fn request(task: &str, assignment: &str) -> LaunchRequest {
         required_controls: vec![],
         allow_fallback: false,
         core_lever: false,
+        threads: None,
         contention: None,
     }
 }

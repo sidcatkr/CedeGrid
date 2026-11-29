@@ -1307,6 +1307,7 @@ mod agent_transport_tests {
             required_controls: vec![],
             allow_fallback: true,
             core_lever: false,
+            threads: None,
             contention: None,
         };
         let capacity = Resources {
@@ -2702,6 +2703,7 @@ mod drain_tests {
             required_controls: vec![],
             allow_fallback: true,
             core_lever: false,
+            threads: None,
             contention: None,
         };
         ChildSlot {

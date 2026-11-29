@@ -316,6 +316,7 @@ fn request(dir: &Path) -> LaunchRequest {
         required_controls: vec![],
         allow_fallback: true,
         core_lever: false,
+        threads: None,
         contention: None,
     }
 }

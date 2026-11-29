@@ -155,6 +155,7 @@ mod tests {
             required_controls: vec![],
             allow_fallback: false,
             core_lever: false,
+            threads: None,
             contention: None,
         }
     }

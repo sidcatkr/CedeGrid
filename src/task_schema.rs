@@ -183,6 +183,14 @@ pub const FIELDS: &[Field] = &[
         default: "false",
         help: "The second confirmation for --unprotected.",
     },
+    Field {
+        name: "threads",
+        flag: Some("--threads"),
+        typescript: "threads",
+        kind: "auto or absent",
+        default: "absent",
+        help: "With auto, set OpenMP, MKL and OpenBLAS thread counts to the CPUs the run may use at launch.",
+    },
 ];
 
 /// The contract fixture's text: every field, as `tests/contracts/task-schema.json` holds it.

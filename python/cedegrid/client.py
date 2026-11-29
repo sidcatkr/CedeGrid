@@ -61,7 +61,8 @@ def command_task(task_id: str, argv: list[str], cwd: str, *, cpu_millicores: int
                  input_artifacts: list[dict] | None = None, max_attempts: int | None = None,
                  contention_modes: dict[str, str] | None = None,
                  admit_immediately: bool = False, confirm_admit_immediately: bool = False,
-                 unprotected: bool = False, confirm_unprotected: bool = False) -> dict:
+                 unprotected: bool = False, confirm_unprotected: bool = False,
+                 threads: str | None = None) -> dict:
     """Build a task; callers must explicitly acknowledge the workload contract."""
     _validate_text_field("task_id", task_id)
     _validate_text_field("cwd", cwd)
@@ -130,6 +131,11 @@ def command_task(task_id: str, argv: list[str], cwd: str, *, cpu_millicores: int
             raise ValidationError(f"{code}: confirm_{name} is missing")
         task.setdefault("contention", {"modes": {}})[name] = {
             "confirmed": True, "requested_unix_ms": int(time.time() * 1000)}
+    # 003 FR-061: the agent sets the thread-count variables the run does not set itself.
+    if threads is not None:
+        if threads != "auto":
+            raise ValidationError("threads must be 'auto' or None")
+        task["threads"] = threads
     return task
 
 

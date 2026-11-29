@@ -170,6 +170,7 @@ fn authorized_native_empty_leaf_preparation_and_cleanup() {
         required_controls: vec!["cpu.weight".into()],
         allow_fallback: false,
         core_lever: false,
+        threads: None,
         contention: None,
     };
     let gate = backend.prepare(&request).unwrap();
@@ -241,6 +242,7 @@ fn authorized_native_ram_cap_reads_back_memory_high() {
         required_controls: vec![],
         allow_fallback: false,
         core_lever: false,
+        threads: None,
         contention: None,
     };
     let leaf = backend.prepare(&request).unwrap().cgroup_path.unwrap();
@@ -354,6 +356,7 @@ fn native_runtime_adjust(root: PathBuf) {
         required_controls: vec![],
         allow_fallback: false,
         core_lever: false,
+        threads: None,
         contention: None,
     };
     let leaf = backend.prepare(&request).unwrap().cgroup_path.unwrap();

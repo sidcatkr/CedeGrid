@@ -89,6 +89,7 @@ Path('leader-exit-time').write_text(str(time.clock_gettime_ns(time.CLOCK_MONOTON
         required_controls: vec![],
         allow_fallback: true,
         core_lever: false,
+        threads: None,
         contention: None,
     };
     let options = SupervisorOptions {

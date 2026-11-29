@@ -56,10 +56,25 @@ pub struct LaunchRequest {
     /// tasks keep pauses.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub core_lever: bool,
+    /// `auto` sets the run's OpenMP, MKL and OpenBLAS thread counts to the CPUs it may use at
+    /// launch, unless the run sets them itself (003 FR-061).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<Threads>,
     /// Per-job modes (FR-030); sent only to agents that negotiated `contention/1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contention: Option<JobContention>,
 }
+
+/// How a run's thread pools are sized (003 FR-061).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Threads {
+    Auto,
+}
+
+/// The thread-count variables `threads = "auto"` sets.
+pub const THREAD_COUNT_VARIABLES: [&str; 3] =
+    ["OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"];
 
 /// A job's requested mode per resource; the node cap still applies.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

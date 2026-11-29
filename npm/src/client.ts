@@ -73,12 +73,14 @@ export interface CommandOptions {
     unprotected?: boolean;
     /** The second explicit confirmation for unprotected. */
     confirmUnprotected?: boolean;
+    /** With 'auto', the agent sets OpenMP, MKL and OpenBLAS thread counts to the CPUs the run may use at launch (003 FR-061). */
+    threads?: 'auto';
 }
 /** The task schema's fields as `commandTask` takes them (003 FR-060): its three arguments, then
  * every `CommandOptions` key. The type check below fails to compile when the two drift apart. */
 export const COMMAND_TASK_FIELDS = ['taskId', 'argv', 'cwd', 'cpuMillicores', 'ramMib', 'gpuVramMib', 'env', 'replaySafe',
     'allocationClass', 'requiredControls', 'singleProcess', 'noEscape', 'managedChildLimit', 'inputArtifacts', 'maxAttempts',
-    'contentionModes', 'admitImmediately', 'confirmAdmitImmediately', 'unprotected', 'confirmUnprotected'] as const;
+    'contentionModes', 'admitImmediately', 'confirmAdmitImmediately', 'unprotected', 'confirmUnprotected', 'threads'] as const;
 type ListedOption = Exclude<typeof COMMAND_TASK_FIELDS[number], 'taskId' | 'argv' | 'cwd'>;
 const optionsListed: Exclude<keyof CommandOptions, ListedOption> extends never ? true : false = true;
 const listedOptionsExist: Exclude<ListedOption, keyof CommandOptions> extends never ? true : false = true;
@@ -149,6 +151,12 @@ export function commandTask(taskId: string, argv: string[], cwd: string, options
             throw new ValidationError(`${code}: confirm_${name} is missing`);
         const contention = (result.contention ??= { modes: {} }) as Record<string, unknown>;
         contention[name] = { confirmed: true, requested_unix_ms: Date.now() };
+    }
+    // 003 FR-061: the agent sets the thread-count variables the run does not set itself.
+    if (options.threads !== undefined) {
+        if (options.threads !== 'auto')
+            throw new ValidationError("threads must be 'auto' or absent");
+        result.threads = options.threads;
     }
     return result;
 }

@@ -159,6 +159,14 @@
       "kind": "true or false",
       "name": "confirm_unprotected",
       "typescript": "confirmUnprotected"
+    },
+    {
+      "default": "absent",
+      "flag": "--threads",
+      "help": "With auto, set OpenMP, MKL and OpenBLAS thread counts to the CPUs the run may use at launch.",
+      "kind": "auto or absent",
+      "name": "threads",
+      "typescript": "threads"
     }
   ],
   "schema": "cedegrid-task/1"

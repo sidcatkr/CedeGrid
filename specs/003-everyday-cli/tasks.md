@@ -47,6 +47,7 @@ only when the user says so.
   - *Done (2026-11-26, `1eef4c9`):* `tests/task_schema.rs` holds the fixture to `task_schema::export()` byte for byte and checks every field's names, flags and one-sentence help.
 - [ ] T005 Implement src/task_schema.rs with every field in contracts/task-schema.md, including `threads` ("`auto` or absent") and `gpu` ("a device index or `auto`"), and write tests/contracts/task-schema.json.
   - *In part (2026-11-26, `1eef4c9`):* `src/task_schema.rs` and the fixture list every current field, 006's opt-ins included; `threads` and `gpu` join the schema, the wire and both SDKs with their behaviour (T024/T025, item 10), so no field ships without its effect.
+  - *`threads` (2026-11-29):* in the schema, the fixture, `LaunchRequest.threads`, `run --threads auto` and both SDKs; any agent sets `OMP_NUM_THREADS`, `MKL_NUM_THREADS` and `OPENBLAS_NUM_THREADS` to the CPUs it may use at launch where the run's environment does not set them. `gpu` waits for the user's answer on the GPU group.
 - [x] T006 [P] Python: test python/tests/test_task_schema.py, comparing `command_task` parameters with the fixture. Add `threads` and `gpu` to python/cedegrid/client.py.
   - *Done for today's fields (2026-11-26):* `python/tests/test_task_schema.py` compares `command_task`'s parameters with the fixture; `threads` and `gpu` follow with T005.
 - [x] T007 [P] TypeScript: test npm/tests/task-schema.test.ts, comparing `CommandOptions` and `commandTask` output with the fixture. Add `threads` and `gpu` to npm/src/client.ts.

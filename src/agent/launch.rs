@@ -327,6 +327,17 @@ pub(super) async fn start_assignment(
         "XDG_CACHE_HOME".into(),
         workspace.join("cache").display().to_string(),
     );
+    // `threads = "auto"` sizes the run's thread pools to the CPUs it may use at launch, unless
+    // the run set them itself (003 FR-061); later changes reach SDK workers as granted cores.
+    if assignment.request.threads == Some(crate::execution_model::Threads::Auto) {
+        let cpus = agent
+            .cpu_affinity
+            .as_ref()
+            .map(Vec::len)
+            .filter(|count| *count > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+        set_thread_counts(&mut assignment.request.env, cpus);
+    }
     if let Some(cpus) = &agent.cpu_affinity {
         assignment
             .request
@@ -533,6 +544,13 @@ fn work_marker(
     }
 }
 
+/// Sets each thread-count variable the run does not set itself to `cpus` (003 FR-061).
+fn set_thread_counts(env: &mut BTreeMap<String, String>, cpus: usize) {
+    for name in crate::execution_model::THREAD_COUNT_VARIABLES {
+        env.entry(name.into()).or_insert_with(|| cpus.to_string());
+    }
+}
+
 /// The cores a local run's affinity lever can grant (003 FR-043, research R4): the physical
 /// cores this agent may use, those local to the run's GPUs first. None off Linux, at any level
 /// but Tracked, or where the topology cannot be read; the run then keeps pauses.
@@ -573,6 +591,17 @@ mod tests {
     use super::*;
     use crate::contention::{ContentionMode, ResourceKind};
     use crate::execution_model::{JobContention, LaunchRequest};
+
+    /// `threads = "auto"` fills in the thread counts the run did not set and keeps the ones
+    /// it set (003 FR-061).
+    #[test]
+    fn auto_threads_keep_the_counts_the_run_sets() {
+        let mut env = BTreeMap::from([("MKL_NUM_THREADS".to_owned(), "2".to_owned())]);
+        set_thread_counts(&mut env, 8);
+        assert_eq!(env["OMP_NUM_THREADS"], "8");
+        assert_eq!(env["OPENBLAS_NUM_THREADS"], "8");
+        assert_eq!(env["MKL_NUM_THREADS"], "2");
+    }
 
     fn request(modes: &[(ResourceKind, ContentionMode)]) -> LaunchRequest {
         let mut request: LaunchRequest = serde_json::from_value(serde_json::json!({
