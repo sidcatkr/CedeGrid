@@ -266,7 +266,8 @@ Native gates and docs:
   - *In part (001 thread, 2026-11-29):* the read-only per-thread reading in `src/telemetry/threads.rs` (beside `managed.rs`) and `[bottleneck] window_intervals`; the agent loop, `ps`, `top` and the summary are the agent half.
 - [x] T065 [P] [US7] Test first in tests/run_cli.rs: `--threads auto` sets `OMP_NUM_THREADS`, `MKL_NUM_THREADS` and `OPENBLAS_NUM_THREADS` to the granted core count. It overrides inherited values only, and `--explain` shows the source `threads_auto`. The SDK field matches.
   - *Done (2026-11-29):* `threads_auto_sets_the_thread_counts_the_run_does_not` in tests/run_cli.rs, and `auto_threads_keep_the_counts_the_run_sets` in src/agent/launch.rs.
-- [ ] T066 [US7] Implement `--threads auto` in src/run/scope.rs and src/run/env.rs, and the separate-tasks hint in the bottleneck message (FR-062).
+- [X] T066 [US7] Implement `--threads auto` in src/run/scope.rs and src/run/env.rs, and the separate-tasks hint in the bottleneck message (FR-062).
+  - *Done (2026-11-29):* there is no src/run/env.rs: `--threads auto` resolves in src/run/scope.rs (source `threads_auto` in `--explain`, the per-job `threads = "auto"`), and the launch sets the counts the run did not set in `set_thread_counts` (src/agent/launch.rs, `THREAD_COUNT_VARIABLES`); the bottleneck message ends with the separate-tasks hint (src/bottleneck.rs). T065's tests pass.
 
 ## Phase 9: User Story 5 - Install, first run and doctor (P3)
 
