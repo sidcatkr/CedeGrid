@@ -56,10 +56,19 @@ error object with code `ERR_CEDEGRID_ROOT`, and exit 3.
 - A live view of host resources, own runs and the reason for each step, refreshed every monitor
   interval. `--json` prints one snapshot; `--follow` prints one per interval.
 
-## `cedegrid setup <script>`
+## `cedegrid setup <script>` and `cedegrid setup [options] -- <command...>`
 - The per-job setup interface (FR-020, FR-026). Floors, the node cap and margins are shown
   read-only. With flags instead of a terminal, it writes the entry non-interactively, as 001's
   setup does.
+- It writes `./cedegrid.toml` under `[run."<key>"]`, or `[run."<key>".profiles.NAME]` with
+  `-p NAME`, keeping comments, and refuses a file that holds `config_version`.
+- Flags: `--mode RESOURCE=MODE` (`default` removes it), `--cpu-millicores`, `--ram-mib`,
+  `--gpu-vram-mib`, `--allocation-class`, `--max-attempts`, `--threads auto` and
+  `--env NAME[=VALUE]`, whose value is kept only with `--save-env`. The host-wide flags
+  (`--default-mode`, `--max-mode`, the floors, `--margin`, `--set` and the rest) exit 2 with
+  `ERR_CEDEGRID_ARGUMENT`; per-job flags without a script do too.
+- `--json`: `{"written", "path", "entry", "choices", "exceptions"}`, where `entry` names the
+  table and `choices` maps each edited key, dotted from `run`, to its new value or `null`.
 
 ## `cedegrid doctor`
 - One line per check: `✓` or `✗` (`[ok]` or `[fail]` with `NO_COLOR`), the check, and a fix hint

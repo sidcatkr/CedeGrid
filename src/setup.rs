@@ -165,6 +165,67 @@ pub struct SetupArgs {
     /// Share the CPU equally with users who run no CedeGrid work.
     #[arg(long)]
     pub no_priority_over_plain: bool,
+    /// A script: set its per-job entry in ./cedegrid.toml instead of this host's settings
+    /// (003 FR-020).
+    #[arg(value_name = "SCRIPT")]
+    pub script: Option<String>,
+    /// After `--`, a command whose script names the entry, as `run` keys it.
+    #[arg(last = true, value_name = "COMMAND")]
+    pub command: Vec<String>,
+    /// Per-job: the profile within the script's entry.
+    #[arg(short = 'p', long, value_name = "NAME")]
+    pub profile: Option<String>,
+    /// Per-job: CPU to reserve, in thousandths of a core.
+    #[arg(long, value_name = "N")]
+    pub cpu_millicores: Option<u64>,
+    /// Per-job: RAM to reserve, in MiB.
+    #[arg(long, value_name = "N")]
+    pub ram_mib: Option<u64>,
+    /// Per-job: GPU memory to reserve on a GPU, as GPU=MiB; repeat for more GPUs.
+    #[arg(long = "gpu-vram-mib", value_name = "GPU=MIB")]
+    pub gpu_vram_mib: Vec<String>,
+    /// Per-job: guaranteed or opportunistic.
+    #[arg(long, value_name = "CLASS")]
+    pub allocation_class: Option<String>,
+    /// Per-job: the most attempts a run may take.
+    #[arg(long, value_name = "N")]
+    pub max_attempts: Option<u32>,
+    /// Per-job: `auto` sets the thread-count variables to the granted cores at launch.
+    #[arg(long, value_name = "auto")]
+    pub threads: Option<String>,
+    /// Per-job: an environment variable to pass, as NAME; NAME=VALUE keeps the value only with
+    /// --save-env.
+    #[arg(long = "env", value_name = "NAME[=VALUE]")]
+    pub env: Vec<String>,
+    /// Per-job: store the values of --env NAME=VALUE too.
+    #[arg(long)]
+    pub save_env: bool,
+}
+
+impl SetupArgs {
+    /// Whether this run sets a script's entry rather than the host's settings.
+    pub fn scoped(&self) -> bool {
+        self.script.is_some() || !self.command.is_empty()
+    }
+
+    /// The per-job flags this run gives, for errors that name them.
+    fn per_job_flags(&self) -> Vec<&'static str> {
+        [
+            ("-p", self.profile.is_some()),
+            ("--cpu-millicores", self.cpu_millicores.is_some()),
+            ("--ram-mib", self.ram_mib.is_some()),
+            ("--gpu-vram-mib", !self.gpu_vram_mib.is_empty()),
+            ("--allocation-class", self.allocation_class.is_some()),
+            ("--max-attempts", self.max_attempts.is_some()),
+            ("--threads", self.threads.is_some()),
+            ("--env", !self.env.is_empty()),
+            ("--save-env", self.save_env),
+        ]
+        .into_iter()
+        .filter(|(_, set)| *set)
+        .map(|(flag, _)| flag)
+        .collect()
+    }
 }
 
 /// What an operator chose. Unset fields keep the current configuration.
@@ -1056,6 +1117,24 @@ pub struct Report {
 
 /// Run setup and print its result; returns the exit status.
 pub fn main(config: &Path, args: &SetupArgs) -> i32 {
+    if args.scoped() {
+        return script::main(args);
+    }
+    let per_job = args.per_job_flags();
+    if !per_job.is_empty() {
+        return report_error(
+            &argument(format!(
+                "{} {} to `cedegrid setup <script>` only",
+                per_job.join(", "),
+                if per_job.len() == 1 {
+                    "applies"
+                } else {
+                    "apply"
+                }
+            )),
+            args.json,
+        );
+    }
     if args.allow_unprotected || args.disallow_unprotected {
         return match allowance(config, args) {
             Ok(change) => {
@@ -2224,6 +2303,7 @@ fn fix_for(code: &str) -> Option<&'static str> {
 
 /// The interactive paths: the terminal interface and the line prompts.
 pub mod interface;
+pub mod script;
 
 #[cfg(test)]
 mod tests {

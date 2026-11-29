@@ -228,8 +228,8 @@ Native gates and docs:
 
 **Independent test**: quickstart scenario 4.
 
-- [ ] T057 [P] [US3] Test first in tests/run_cli.rs: lookup relative to the nearest `cedegrid.toml`, searching up to the home directory; `--` commands keyed by the first argument after the interpreter; the nearest file wins.
-- [ ] T058 [P] [US3] Test first in tests/run_cli.rs:
+- [X] T057 [P] [US3] Test first in tests/run_cli.rs: lookup relative to the nearest `cedegrid.toml`, searching up to the home directory; `--` commands keyed by the first argument after the interpreter; the nearest file wins.
+- [X] T058 [P] [US3] Test first in tests/run_cli.rs:
   - precedence: flags, then per-job, then global, then defaults;
   - `--explain` names a source for every field (SC-007);
   - `-p` and `--no-setup`;
@@ -237,8 +237,8 @@ Native gates and docs:
   - floors, the node cap and margins are refused in entries;
   - a per-job mode above the cap runs at the cap and says so;
   - `--explain --json` and `setup --json` print the contract shapes (FR-008).
-- [ ] T059 [US3] Implement src/run/scope.rs.
-- [ ] T060 [US3] Implement `cedegrid setup <script>` with a per-job scope in src/setup.rs and src/setup/interface.rs, showing floors, the cap and margins read-only, with comment-preserving writes.
+- [X] T059 [US3] Implement src/run/scope.rs.
+- [X] T060 [US3] Implement `cedegrid setup <script>` with a per-job scope in src/setup.rs and src/setup/interface.rs, showing floors, the cap and margins read-only, with comment-preserving writes.
 
 ## Phase 7: User Story 4 - A clearer setup interface (P2)
 

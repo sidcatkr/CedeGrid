@@ -45,7 +45,7 @@ fn confirmation_rows(
 }
 
 #[cfg(unix)]
-fn cursor_control() -> bool {
+pub(super) fn cursor_control() -> bool {
     std::env::var("TERM").map_or(true, |term| term != "dumb" && !term.is_empty())
 }
 
@@ -739,12 +739,29 @@ pub mod screen {
     }
 
     pub fn run(state: &mut State, color: bool, glyphs: Glyphs) -> Result<Outcome> {
+        let screen = Screen::new(state);
+        let mut app = (state, screen);
+        drive(
+            &mut app,
+            color,
+            |frame, (state, screen), color| draw(frame, state, screen, color, glyphs),
+            |(state, screen), key| screen.key(state, key),
+        )
+    }
+
+    /// Draws `app` and feeds it keys until `key` returns an outcome: on a fixed viewport sized
+    /// from the window, or without color as plain text screens. `setup <script>` shares it.
+    pub fn drive<A, O>(
+        app: &mut A,
+        color: bool,
+        draw: impl Fn(&mut Frame, &A, bool),
+        mut key: impl FnMut(&mut A, Key) -> Option<O>,
+    ) -> Result<O> {
         let _raw = terminal::Raw::enter().context("cannot drive the terminal")?;
         let mut keys = terminal::Keys::default();
         // The window's size only: asking the terminal for the cursor would race the key reader.
         let (columns, rows) = crossterm::terminal::size().unwrap_or((80, 40));
         let area = ratatui::layout::Rect::new(0, 0, columns, rows);
-        let mut screen = Screen::new(state);
         if color {
             let mut terminal = ratatui::Terminal::with_options(
                 ratatui::backend::CrosstermBackend::new(std::io::stdout()),
@@ -760,8 +777,8 @@ pub mod screen {
                 crossterm::cursor::MoveTo(0, 0)
             )?;
             let outcome = loop {
-                terminal.draw(|frame| draw(frame, state, &screen, true, glyphs))?;
-                if let Some(outcome) = screen.key(state, keys.next()?) {
+                terminal.draw(|frame| draw(frame, app, true))?;
+                if let Some(outcome) = key(app, keys.next()?) {
                     break outcome;
                 }
             };
@@ -784,7 +801,7 @@ pub mod screen {
         )?;
         let mut out = std::io::stdout();
         loop {
-            memory.draw(|frame| draw(frame, state, &screen, false, glyphs))?;
+            memory.draw(|frame| draw(frame, app, false))?;
             let buffer = memory.backend().buffer();
             let mut text = String::from("\n");
             for y in 0..buffer.area.height {
@@ -797,7 +814,7 @@ pub mod screen {
             out.write_all(text.trim_end_matches('\n').as_bytes())?;
             out.write_all(b"\n")?;
             out.flush()?;
-            if let Some(outcome) = screen.key(state, keys.next()?) {
+            if let Some(outcome) = key(app, keys.next()?) {
                 return Ok(outcome);
             }
         }

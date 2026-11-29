@@ -51,12 +51,32 @@ or when its chain cannot be confirmed.
 ## Per-job entry (`cedegrid.toml`)
 | Field | Type | Rules |
 |---|---|---|
-| key | `[run."<script path>"]` | Path relative to the file's directory; for `--` commands, the first argument after the interpreter (FR-022). |
-| `profile` | optional string | Selected with `-p NAME`. |
-| task fields | as the task schema | Only modes, GPU selection, requests, class, retries, `threads` and env names (FR-026). |
-| `env` | list of names | Values only with `--save-env`, stored as `env_values`. |
+| file | `cedegrid.toml` | The nearest one in the working directory or its parents, stopping after the home directory (at the root outside home); the nearest file wins, with or without an entry for the script. A file holding `config_version` is a CedeGrid configuration, never a per-job file. A file another user owns, or others can write, is passed over with a notice and never edited. |
+| key | `[run."<script path>"]` | Path relative to the file's directory, `..` resolved lexically, absolute outside it. After an interpreter (`python`, `python3`, `python3.N`, `pypy`, `pypy3`, `bash`, `sh`, `zsh`, `dash`, `node`, `deno`, `bun`, `ruby`, `perl`, `Rscript`, `julia`, `lua`, `php`), the first argument that is not an option; `python -m pkg` keys as `-m pkg`; inline code (`-c`) has no key. Otherwise the first word: a path, or a program name such as `make` (FR-022). |
+| profile | `[run."<script path>".profiles.NAME]` | Selected with `-p NAME` and layered over the entry; a missing profile is an error that lists the existing ones. Names use letters, digits, `_` and `-`. |
+| `contention_modes` | table of resource to mode | `cpu`, `ram`, `gpu_compute`, `gpu_memory`; a mode above the node cap runs at the cap, and the run says so (FR-026). |
+| `cpu_millicores`, `ram_mib` | integer, at least 1 | As the task schema. |
+| `gpu_vram_mib` | table of GPU to MiB | Replaced as a whole by `--gpu-vram-mib`. |
+| `allocation_class` | `guaranteed` \| `opportunistic` | As the task schema. |
+| `max_attempts` | integer, at least 1 | As the task schema. |
+| `threads` | `auto` | FR-061. |
+| `env` | list of names | Values only with `--save-env`, stored as `env_values` (table of name to value). |
 
-Floors, the node cap and margins cannot appear in a per-job entry; validation refuses them.
+Floors, the node cap and margins cannot appear in a per-job entry; validation refuses them with
+one sentence saying they are host-wide and set with `cedegrid setup`. Any other unknown key is
+refused by name, and `unprotected`, `admit_immediately` and their confirmations fail with
+`ERR_CEDEGRID_UNPROTECTED_NOT_STORABLE`. The file is validated as a whole when read and before
+each write.
+
+```toml
+[run."train.py"]
+cpu_millicores = 4000
+contention_modes = { cpu = "yield_first" }
+env = ["HF_HOME"]
+
+[run."train.py".profiles.fast]
+contention_modes = { cpu = "performance" }
+```
 
 ## Effective value
 | Field | Type | Rules |
@@ -64,6 +84,13 @@ Floors, the node cap and margins cannot appear in a per-job entry; validation re
 | `field` | schema field | Every field shown by `--explain`. |
 | `value` | JSON | The value the run uses. |
 | `source` | `flag` \| `per_job` (with file and key) \| `global_setup` \| `default` \| `threads_auto` | Precedence in that order (FR-025); `threads_auto` only for the thread variables. |
+| `file`, `key` | path, table name | `file` for `per_job` and `global_setup`; `key` for `per_job`, such as `run."train.py".profiles.fast`. |
+| `requested` | mode | Only when the node cap lowered the mode asked for. |
+
+Each resource's mode is its own row (`contention_modes.cpu`), and `env` has one row per variable
+with its name, never its value. The global setup is the configuration `run` gives its local
+agent (`$XDG_CONFIG_HOME/cedegrid/cedegrid.toml`, else `~/.config/cedegrid/cedegrid.toml`) and
+supplies modes only; with `--no-setup` the node cap still applies.
 
 ## Contention evidence
 | Field | Type | Rules |

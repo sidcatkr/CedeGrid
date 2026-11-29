@@ -1,14 +1,14 @@
 //! `cedegrid run` (003 US1, contracts/cli.md): one command starts work under CedeGrid through
 //! this user's local agent, starting the agent first when none runs.
 
+pub mod scope;
+
 use crate::execution_model::{AllocationClass, LaunchRequest};
 use crate::model::Resources;
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-
-pub mod scope;
 
 /// The run's flags; their names follow the task schema (`crate::task_schema`). Settings a
 /// per-job entry may store have no clap default: an unset flag leaves the entry's value or the
