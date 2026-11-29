@@ -1162,3 +1162,35 @@ fn a_tty_run_gets_a_terminal() {
     assert_eq!(done.code(), Some(0), "{}", done.stderr);
     assert_eq!(done.stdout, "tty False False\n");
 }
+
+/// T065 (FR-061): `--threads auto` sets the OpenMP, MKL and OpenBLAS thread counts to the CPUs
+/// the run may use at launch, and a count the run sets itself wins.
+#[test]
+fn threads_auto_sets_the_thread_counts_the_run_does_not() {
+    let home = Home::new();
+    let python = python();
+    let probe = "import os; print(*(os.environ.get(n) for n in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS')))";
+    let cpus = std::thread::available_parallelism()
+        .unwrap()
+        .get()
+        .to_string();
+    let done = home.cedegrid(&["run", "--threads", "auto", "--", &python, "-c", probe]);
+    assert_eq!(done.code(), Some(0), "{}", done.stderr);
+    assert_eq!(done.stdout, format!("{cpus} {cpus} {cpus}\n"));
+    let done = home.cedegrid(&[
+        "run",
+        "--threads",
+        "auto",
+        "--env",
+        "MKL_NUM_THREADS=3",
+        "--",
+        &python,
+        "-c",
+        probe,
+    ]);
+    assert_eq!(done.code(), Some(0), "{}", done.stderr);
+    assert_eq!(done.stdout, format!("{cpus} 3 {cpus}\n"));
+    // Without it the run gets none of them.
+    let done = home.cedegrid(&["run", "--", &python, "-c", probe]);
+    assert_eq!(done.stdout, "None None None\n");
+}

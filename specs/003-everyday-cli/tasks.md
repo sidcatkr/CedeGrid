@@ -261,7 +261,8 @@ Native gates and docs:
 - [ ] T064 [US7] Implement detection in src/telemetry/managed.rs, and show it in `ps`, `top` and the summary (research R13).
   - *Agent half (2026-11-29):* each running run gets its own `RunThreads` reader over its verified family and a `Detector` built at launch from its environment values (in memory; names only after a restart); the flag shows in `ps --json` and `top` flags, and the `run` viewer prints `message()` once. Linux test `a_one_thread_run_on_many_cores_is_flagged_as_a_bottleneck`.
   - *In part (001 thread, 2026-11-29):* the read-only per-thread reading in `src/telemetry/threads.rs` (beside `managed.rs`) and `[bottleneck] window_intervals`; the agent loop, `ps`, `top` and the summary are the agent half.
-- [ ] T065 [P] [US7] Test first in tests/run_cli.rs: `--threads auto` sets `OMP_NUM_THREADS`, `MKL_NUM_THREADS` and `OPENBLAS_NUM_THREADS` to the granted core count. It overrides inherited values only, and `--explain` shows the source `threads_auto`. The SDK field matches.
+- [x] T065 [P] [US7] Test first in tests/run_cli.rs: `--threads auto` sets `OMP_NUM_THREADS`, `MKL_NUM_THREADS` and `OPENBLAS_NUM_THREADS` to the granted core count. It overrides inherited values only, and `--explain` shows the source `threads_auto`. The SDK field matches.
+  - *Done (2026-11-29):* `threads_auto_sets_the_thread_counts_the_run_does_not` in tests/run_cli.rs, and `auto_threads_keep_the_counts_the_run_sets` in src/agent/launch.rs.
 - [ ] T066 [US7] Implement `--threads auto` in src/run/scope.rs and src/run/env.rs, and the separate-tasks hint in the bottleneck message (FR-062).
 
 ## Phase 9: User Story 5 - Install, first run and doctor (P3)
