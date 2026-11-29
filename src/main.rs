@@ -1146,6 +1146,7 @@ fn run_supervisor(config: &Config, job: &Path) -> Result<()> {
         ram_calm_window_ms: config.ram_cap_check().1,
         nofile_soft: None,
         cpu_placement: None,
+        sched_idle: false,
     };
     let outcome = match supervision::supervise(
         &request,

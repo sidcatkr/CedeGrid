@@ -106,6 +106,7 @@ Path('leader-exit-time').write_text(str(time.clock_gettime_ns(time.CLOCK_MONOTON
         ram_calm_window_ms: 1_500,
         nofile_soft: None,
         cpu_placement: None,
+        sched_idle: false,
     };
     let start = monotonic_now();
     let outcome = supervision::supervise(

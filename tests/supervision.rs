@@ -256,6 +256,7 @@ impl LaunchBackend for Backend {
             nofile_soft: None,
             parent_death_signal: None,
             cpu_placement: None,
+            sched_idle: false,
         })
     }
     fn preparation_evidence(&self) -> Vec<ControlEvidence> {
@@ -335,6 +336,7 @@ fn options() -> SupervisorOptions {
         ram_calm_window_ms: 1_500,
         nofile_soft: None,
         cpu_placement: None,
+        sched_idle: false,
     }
 }
 fn run(
@@ -1015,6 +1017,82 @@ fn a_placed_task_starts_on_its_cpu_and_goes_back_on_the_scope() {
             .any(|e| e.control == "cpu.placement"
                 && e.effective.as_deref() == Some(scope[1].to_string().as_str()))
     );
+}
+
+/// A run started in the idle scheduling class has it from its first instruction, and so does
+/// every process it forks, with the class in its evidence. Without the option the run keeps the
+/// class it inherits (003 FR-046, research R6).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_started_in_the_idle_class_has_it_in_every_process() {
+    // The PID and scheduling policy of a `/proc/<pid>/stat` line: fields 1 and 41, where the
+    // fields after the parenthesized command name start at field 3.
+    fn pid_and_policy(stat: &str) -> (u32, i32) {
+        let (pid, rest) = stat.split_once(' ').unwrap();
+        let fields: Vec<&str> = rest[rest.rfind(')').unwrap() + 1..]
+            .split_whitespace()
+            .collect();
+        (pid.parse().unwrap(), fields[41 - 3].parse().unwrap())
+    }
+    // SAFETY: reads this test process's own policy.
+    let inherited = unsafe { libc::sched_getscheduler(0) };
+    assert!(inherited >= 0);
+    // A process outside the run, which must keep its class.
+    let mut outside = Command::new("sleep").arg("30").spawn().unwrap();
+    for sched_idle in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let mut request = request(dir.path());
+        // The leader reads its own line; a child and a grandchild read theirs. The trailing
+        // commands keep the shells from replacing themselves with their last command.
+        request.argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "cat /proc/$$/stat > leader; cat /proc/self/stat > child; \
+             sh -c 'cat /proc/self/stat > grandchild; true'; true"
+                .into(),
+        ];
+        let options = SupervisorOptions {
+            sched_idle,
+            ..options()
+        };
+        let journal = Journal::new();
+        let outcome = run(&request, &options, &journal, &mut Backend::new()).unwrap();
+        assert_eq!(outcome.exit_code, Some(0));
+        let expected = if sched_idle {
+            libc::SCHED_IDLE
+        } else {
+            inherited
+        };
+        let read = |name: &str| pid_and_policy(&fs::read_to_string(dir.path().join(name)).unwrap());
+        let (leader, policy) = read("leader");
+        assert_eq!(policy, expected, "leader, sched_idle {sched_idle}");
+        for name in ["child", "grandchild"] {
+            let (pid, policy) = read(name);
+            assert_ne!(pid, leader, "{name} is a process of its own");
+            assert_eq!(policy, expected, "{name}, sched_idle {sched_idle}");
+        }
+        let evidence: Vec<&ControlEvidence> = outcome
+            .record
+            .evidence
+            .iter()
+            .filter(|e| e.control == "cpu.sched_idle")
+            .collect();
+        if sched_idle {
+            assert_eq!(evidence.len(), 1, "{evidence:?}");
+            assert!(evidence[0].applied && !evidence[0].fallback);
+            assert_eq!(evidence[0].effective.as_deref(), Some("SCHED_IDLE"));
+        } else {
+            assert!(evidence.is_empty(), "{evidence:?}");
+        }
+        // Only the run's own tree changed: not the supervisor, here this test, nor another
+        // process.
+        // SAFETY: reads this test process's own policy.
+        assert_eq!(unsafe { libc::sched_getscheduler(0) }, inherited);
+        let stat = fs::read_to_string(format!("/proc/{}/stat", outside.id())).unwrap();
+        assert_eq!(pid_and_policy(&stat).1, inherited);
+    }
+    outside.kill().unwrap();
+    outside.wait().unwrap();
 }
 
 fn run_controlled(

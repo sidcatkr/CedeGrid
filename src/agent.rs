@@ -107,6 +107,9 @@ pub struct SupervisorSpec {
     /// The scope CPU the task starts on, then leaves for the whole scope (006 FR-007b).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_placement: Option<u32>,
+    /// The task starts in the idle scheduling class, decided once at launch (003 FR-046).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sched_idle: bool,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]

@@ -500,6 +500,7 @@ pub fn assignment_supervisor(spec_path: &Path) -> Result<()> {
         ram_calm_window_ms: spec.config.ram_cap_check().1,
         nofile_soft: spec.nofile_soft,
         cpu_placement: spec.cpu_placement,
+        sched_idle: spec.sched_idle,
     };
     let result = supervision::supervise_controlled(
         &spec.assignment.request,

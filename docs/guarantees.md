@@ -905,6 +905,16 @@ and its decisions say so (`launch_nice_kept`). Own priority is raised above the 
 by the unprotected option and by priority over plain users, below; neither uses real-time
 scheduling classes.
 
+On Linux at the Tracked level, an Opportunistic Yield First task that holds no GPU also starts
+in the idle scheduling class (`SCHED_IDLE`), but only where other users' work shares its CPU
+cgroup: where `user.slice` does not pass the cpu controller down to each account's slice. The
+class yields only to threads in the same CPU cgroup, and a task holding a GPU does not get it,
+since a starved feeder thread would leave the GPU idle. The worker gate enters the class before
+the user's command runs, and every process the task starts inherits it. If the kernel refuses
+it, the task starts without it; the task's `cpu.sched_idle` evidence records which. An
+unprivileged process cannot leave the class, so a task that moves from Yield First to another
+mode keeps it until it is restarted.
+
 Priority over plain users. With the administrator's `modes.plain_priority` and the user's
 `contention.priority_over_plain`, in System mode on a host that splits CPU by account, the
 broker sets the user's account slice to `modes.plain_priority_cpu_weight` (200 by default)

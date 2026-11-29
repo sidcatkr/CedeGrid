@@ -879,6 +879,13 @@ impl MediatedChild {
                     detail: "Verified per-process relative priority".into(),
                 });
             }
+            if self.setup.sched_idle {
+                evidence.push(sched_idle_evidence(
+                    actual.pid,
+                    format!("mediated_child:{}", actual.pid),
+                    false,
+                ));
+            }
             for required in &self.request.required_controls {
                 ensure!(
                     evidence.iter().any(|e| &e.control == required

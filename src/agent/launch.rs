@@ -399,6 +399,7 @@ pub(super) async fn start_assignment(
         nofile_soft: STARTING_DESCRIPTOR_LIMIT.get().copied(),
         launched_at_unix_ms: Some(super::reconcile::now_unix_ms()),
         cpu_placement,
+        sched_idle: sched_idle(config, &assignment.request),
     };
     let path = output.join("supervisor-spec.json");
     client.write_lines_new(&[(&context_path, context), (&path, json_line(&spec)?)])?;
@@ -558,11 +559,7 @@ pub(super) fn core_lever(request: &LaunchRequest) -> Option<crate::model::CoreLe
     #[cfg(target_os = "linux")]
     {
         use crate::telemetry::topology;
-        // The level is read once per agent: it asks the user's service manager.
-        static LEVEL: std::sync::OnceLock<crate::control_level::ControlLevel> =
-            std::sync::OnceLock::new();
-        let level = *LEVEL.get_or_init(|| crate::control_level::detect_now().level);
-        if level != crate::control_level::ControlLevel::Tracked {
+        if host_level().level != crate::control_level::ControlLevel::Tracked {
             return None;
         }
         let scope = topology::own_cpus()?;
@@ -583,6 +580,52 @@ pub(super) fn core_lever(request: &LaunchRequest) -> Option<crate::model::CoreLe
     {
         let _ = request;
         None
+    }
+}
+
+/// The host's control level, detected once per agent: it asks the user's service manager.
+#[cfg(target_os = "linux")]
+fn host_level() -> &'static crate::control_level::Detected {
+    static HOST: std::sync::OnceLock<crate::control_level::Detected> = std::sync::OnceLock::new();
+    HOST.get_or_init(crate::control_level::detect_now)
+}
+
+/// Whether a task starts in the idle scheduling class (003 FR-046, research R6): Opportunistic
+/// Yield First CPU work holding no GPU, at the Tracked level where other users' work shares its
+/// CPU cgroup, the only place the class yields. Guaranteed work keeps its CPU request (FR-024),
+/// and a starved feeder thread would leave a GPU idle.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn sched_idle_wanted(
+    config: &Config,
+    request: &LaunchRequest,
+    level: crate::control_level::ControlLevel,
+    sharing: crate::control_level::Sharing,
+) -> bool {
+    let cpu_mode =
+        crate::system_mode::job_modes(&config.contention, request.contention.as_ref())[0];
+    cpu_mode == crate::contention::ContentionMode::YieldFirst
+        && request.class == AllocationClass::Opportunistic
+        && request.resources.gpu_memory_mib.is_empty()
+        && level == crate::control_level::ControlLevel::Tracked
+        && sharing == crate::control_level::Sharing::Yes
+}
+
+/// Whether this launch starts in the idle scheduling class. Without privilege the class cannot
+/// be left again, so the task keeps it in a higher mode until it restarts. Linux only.
+fn sched_idle(config: &Config, request: &LaunchRequest) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::control_level::{ControlLevel, Sharing};
+        // The host is asked only for a launch it could change.
+        sched_idle_wanted(config, request, ControlLevel::Tracked, Sharing::Yes) && {
+            let host = host_level();
+            sched_idle_wanted(config, request, host.level, host.contenders_share_cgroup)
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (config, request);
+        false
     }
 }
 
@@ -640,5 +683,78 @@ mod tests {
             work_marker(&config, &aggressive, 7).cpu,
             ContentionMode::Performance
         );
+    }
+
+    /// The idle class only for Opportunistic Yield First CPU work with no GPU, at the Tracked
+    /// level, where contenders share the CPU cgroup (003 FR-046, research R6).
+    #[test]
+    fn the_idle_class_is_only_for_cpu_only_yield_first_work_beside_same_cgroup_contenders() {
+        use crate::control_level::{ControlLevel, Sharing};
+        use ControlLevel::Tracked;
+        let config = Config::default();
+        // `request` is Opportunistic.
+        let yielding = request(&[(ResourceKind::Cpu, ContentionMode::YieldFirst)]);
+        assert!(sched_idle_wanted(&config, &yielding, Tracked, Sharing::Yes));
+
+        // Only where contenders share the CPU cgroup, which unknown does not show.
+        for sharing in [Sharing::No, Sharing::Unknown] {
+            assert!(!sched_idle_wanted(&config, &yielding, Tracked, sharing));
+        }
+        // Only at the Tracked level.
+        for level in [ControlLevel::Full, ControlLevel::System] {
+            assert!(!sched_idle_wanted(&config, &yielding, level, Sharing::Yes));
+        }
+        // Never for a task holding a GPU.
+        let mut gpu = yielding.clone();
+        gpu.resources
+            .gpu_memory_mib
+            .insert("GPU-00000000-0000-0000-0000-000000000000".into(), 1024);
+        assert!(!sched_idle_wanted(&config, &gpu, Tracked, Sharing::Yes));
+        // Guaranteed work keeps its CPU request.
+        let mut guaranteed = yielding.clone();
+        guaranteed.class = AllocationClass::Guaranteed;
+        assert!(!sched_idle_wanted(
+            &config,
+            &guaranteed,
+            Tracked,
+            Sharing::Yes
+        ));
+        // Only Yield First on the CPU; another resource's mode does not count.
+        for mode in [
+            ContentionMode::Neutral,
+            ContentionMode::Performance,
+            ContentionMode::Aggressive,
+        ] {
+            let other = request(&[(ResourceKind::Cpu, mode)]);
+            assert!(!sched_idle_wanted(&config, &other, Tracked, Sharing::Yes));
+        }
+        let gpu_yielding = request(&[(ResourceKind::GpuCompute, ContentionMode::YieldFirst)]);
+        assert!(!sched_idle_wanted(
+            &config,
+            &gpu_yielding,
+            Tracked,
+            Sharing::Yes
+        ));
+
+        // The CPU mode is the request, else the node's mode, under the node cap.
+        let mut yield_node = Config::default();
+        yield_node.contention.default_mode = ContentionMode::YieldFirst;
+        yield_node.contention.max_mode = Some(ContentionMode::Performance);
+        assert!(sched_idle_wanted(
+            &yield_node,
+            &request(&[]),
+            Tracked,
+            Sharing::Yes
+        ));
+        let raised = request(&[(ResourceKind::Cpu, ContentionMode::Performance)]);
+        assert!(!sched_idle_wanted(
+            &yield_node,
+            &raised,
+            Tracked,
+            Sharing::Yes
+        ));
+        let mut capped = Config::default();
+        capped.contention.max_mode = Some(ContentionMode::YieldFirst);
+        assert!(sched_idle_wanted(&capped, &raised, Tracked, Sharing::Yes));
     }
 }

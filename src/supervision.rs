@@ -65,6 +65,8 @@ pub struct SupervisorOptions {
     pub nofile_soft: Option<u64>,
     /// The scope CPU the task starts on before it goes back on the whole scope (006 FR-007b).
     pub cpu_placement: Option<u32>,
+    /// The run starts in the idle scheduling class and keeps it until a restart (003 FR-046).
+    pub sched_idle: bool,
 }
 impl Default for SupervisorOptions {
     fn default() -> Self {
@@ -82,6 +84,7 @@ impl Default for SupervisorOptions {
             ram_calm_window_ms: 1_500,
             nofile_soft: None,
             cpu_placement: None,
+            sched_idle: false,
         }
     }
 }

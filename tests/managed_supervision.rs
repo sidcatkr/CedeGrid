@@ -56,6 +56,7 @@ fn options() -> SupervisorOptions {
         ram_calm_window_ms: 1_500,
         nofile_soft: None,
         cpu_placement: None,
+        sched_idle: false,
         nice: 10,
     }
 }

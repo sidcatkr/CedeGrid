@@ -42,6 +42,7 @@ impl LaunchBackend for RootlessBackend {
             nofile_soft: None,
             parent_death_signal: None,
             cpu_placement: None,
+            sched_idle: false,
         })
     }
     fn verify(&mut self, _identity: &ProcessIdentity) -> Result<Vec<ControlEvidence>> {

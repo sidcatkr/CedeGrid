@@ -1585,6 +1585,10 @@ pub(super) fn supervise(
         }
         setup.nofile_soft = options.nofile_soft;
         setup.cpu_placement = options.cpu_placement;
+        // The idle class yields only to threads in the same CPU cgroup: in its own leaf a run
+        // would yield to nothing else (003 FR-046).
+        setup.sched_idle =
+            options.sched_idle && setup.cgroup_path.is_none() && cfg!(target_os = "linux");
         // Without its supervisor an Opportunistic run can be neither yielded nor drained,
         // and a replacement would start beside it; Guaranteed work goes on (FR-078). The
         // kernel sends it when the thread that spawned the gate exits, not the process: the
@@ -1713,6 +1717,13 @@ pub(super) fn supervise(
                     scope: format!("direct_child:{}", actual.pid), requested: Some(requested_nice.to_string()),
                     effective: Some(actual_nice.to_string()),
                     detail: "Verified per-process scheduler priority; not a CPU percentage or bandwidth guarantee".into() });
+        }
+        if options.sched_idle {
+            record.evidence.push(sched_idle_evidence(
+                actual.pid,
+                format!("direct_child:{}", actual.pid),
+                gate.setup.cgroup_path.is_some(),
+            ));
         }
 
         record.evidence.push(ControlEvidence { control: "process_handle".into(), available: Some(true),
@@ -2717,6 +2728,15 @@ pub(super) fn worker_gate() -> Result<()> {
     if let Some(cpu) = gate.setup.cpu_placement {
         apply_current_cpu_affinity(&[cpu])?;
     }
+    // The idle class is inherited through exec and fork, so the whole tree has it (003 FR-046).
+    // Best effort, not a safety control: a gate the kernel refuses runs without it, and the
+    // supervisor's read of the gate's class is the evidence.
+    #[cfg(target_os = "linux")]
+    if gate.setup.sched_idle {
+        let param = libc::sched_param { sched_priority: 0 };
+        // SAFETY: changes only this single-threaded gate's own policy, before user execution.
+        unsafe { libc::sched_setscheduler(0, libc::SCHED_IDLE, &param) };
+    }
     let id = identity(
         std::process::id(),
         &gate.request.assignment_id,
@@ -2853,6 +2873,55 @@ fn oom_baseline_evidence(pid: u32) -> Result<ControlEvidence> {
         effective: Some(baseline.to_string()),
         detail: "Launch baseline; raised to 1000 only while this task is part of own memory above its fair share".into(),
     })
+}
+
+/// The idle scheduling class of an owned, unreaped gate, read back from the kernel (003
+/// FR-046). Best effort: a gate without it still runs, and this says so.
+fn sched_idle_evidence(pid: u32, scope: String, own_cgroup: bool) -> ControlEvidence {
+    let mut evidence = ControlEvidence {
+        control: "cpu.sched_idle".into(),
+        available: Some(cfg!(target_os = "linux")),
+        permitted: None,
+        configured: true,
+        applied: false,
+        fallback: true,
+        scope,
+        requested: Some("SCHED_IDLE".into()),
+        effective: None,
+        detail: String::new(),
+    };
+    #[cfg(target_os = "linux")]
+    {
+        if own_cgroup {
+            evidence.detail =
+                "The run has its own CPU cgroup, where the idle class yields to no other work, so it starts without it".into();
+            return evidence;
+        }
+        // SAFETY: a read-only query of the verified, unreaped owned gate.
+        let policy = unsafe { libc::sched_getscheduler(pid as libc::pid_t) };
+        evidence.effective = Some(match policy {
+            libc::SCHED_OTHER => "SCHED_OTHER".into(),
+            libc::SCHED_BATCH => "SCHED_BATCH".into(),
+            libc::SCHED_IDLE => "SCHED_IDLE".into(),
+            other => other.to_string(),
+        });
+        if policy == libc::SCHED_IDLE {
+            evidence.permitted = Some(true);
+            evidence.applied = true;
+            evidence.fallback = false;
+            evidence.detail = "Idle scheduling class entered before exec and inherited by every descendant; kept until the run restarts".into();
+        } else {
+            evidence.detail =
+                "The gate is not in the idle scheduling class, so the run starts without it".into();
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, own_cgroup);
+        evidence.detail =
+            "This platform has no idle scheduling class, so the run starts without it".into();
+    }
+    evidence
 }
 
 /// Set a family member's `oom_score_adj` and return its value before. The member's `/proc`

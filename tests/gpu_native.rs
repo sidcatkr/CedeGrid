@@ -116,6 +116,7 @@ fn owned_cuda_context_is_observed_then_released_after_drain() {
         ram_calm_window_ms: 1_500,
         nofile_soft: None,
         cpu_placement: None,
+        sched_idle: false,
     };
     let mut control = GpuReadyDrain {
         marker,
