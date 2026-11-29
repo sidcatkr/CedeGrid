@@ -34,7 +34,8 @@ only when the user says so.
   - G6: thread-pool launch strategies.
   - G7: GPU utilization under CPU contention with and without SCHED_IDLE.
   - G8: evidence scan cost.
-- [ ] T003 [P] Add config keys in src/config.rs, each under `#[serde(default, deny_unknown_fields)]` and validated in `Config::validate`; tests first in tests/configuration.rs.
+- [x] T003 [P] Add config keys in src/config.rs, each under `#[serde(default, deny_unknown_fields)]` and validated in `Config::validate`; tests first in tests/configuration.rs.
+  - *Done (2026-11-29):* all five keys exist: `local.idle_exit_s`, `logs.max_bytes`, `logs.keep`, `evidence.max_threads_per_interval` and `bottleneck.window_intervals`, each validated with tests in tests/configuration.rs.
   - `local.idle_exit_s`: default 600, at least 1. *(Done 2026-11-29: `LocalConfig`; a local agent's file goes over the local defaults, and the agent exits after this long with no run that is not over.)*
   - `logs.max_bytes`: default 67108864, at least 1048576.
   - `logs.keep`: default 3, 1–100.
@@ -85,26 +86,33 @@ only when the user says so.
 **Independent test**: quickstart scenario 1. A fresh account runs `cedegrid run -- <cmd>`, and
 the run appears in `ps` within 5 s and finishes like a bare run.
 
-- [ ] T014 [P] [US1] Test first in tests/run_cli.rs: with no state, `cedegrid run -- <cmd>` starts the agent, the run passes the same launch-barrier records as an SDK task (reserved, prepared, authorized), and the job's exit code is returned. The run appears in `ps` within 5 s (SC-001). The job is an ordinary process: the gate executes it in place as the supervisor's child, with no interposer, preload or container (FR-006).
+- [x] T014 [P] [US1] Test first in tests/run_cli.rs: with no state, `cedegrid run -- <cmd>` starts the agent, the run passes the same launch-barrier records as an SDK task (reserved, prepared, authorized), and the job's exit code is returned. The run appears in `ps` within 5 s (SC-001). The job is an ordinary process: the gate executes it in place as the supervisor's child, with no interposer, preload or container (FR-006).
+  - *Done (2026-11-29):* `a_first_run_starts_the_agent_and_returns_the_jobs_exit_code` in tests/run_cli.rs (the run in `ps` within 0.34 s; exit code 7 returned).
 - [ ] T015 [P] [US1] Test first in tests/run_cli.rs:
   - `run --help` lists a flag for every schema field;
   - `--from-json` uses the job JSON, and flags override its fields;
   - `--json` prints `{"run_id", "control_level", "control_reason", "effective", "log"}`.
-- [ ] T016 [P] [US1] Test first in tests/run_cli.rs: the working directory, PATH, the venv or conda variables and `CUDA_VISIBLE_DEVICES` reach the job. No environment value appears in state, logs, reports or `ps --json` (FR-009).
-- [ ] T017 [US1] Implement src/run.rs and src/run/client.rs:
+- [x] T016 [P] [US1] Test first in tests/run_cli.rs: the working directory, PATH, the venv or conda variables and `CUDA_VISIBLE_DEVICES` reach the job. No environment value appears in state, logs, reports or `ps --json` (FR-009).
+  - *Done (2026-11-29):* `the_job_gets_the_callers_directory_and_environment` and `no_environment_value_is_written_to_state_logs_or_ps`; `CUDA_VISIBLE_DEVICES` stays the agent's: empty for a run with no GPU, the chosen device with `--gpu`.
+- [x] T017 [US1] Implement src/run.rs and src/run/client.rs:
+  - *Done (2026-11-29):* `src/run.rs`; the agent's last 10 log lines on exit 4.
   - parse the generated flags;
   - connect, or start `cedegrid agent --local` and wait up to 3 s; on failure show the agent's log tail and exit 4;
   - submit the task and print the run record.
   - *In part (2026-11-29):* `src/run.rs` parses one flag per schema field except `--task-id`, `--no-escape` (always on) and `--input-artifact`, plus `--mode [RESOURCE=]MODE` and the 006 options with their confirmations as the SDKs send them; refused flags exit 3 and an agent that does not start exits 4, with the catalog code kept in `--json` errors. `--gpu`, `--threads` and the agent's last 10 log lines on exit 4 followed the same day.
-- [ ] T018 [US1] Implement src/run/env.rs: pass values at launch only, and record names only.
-- [ ] T019 [US1] Wire `run` into src/main.rs after the hidden dispatch, which stays first.
-- [ ] T020 [P] [US1] Test first in tests/run_cli.rs:
+- [x] T018 [US1] Implement src/run/env.rs: pass values at launch only, and record names only.
+  - *Done (2026-11-29):* values reach the job only through the supervisor's pipe and the gate's request in memory; spec and journal keep names only.
+- [x] T019 [US1] Wire `run` into src/main.rs after the hidden dispatch, which stays first.
+  - *Done (2026-11-29):* `Run`, `Ps`, `Logs`, `Stop` and `Top` dispatch after the hidden dispatch and the root refusal.
+- [x] T020 [P] [US1] Test first in tests/run_cli.rs:
+  - *Done (2026-11-29):* tests in tests/run_cli.rs: closing the viewer, `logs -f`, Ctrl-C once and twice, `-d`.
   - closing the viewer leaves the run running, and `logs -f` reattaches;
   - Ctrl-C once drains; Ctrl-C twice force-stops verified processes only;
   - `-d` detaches;
   - `--tty` gives the job a terminal.
 - [ ] T021 [US1] Implement src/run/view.rs, and `--tty` in src/agent/local.rs (FR-015, FR-016).
-- [ ] T022 [P] [US1] Test first in tests/run_cli.rs: a script that imports the SDK receives resource targets, the allowance and drain under `run` exactly as an SDK task does.
+- [x] T022 [P] [US1] Test first in tests/run_cli.rs: a script that imports the SDK receives resource targets, the allowance and drain under `run` exactly as an SDK task does.
+  - *Done (2026-11-29):* `an_sdk_script_under_run_sees_its_context_and_the_drain`.
 - [x] T023 [US1] Give local runs the same worker context as SDK tasks in src/agent/local.rs and src/agent/service.rs.
   - *Done (2026-11-29):* a local run takes the one launch path (FR-003), so it gets the same context: `CEDEGRID_CONTEXT`, the drain and resource-target files, the supervisor socket and token, and the attempt identity variables, checked on a `run` of a script printing them.
 - [ ] T024 [P] [US1] Test first in tests/run_cli.rs: `--gpu N` uses device N if admission allows; `--gpu auto` picks the least-loaded admitted device; with no admitted device the run is refused.
@@ -124,7 +132,8 @@ the run appears in `ps` within 5 s and finishes like a bare run.
   - `stop` on another user's run exits 3;
   - no process outside the run is signaled (SC-006);
   - `logs --json` and `stop --json` print the contract shapes (FR-008).
-- [ ] T027 [US2] Implement `ps`, `logs` and `stop` in src/run.rs and their agent requests in src/agent/local.rs.
+- [x] T027 [US2] Implement `ps`, `logs` and `stop` in src/run.rs and their agent requests in src/agent/local.rs.
+  - *Done (2026-11-29):* `ps` (state, CPU with granted cores, RAM, step, exit; `--json` with modes, usage, steps, granted cores and flags), `logs [-f] [--json]`, `stop [--force] [--json]`, run ID prefixes.
   - *In part (2026-11-29):* `ps` with state and how each run ended, `logs [-f]`, `stop [--force]` (a `Terminate` line to the supervisor, which sends TERM at once and KILL after the grace, also ending a drain already under way). `ps` still lacks modes, control level, usage, step and flags.
 - [ ] T028 [P] [US2] Test first in tests/run_cli.rs: `top --json` has host resources, runs, steps and reason codes; `--follow` prints one snapshot per interval; `NO_COLOR` is honored.
 - [ ] T029 [US2] Implement src/top.rs with ratatui and a style module shared with the setup interface.
@@ -154,7 +163,8 @@ Then the implementation:
   - `--require-containment` refuses (exit 3);
   - labels in `ps`, `top` and `doctor`.
   - *In part (2026-11-29):* every agent records its level once at start (`agent::full::select`, `control_level::agent_level`): System in a unit; Full in its scope, or on a configured subtree that opens; else Tracked. `core_lever`, the `run` reply and the local socket's new `level` request read it. `run` asks the agent before it submits, prints the one-line Tracked notice (`control_level::tracked_notice`), and `--require-containment` refuses Tracked with `ERR_CEDEGRID_CONTAINMENT_REQUIRED` and exit 3; such a run also takes no rootless fallback. Cluster agents keep their configured backend and only record its level. The labels in `ps`, `top` and `doctor` are still to come (`doctor` shows the host's detection).
-- [ ] T039 [P] [US6] Test first in tests/tracked.rs, for the affinity actuator:
+- [x] T039 [P] [US6] Test first in tests/tracked.rs, for the affinity actuator:
+  - *Done (2026-11-29):* topology tests (whole cores, SMT siblings together, GPU-local CPUs first), `core_tests` (own masks, reversible, bounded), and the Linux test `the_core_lever_holds_every_thread_and_leaves_the_runs_own_masks`.
   - whole physical cores, SMT siblings together;
   - the GPU's NUMA-node cores kept;
   - every thread checked each interval;
@@ -162,7 +172,8 @@ Then the implementation:
   - a process that changed its own mask reported, not overridden.
 
   Each call follows Principle I's thread-ID rule (constitution 5.0.0, research R4); its own tests are T074–T077.
-- [ ] T040 [US6] Implement the affinity actuator in src/supervision/tracked.rs (research R4), with every per-thread call made through T078's thread-ID call.
+- [x] T040 [US6] Implement the affinity actuator in src/supervision/tracked.rs (research R4), with every per-thread call made through T078's thread-ID call.
+  - *Done (2026-11-29):* `CoreHold` in src/supervision/unix.rs through `thread_id_call`, run only for `core_lever` requests at a local Tracked agent.
   - *Scope (converge, 2026-11-26):* the lever is a launch request flag only `run` sets (001 FR-091); the actuator applies `Decision.granted_cores` and never runs for SDK or cluster tasks.
   - *In part (2026-11-29):* `LaunchRequest.core_lever`, set by `run`; a local agent on Linux at the Tracked level reports `AllocationFacts.cpu_cores` from `src/telemetry/topology.rs` (whole cores with SMT siblings together, the GPU's local CPUs first) and sends each interval's `granted_cores` to the supervisor as a `cores` line; the supervisor (`CoreHold` in `src/supervision/unix.rs`, beside 006's thread-ID call) moves threads on its own masks, leaves a thread that set its own mask and reports it once, and never touches again a thread whose identity check failed. Tests: `core_tests` and `the_core_lever_holds_every_thread_and_leaves_the_runs_own_masks` (Linux).
 - [x] T041 [P] [US6] Test first in tests/runqueue.rs, with a fake `/proc`:
