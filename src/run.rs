@@ -805,7 +805,7 @@ pub fn ps(json: bool) -> Result<i32> {
         println!("{}", serde_json::json!({ "runs": runs }));
         return Ok(0);
     }
-    let header = ["RUN", "STATE", "CPU", "RAM", "STEP", "EXIT"]
+    let header = ["RUN", "STATE", "CPU", "RAM", "STEP", "FLAGS", "EXIT"]
         .map(str::to_owned)
         .to_vec();
     let rows: Vec<Vec<String>> = std::iter::once(header)
@@ -851,12 +851,38 @@ pub fn ps(json: bool) -> Result<i32> {
                 .chars()
                 .take(12)
                 .collect();
+            // Each flag's kind, with the threads of the lever's flags (T082).
+            let flags: Vec<String> = run["flags"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|flag| {
+                    let kind = flag["kind"].as_str()?.replace('_', " ");
+                    Some(match flag["thread_ids"].as_array() {
+                        Some(threads) => format!(
+                            "{kind} ({})",
+                            threads
+                                .iter()
+                                .map(|tid| tid.to_string())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        ),
+                        None => kind,
+                    })
+                })
+                .collect();
+            let flags = if flags.is_empty() {
+                "-".to_owned()
+            } else {
+                flags.join(", ")
+            };
             vec![
                 id,
                 run["state"].as_str().unwrap_or_default().to_owned(),
                 cpu,
                 ram,
                 step,
+                flags,
                 exit,
             ]
         }))
