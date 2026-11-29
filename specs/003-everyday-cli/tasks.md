@@ -59,6 +59,7 @@ only when the user says so.
   - a local agent exits after `local.idle_exit_s` with no runs;
   - a cluster-mode agent serves the socket and never idles out.
 - [ ] T009 Implement src/agent/local.rs per contracts/local-agent.md: socket location, peer-credential check, namespace lock and idle exit, plus the requests `run`, `ps`, `logs`, `stop`, `top` and `explain`.
+  - *In part (2026-11-29):* socket location (runtime, then home state), 0700 directory, peer UID check, namespace lock, idle exit, and `run`, `ps`, `logs`, `stop [force]` and `top`; `explain` is `run --explain` on the client. Q1: a System mode unit without a cluster deployment runs the local agent, and `run` finds it at the home state socket.
 - [x] T010 [P] Test first in tests/control_level.rs, with fake cgroup and user-manager roots:
   - Full only when `systemctl --user` answers and the manager delegates `cpu` and `memory`;
   - any error gives Tracked with a one-sentence reason;

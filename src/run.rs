@@ -273,15 +273,24 @@ pub fn ask(socket: &Path, request: &serde_json::Value) -> Result<serde_json::Val
     Ok(reply)
 }
 
+/// The socket of this user's agent that answers, if one does: a System mode unit's agent or a
+/// local one (contracts/local-agent.md).
+#[cfg(unix)]
+pub fn agent_socket() -> Result<Option<PathBuf>> {
+    Ok(crate::agent::local::socket_candidates()?
+        .into_iter()
+        .find(|socket| std::os::unix::net::UnixStream::connect(socket).is_ok()))
+}
+
 /// Connects to this user's local agent, starting one in its own session when none answers, and
 /// waits up to 3 s for its socket (contracts/local-agent.md).
 #[cfg(unix)]
 pub fn ensure_agent(executable: &Path) -> Result<PathBuf> {
     use std::os::unix::process::CommandExt;
-    let socket = crate::agent::local::socket_path()?;
-    if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+    if let Some(socket) = agent_socket()? {
         return Ok(socket);
     }
+    let socket = crate::agent::local::socket_path()?;
     let config = config_path()?;
     let log_dir = socket
         .parent()
@@ -392,19 +401,30 @@ pub fn main(args: RunArgs) -> Result<i32> {
         .as_str()
         .context("the agent's reply names no run")?
         .to_owned();
-    let level = crate::control_level::detect_now();
+    // The agent's level, which the run gets; an older agent's reply has none.
+    let (level, reason) = (
+        reply["control_level"].clone(),
+        reply["control_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    );
     if !args.json {
+        // One line on where the run went and how it is contained (FR-040).
+        let (agent, name) = match level.as_str() {
+            Some("system") => ("System mode agent", "System mode"),
+            Some("full") => ("local agent", "Full"),
+            _ => ("local agent", "Tracked"),
+        };
         eprintln!(
-            "cedegrid: run {run_id} started through this account's local agent ({}: {})",
-            level.level.name(),
-            level.reason
+            "cedegrid: run {run_id} started through this account's {agent} ({name}: {reason})"
         );
     }
     if args.detach {
         if args.json {
             println!(
                 "{}",
-                serde_json::json!({"run_id": run_id, "control_level": level.level, "control_reason": level.reason, "effective": effective})
+                serde_json::json!({"run_id": run_id, "control_level": level, "control_reason": reason, "effective": effective})
             );
         }
         return Ok(0);
@@ -418,7 +438,7 @@ pub fn main(args: RunArgs) -> Result<i32> {
     if args.json {
         println!(
             "{}",
-            serde_json::json!({"run_id": run_id, "state": state, "exit_code": last["exit_code"], "signal": last["signal"], "control_level": level.level, "control_reason": level.reason, "effective": effective})
+            serde_json::json!({"run_id": run_id, "state": state, "exit_code": last["exit_code"], "signal": last["signal"], "control_level": level, "control_reason": reason, "effective": effective})
         );
     } else {
         eprintln!("cedegrid: run {run_id} {}", how(&last));
@@ -539,11 +559,10 @@ pub fn follow(
 /// `cedegrid ps`: this user's runs.
 #[cfg(unix)]
 pub fn ps(json: bool) -> Result<i32> {
-    let socket = crate::agent::local::socket_path()?;
-    let runs = match std::os::unix::net::UnixStream::connect(&socket) {
-        Ok(_) => ask(&socket, &serde_json::json!({"op": "ps"}))?["runs"].clone(),
+    let runs = match agent_socket()? {
+        Some(socket) => ask(&socket, &serde_json::json!({"op": "ps"}))?["runs"].clone(),
         // No agent runs, so no run does either.
-        Err(_) => serde_json::json!([]),
+        None => serde_json::json!([]),
     };
     if json {
         println!("{}", serde_json::json!({ "runs": runs }));
@@ -608,7 +627,7 @@ pub fn ps(json: bool) -> Result<i32> {
 #[cfg(unix)]
 pub fn logs(run_id: &str, follow_on: bool) -> Result<i32> {
     use std::io::Write;
-    let socket = crate::agent::local::socket_path()?;
+    let socket = agent_socket()?.context("no agent of this user is running")?;
     if follow_on {
         follow(&socket, run_id, false)?;
         return Ok(0);
@@ -636,7 +655,7 @@ pub fn logs(run_id: &str, follow_on: bool) -> Result<i32> {
 /// `--force` ends it at once.
 #[cfg(unix)]
 pub fn stop(run_id: &str, force: bool) -> Result<i32> {
-    let socket = crate::agent::local::socket_path()?;
+    let socket = agent_socket()?.context("no agent of this user is running")?;
     ask(
         &socket,
         &serde_json::json!({"op": "stop", "run_id": run_id, "force": force}),

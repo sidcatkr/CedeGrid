@@ -671,9 +671,18 @@ async fn async_main(cli: Cli) -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     let unit_jobs: Option<PathBuf> = None;
     #[allow(unused_mut)]
+    let local_agent = matches!(&cli.command, Command::Agent { local: true, .. });
     let (mut config, config_warnings) = match &unit_jobs {
+        // A System mode unit's local agent takes the local defaults, then the unit's (003 Q1).
+        Some(_) if local_agent && !cli.config.exists() => {
+            (cedegrid::agent::local::default_config()?, Vec::new())
+        }
         Some(jobs) => cedegrid::config::load_for_run_with(&cli.config, |table| {
-            cedegrid::system_mode::unit_table(table, jobs)
+            cedegrid::system_mode::unit_table(table, jobs)?;
+            if local_agent {
+                cedegrid::agent::local::local_table(table)?;
+            }
+            Ok(())
         })?,
         // A local agent with no configuration file runs with every default (003 US1); a file
         // it has goes over those defaults.

@@ -5301,6 +5301,33 @@ fn the_unit_agent_reads_its_configuration_from_the_users_config_dir() {
     assert_eq!(unit_config_dir(Some(OsStr::new("relative")), None), None);
 }
 
+/// The unit runs the cluster agent where the user configured one, else this account's local
+/// agent for `cedegrid run`, with or without a configuration file (003 Q1).
+#[test]
+fn the_unit_runs_the_local_agent_without_a_cluster_deployment() {
+    use cedegrid::system_mode::{UnitAgent, unit_agent};
+    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let (node, deployment) = (
+        dir.path().join("cedegrid.toml"),
+        dir.path().join("deployment.toml"),
+    );
+    assert_eq!(unit_agent(None), None);
+    assert_eq!(
+        unit_agent(Some(dir.path())),
+        Some(UnitAgent::Local { node: node.clone() })
+    );
+    std::fs::write(&node, "config_version = 1\n").unwrap();
+    assert_eq!(
+        unit_agent(Some(dir.path())),
+        Some(UnitAgent::Local { node: node.clone() })
+    );
+    std::fs::write(&deployment, "").unwrap();
+    assert_eq!(
+        unit_agent(Some(dir.path())),
+        Some(UnitAgent::Cluster { node, deployment })
+    );
+}
+
 #[test]
 fn outside_a_unit_the_agent_keeps_its_own_oom_marks() {
     // The flag is set only by the agent's start inside a checked System mode unit.

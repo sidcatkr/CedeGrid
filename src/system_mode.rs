@@ -1007,9 +1007,34 @@ pub fn unit_config_dir(
     base.is_absolute().then(|| base.join("cedegrid"))
 }
 
+/// Which agent a System mode unit runs (003 Q1): the cluster agent where the user configured
+/// one, else this account's local agent, which serves `cedegrid run`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UnitAgent {
+    Cluster {
+        node: std::path::PathBuf,
+        deployment: std::path::PathBuf,
+    },
+    Local {
+        node: std::path::PathBuf,
+    },
+}
+
+/// The unit's agent for the user's configuration directory, or none without one.
+pub fn unit_agent(dir: Option<&std::path::Path>) -> Option<UnitAgent> {
+    let dir = dir?;
+    let (node, deployment) = (dir.join("cedegrid.toml"), dir.join("deployment.toml"));
+    Some(if node.is_file() && deployment.is_file() {
+        UnitAgent::Cluster { node, deployment }
+    } else {
+        UnitAgent::Local { node }
+    })
+}
+
 /// The ordinary unit's process (T022): lays out the unit, then runs the user's agent with the
-/// user's own configuration, its jobs in the unit's jobs cgroup. Without a configuration it holds
-/// the unit and says so once.
+/// user's own configuration, its jobs in the unit's jobs cgroup: the cluster agent where the user
+/// configured one, else the local agent that serves `cedegrid run` (003 Q1). Without a home it
+/// holds the unit and says so once.
 #[cfg(target_os = "linux")]
 pub fn run_system_agent() -> anyhow::Result<()> {
     use std::io::Write;
@@ -1019,28 +1044,35 @@ pub fn run_system_agent() -> anyhow::Result<()> {
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
     );
-    let files = dir.map(|dir| (dir.join("cedegrid.toml"), dir.join("deployment.toml")));
-    match files {
-        Some((node, deployment)) if node.is_file() && deployment.is_file() => {
-            let error = std::process::Command::new(std::env::current_exe()?)
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    match unit_agent(dir.as_deref()) {
+        Some(UnitAgent::Cluster { node, deployment }) => {
+            command
                 .arg("--config")
                 .arg(&node)
                 .arg("agent")
                 .arg("--deployment")
-                .arg(&deployment)
-                .exec();
-            Err(anyhow::Error::new(error).context("cannot start the agent in the System mode unit"))
+                .arg(&deployment);
         }
-        _ => {
+        // The local agent takes every default when the file does not exist.
+        Some(UnitAgent::Local { node }) => {
+            command
+                .arg("--config")
+                .arg(&node)
+                .args(["agent", "--local"]);
+        }
+        None => {
             let _ = writeln!(
                 std::io::stderr().lock(),
-                "cedegrid: no agent configuration in ~/.config/cedegrid (cedegrid.toml and deployment.toml); the unit holds its cgroups"
+                "cedegrid: no home directory for the agent's configuration; the unit holds its cgroups"
             );
             loop {
                 std::thread::park();
             }
         }
     }
+    let error = command.exec();
+    Err(anyhow::Error::new(error).context("cannot start the agent in the System mode unit"))
 }
 
 /// The jobs' delegated root when this process is the agent in a System mode unit, checked as

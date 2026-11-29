@@ -601,6 +601,23 @@ pub fn socket_path() -> Result<PathBuf> {
     Ok(base.join("cedegrid").join("agent.sock"))
 }
 
+/// Where `run` looks for this user's agent: the socket this process would bind first, then the
+/// home state one, which an agent without a runtime directory binds, as the System mode unit's
+/// agent does (003 Q1).
+pub fn socket_candidates() -> Result<Vec<PathBuf>> {
+    let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
+        .join(".local")
+        .join("state")
+        .join("cedegrid")
+        .join("agent.sock");
+    let first = socket_path()?;
+    Ok(if first == home {
+        vec![first]
+    } else {
+        vec![first, home]
+    })
+}
+
 /// Makes the socket's directory, mode 0700 and owned by this user, or refuses: the directory
 /// keeps other users out, beside the peer check on each connection.
 #[cfg(unix)]
@@ -725,7 +742,14 @@ fn refusal(code: &str, message: String) -> serde_json::Value {
 pub fn answer(local: &LocalCoordinator, request: LocalRequest) -> serde_json::Value {
     match request {
         LocalRequest::Run { task, env } => match local.submit_run(*task, env) {
-            Ok(run_id) => serde_json::json!({ "run_id": run_id }),
+            Ok(run_id) => {
+                let level = local.level();
+                serde_json::json!({
+                    "run_id": run_id,
+                    "control_level": level.level,
+                    "control_reason": level.reason,
+                })
+            }
             Err(error) => refusal("ERR_CEDEGRID_RUN_REFUSED", format!("{error:#}")),
         },
         LocalRequest::Ps => match local.detailed_runs() {
