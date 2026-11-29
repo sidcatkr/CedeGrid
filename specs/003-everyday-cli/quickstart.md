@@ -61,7 +61,7 @@ host; the rest run in CI.
 3. Native: the "Pinned contender" and "Thread-ID calls" gates in `native-gates.md`.
 
 ## 10. Root refusal (FR-082, SC-011)
-1. `cargo test --locked --test cli -- root_refusal`, then on a CI runner with passwordless
+1. `cargo test --locked --test root_refusal`, then on a CI runner with passwordless
    `sudo`: `sudo -n target/debug/cedegrid <command>` for every subcommand.
 2. Expect: one line on stderr saying to run the command as the user without `sudo`, exit 3, and
    with `--json` the error object with `ERR_CEDEGRID_ROOT`. Nothing starts.

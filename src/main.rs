@@ -314,13 +314,17 @@ fn emit(value: &impl Serialize) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    // One effective UID read, before the hidden dispatch: the call starts no thread, and the
+    // hidden commands refuse too, so no user code runs as root (003 FR-082, research R18).
     #[cfg(unix)]
-    if let Some(line) = cedegrid::system_mode::root_refusal(
+    if let Some(line) = cedegrid::system_mode::root_refusal_line(
         // SAFETY: geteuid has no preconditions and cannot fail.
         unsafe { libc::geteuid() },
-        std::env::args_os().nth(1).as_deref(),
+        &std::env::args_os().skip(1).collect::<Vec<_>>(),
     ) {
-        anyhow::bail!(line);
+        // The refusal stands even when stderr cannot take the line.
+        let _ = writeln!(io::stderr(), "{line}");
+        std::process::exit(cedegrid::system_mode::ROOT_REFUSAL_EXIT);
     }
     #[cfg(windows)]
     ensure!(

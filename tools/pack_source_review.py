@@ -213,6 +213,7 @@ ALLOWLIST = (
     'tests/pagination.rs',
     'tests/policy.rs',
     'tests/replay_state.rs',
+    'tests/root_refusal.rs',
     'tests/state.rs',
     'tests/storage_qualification.rs',
     'tests/supervision.rs',
