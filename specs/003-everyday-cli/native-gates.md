@@ -129,3 +129,108 @@ release files built from `f181efc` with `45119ad`'s strip fix, served on loopbac
 | 4. First run | the run started this `HOME`'s local agent (Tracked: no user service manager under `env -i`), ended `completed` with exit 0, and the work wrote `first run`; the agent was stopped afterwards | pass |
 
 SC-012 is met.
+
+## Overhead (G5, SC-003, SC-005, T070)
+
+A CPU benchmark and a GPU benchmark, each run bare and under `cedegrid run` five times, the two
+arms alternating within each round (bare first in odd rounds) so drift cancels, with no
+contention and a fresh `HOME` for the runs. The CPU benchmark is four processes doing a fixed
+hash unit (`hashlib.pbkdf2_hmac('sha256', ..., 1500)`) for 30 s, counting units. The GPU
+benchmark is `tools/pressure_probe.py --mode gpu --seconds 30 --cpu 2` on one device by UUID.
+Under `run`, the probe runs with `CEDEGRID_CONTEXT` unset, so both arms time the same program,
+and keeps its output under the run's `HOME`.
+
+```sh
+cedegrid run --cpu-millicores 4000 -- python3 cpu_bench.py 4 30 OUT.json
+cedegrid run --cpu-millicores 1000 --gpu-vram-mib "$GPU_UUID=1024" -- \
+  sh -c 'cd tools && exec env -u CEDEGRID_CONTEXT python pressure_probe.py --mode gpu --seconds 30 --cpu 2 --output OUT'
+```
+
+Pass (SC-003): the median rate under `run` is within 2% of the bare median for each benchmark.
+SC-005 (Tracked against Full on the same benchmark) runs the `run` arm again with
+`CEDEGRID_TEST_FORCE_TRACKED=1`.
+
+### Evidence
+
+2026-11-29, the Linux x86_64 test host (i5-13500, RTX 2070, kernel 7.0, on its NVMe SSD), at
+`64a8aa5`; the runs reported the Full level:
+
+| Benchmark | Bare median | `run` median | Ratio | Verdict |
+|---|---|---|---|---|
+| CPU, units/s | 23,579 | 23,608 | 1.0012 | pass |
+| GPU, units/s | 3,117 | 3,103 | 0.9957 | pass |
+
+SC-003 is met. SC-005 is not yet measured.
+
+## Descendants (G4, T054)
+
+One Tracked run (`CEDEGRID_TEST_FORCE_TRACKED=1`) whose command starts two forked children
+(`sleep 301 & sleep 301 &`), a daemonized one (`setsid sh -c 'sleep 302 &' &`), a setgid
+program that stays up (`crontab -e` with an editor that sleeps, so nothing is installed), and
+work through the user's service manager (`systemd-run --user sleep 303`). After 15 s,
+`cedegrid stop` the run.
+
+Pass: the forked and daemonized children are gone after the stop; the setgid program, whose
+group IDs differ from the run's, and its editor are untouched; the service manager's work is
+untouched; the account's crontab is unchanged.
+
+### Evidence
+
+2026-11-29, the same host, at `64a8aa5`: before the stop, 2 forked, 1 daemonized, 1 outside
+and the setgid program (Gid `1000 997 997 997` against the run's 1000); after it, 0 forked, 0
+daemonized, the outside work and the setgid program with its editor still running, the crontab
+unchanged. Pass.
+
+## Scan cost with 10,000 threads (G8, SC-009, T071)
+
+The local agent logs each loop stage's thread CPU every minute (`loop_cost` in its log). With a
+light run keeping the agent up, four records are taken as the baseline, then four while another
+account holds 10,000 idle threads in one process; the first record of each phase is left out.
+
+Pass (SC-009): the evidence scan's share of one core rises by less than 5% with the threads.
+
+### Evidence
+
+2026-11-29, the same host:
+
+| Build | Process sampling, baseline | With 10,000 threads | Rise |
+|---|---|---|---|
+| `64a8aa5` | 0.9% | 8.3% | +7.4% |
+| `8d15814` (threads left out of the process list) | 0.9% | 8.4% | +7.5% |
+| `8d15814`, `max_threads_per_interval = 1024` | 0.9% | 8.3% | +7.4% |
+
+Fail. The bound did not matter because the run-queue scan bounded the processes it visited, not
+the threads within one: the 10,000 threads sat in one process and were all read every 500 ms.
+`44bfbe8` bounds threads within a process too; the gate runs again on that build.
+
+## Pinned contender (T083, T084)
+
+At the Tracked level, own work in Yield First (`cedegrid run --mode yield_first
+--cpu-millicores 1000 -- <20 CPU-bound processes>`), then another account's contender started
+with `taskset -c 2,3` (two processes on CPUs 2 and 3) for 90 s. Each second, `cedegrid ps
+--json` (the grant) and every own thread's `Cpus_allowed_list` are recorded, with a bystander
+process of the same account outside the run, and the contender's rate is compared with its rate
+alone.
+
+Pass (FR-056, SC-006): the contender reaches its demand after own work moves off its cores and
+is never recorded as satisfied while it waits; no affinity change reaches a thread outside the
+run (the bystander's mask stays the same).
+
+### Evidence
+
+2026-11-29, the same host, at `64a8aa5`, with the run asking 20,000 millicores:
+
+- The grant stayed 20 of 20 CPUs throughout, and no own thread's mask changed. The node's
+  default mode is Performance, and the grant took its share from the node's mode instead of
+  the run's Yield First: a breach of Principle II's "modes are per job". `c1b0b64` grants a
+  lever run by its own mode's target, and `19b19f3` does the same for whole-task holds and GPU
+  compute. The run's guaranteed 20,000-millicore request also kept every core; the gate now
+  asks 1,000.
+- The contender still got its demand in CPU time (2,016 of 2,000 millicores), because the
+  kernel moved own threads off its CPUs, and it was never recorded as satisfied. Its rate was
+  0.60 to 0.74 of its rate alone: CPUs 2 and 3 are the two threads of one P-core, which runs
+  alone at its 4.8 GHz single-core clock and slower with every core busy. The contended-CPU
+  placement gate (T105) compares against a fixed `taskset` allocation for that reason.
+- The bystander's mask was unchanged.
+
+The gate runs again on the builds with these fixes.

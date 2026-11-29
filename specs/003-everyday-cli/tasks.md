@@ -213,7 +213,7 @@ Native gates and docs:
 - [ ] T051 [US6] Gate G1: Full and forced Tracked side by side on the same host; record the evidence in specs/003-everyday-cli/native-gates.md. Pass: Tracked gives CPU back within one monitor interval of Full and gives back at least 90% of Full's amount (SC-004), and the worker gate stays under the launch barrier with Full's transient scope.
 - [ ] T052 [US6] Gate G2: a same-cgroup contender, started from the run's own session with Tracked forced (no host change). Pass criteria as T051 (SC-004).
 - [ ] T053 [US6] Gate G3: a cross-cgroup contender under a second account. Creating an account is a host change that needs the user's approval. Pass criteria as T051 (SC-004).
-- [ ] T054 [US6] Gate G4: descendants (fork, daemonize, setuid program, work outside the tree).
+- [X] T054 [US6] Gate G4: descendants (fork, daemonize, setuid program, work outside the tree).
 - [ ] T055 [US6] Gates G6 and G7: measure both thread-pool launch strategies and set the default; measure GPU utilization under CPU contention with and without SCHED_IDLE before changing the GPU default.
 - [ ] T056 [US6] Update docs/guarantees.md with the generic description:
   - Full and Tracked; Tracked is not containment;
@@ -282,7 +282,9 @@ Native gates and docs:
 ## Phase 10: Polish and cross-cutting
 
 - [ ] T070 Gate G5: overhead, median of five bare and five `run` passes for CPU and GPU benchmarks (SC-003), and Tracked against Full (SC-005).
+  - *In part (001 thread, 2026-11-29):* SC-003 passes at `64a8aa5` (CPU 1.0012, GPU 0.9957 of bare); SC-005, Tracked against Full, is still to run.
 - [ ] T071 Gate G8: the evidence scan cost with 10,000 threads (SC-009).
+  - *In part (001 thread, 2026-11-29):* failed at +7.4% of a core; the cause, a scan that read every thread of each process it visited, is fixed in `44bfbe8`; to run again.
 - [ ] T072 [P] Add every new file to the ALLOWLIST in tools/pack_source_review.py, update the CLAUDE.md layout map and docs/validation.md rows, and run the export check.
 - [ ] T073 Full verification: fmt, clippy, the 1.88 check, the serial suite, Python, npm and the Docker Linux check.
 
