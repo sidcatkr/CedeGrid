@@ -254,6 +254,7 @@ impl LocalCoordinator {
         snapshot: &crate::model::Snapshot,
         allocations: &[crate::model::Allocation],
         decision: &crate::model::Decision,
+        flags: &BTreeMap<String, Vec<serde_json::Value>>,
     ) {
         use serde_json::json;
         let host = json!({
@@ -297,7 +298,7 @@ impl LocalCoordinator {
                     "usage_unknown": allocation.usage_unknown,
                     "steps": steps,
                     "granted_cores": decision.granted_cores.get(&allocation.id),
-                    "flags": [],
+                    "flags": flags.get(&allocation.id).cloned().unwrap_or_default(),
                 });
                 let serde_json::Value::Object(detail) = detail else {
                     unreachable!("json! of an object")

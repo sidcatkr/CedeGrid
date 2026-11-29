@@ -296,6 +296,8 @@ fn reattach_supervisor(config: &Config, record: &ExecutionRecord) -> Result<Chil
         family: None,
         core_lever: None,
         lever_checked: false,
+        own_mask_threads: BTreeSet::new(),
+        misdirected_threads: BTreeSet::new(),
     };
     send(&mut slot, &Control::Query)?;
     let deadline = Instant::now() + Duration::from_secs(2);

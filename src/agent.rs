@@ -186,6 +186,13 @@ enum Event {
         #[serde(default)]
         detail: String,
     },
+    /// Threads on a mask the run set itself, and possibly misdirected threads (003 FR-043).
+    Cores {
+        #[serde(default)]
+        own: Vec<u32>,
+        #[serde(default)]
+        misdirected: Vec<u32>,
+    },
 }
 /// One line from the agent. A line that does not parse is reported and ignored;
 /// only EOF or a read error is agent loss (supervisor-control contract).
@@ -772,6 +779,9 @@ struct ChildSlot {
     /// (003 FR-043), and whether the agent has looked for them yet.
     core_lever: Option<crate::model::CoreLever>,
     lever_checked: bool,
+    /// Threads the lever left on the run's own mask, and possibly misdirected ones (T082).
+    own_mask_threads: BTreeSet<u32>,
+    misdirected_threads: BTreeSet<u32>,
 }
 
 /// What the slot pass last read from the journal for a slot, at which change key; while the
@@ -2756,6 +2766,8 @@ mod drain_tests {
             family: None,
             core_lever: None,
             lever_checked: false,
+            own_mask_threads: BTreeSet::new(),
+            misdirected_threads: BTreeSet::new(),
         }
     }
 

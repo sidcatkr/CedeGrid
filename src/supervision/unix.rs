@@ -1141,6 +1141,13 @@ fn apply_runtime_commands(
                 if new || change.worth_reporting() {
                     report("cores_held", &request.assignment_id, change.describe(&cpus));
                 }
+                // The agent shows these on the run (`ps` flags, T082); each comes once.
+                if !change.own.is_empty() || !change.unverified.is_empty() {
+                    let _ = control.report(SupervisorReport::Cores {
+                        own: change.own.clone(),
+                        misdirected: change.unverified.clone(),
+                    });
+                }
                 // The worker learns its grant through the target file (worker-events.md).
                 if let Err(error) = targets.publish_granted(cpus.clone(), directories) {
                     report(

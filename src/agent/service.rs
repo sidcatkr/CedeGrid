@@ -881,6 +881,31 @@ impl AgentLoop<'_> {
                     }) => slot.note_readiness(hint_ready, observes_drain),
                     // Each OOM preference change is evidence: task, from, to, cause, own
                     // RAM and its fair share (FR-023).
+                    Ok(Event::Cores { own, misdirected }) => {
+                        // Recorded once in the run log, and shown on the run (T082).
+                        for (kind, threads, known) in [
+                            ("own_affinity", &own, &mut slot.own_mask_threads),
+                            (
+                                "possibly_misdirected",
+                                &misdirected,
+                                &mut slot.misdirected_threads,
+                            ),
+                        ] {
+                            let new: Vec<u32> = threads
+                                .iter()
+                                .copied()
+                                .filter(|tid| known.insert(*tid))
+                                .collect();
+                            if !new.is_empty() {
+                                emit(&serde_json::json!({
+                                    "event": kind,
+                                    "task_id": slot.assignment.request.task_id,
+                                    "assignment_id": slot.assignment.request.assignment_id,
+                                    "thread_ids": new,
+                                }))?;
+                            }
+                        }
+                    }
                     Ok(Event::Oom {
                         preferred,
                         changes,
@@ -1697,6 +1722,26 @@ impl AgentLoop<'_> {
         self.cost.charge("decision", mark);
         self.note_ram_views(&snapshot, &allocations, &decision);
         Ok((snapshot, allocations, decision))
+    }
+
+    /// Each run's flags for `ps` and `top`, by assignment ID: the threads the affinity lever
+    /// left on the run's own mask and the possibly misdirected ones (T082).
+    fn run_flags(&self) -> BTreeMap<String, Vec<serde_json::Value>> {
+        self.slots
+            .iter()
+            .map(|(id, slot)| {
+                let mut flags = Vec::new();
+                for (kind, threads) in [
+                    ("own_affinity", &slot.own_mask_threads),
+                    ("possibly_misdirected", &slot.misdirected_threads),
+                ] {
+                    if !threads.is_empty() {
+                        flags.push(serde_json::json!({"kind": kind, "thread_ids": threads}));
+                    }
+                }
+                (id.clone(), flags)
+            })
+            .collect()
     }
 
     /// Looks once for the core lever of each run that asked for one (003 FR-043). Only a local
@@ -3316,7 +3361,7 @@ pub async fn run(
             state.share_observation(&snapshot);
             state.actuate(&mut decision, &allocations)?;
             if let Transport::Local(local) = &state.client.transport {
-                local.record_interval(&snapshot, &allocations, &decision);
+                local.record_interval(&snapshot, &allocations, &decision, &state.run_flags());
             }
             // This interval acted on its sample: renewals may go on (FR-079).
             state.acted_sample_at = state.sampled_at;

@@ -527,6 +527,8 @@ pub(super) async fn start_assignment(
         family: None,
         core_lever: None,
         lever_checked: false,
+        own_mask_threads: BTreeSet::new(),
+        misdirected_threads: BTreeSet::new(),
     })
 }
 

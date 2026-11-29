@@ -195,6 +195,9 @@ impl SupervisorControl for PipeControl {
                 changes,
                 detail,
             },
+            supervision::SupervisorReport::Cores { own, misdirected } => {
+                Event::Cores { own, misdirected }
+            }
         };
         self.send_event(&event)
     }

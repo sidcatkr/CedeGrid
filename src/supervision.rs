@@ -597,6 +597,14 @@ pub enum SupervisorReport {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         detail: String,
     },
+    /// Threads the affinity lever newly found on a mask the run set itself, and threads whose
+    /// identity failed a check around the call: possibly misdirected (003 FR-043).
+    Cores {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        own: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        misdirected: Vec<u32>,
+    },
 }
 
 /// One family member's `oom_score_adj` change.
