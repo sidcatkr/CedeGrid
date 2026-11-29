@@ -39,6 +39,10 @@ const UNKNOWN: &str = "unknown";
 pub struct Snapshot {
     #[serde(deserialize_with = "lenient")]
     pub observed_at_unix_ms: Option<u64>,
+    /// The agent's monitor interval, which sets how often `--follow` asks again.
+    #[serde(deserialize_with = "lenient")]
+    pub interval_ms: Option<u64>,
+    /// The agent's level, which every one of its runs shares.
     #[serde(deserialize_with = "lenient")]
     pub control_level: Option<String>,
     #[serde(deserialize_with = "lenient")]
@@ -91,9 +95,6 @@ pub struct Run {
     pub exit_code: Option<i32>,
     #[serde(deserialize_with = "lenient")]
     pub signal: Option<i32>,
-    /// The run's own level; the agent's level stands in when the run names none.
-    #[serde(deserialize_with = "lenient")]
-    pub control_level: Option<String>,
     /// Resource kind to mode; present only while the run is not over.
     #[serde(deserialize_with = "lenient")]
     pub modes: BTreeMap<String, String>,
@@ -106,7 +107,7 @@ pub struct Run {
     pub steps: Vec<Step>,
     #[serde(deserialize_with = "lenient")]
     pub granted_cores: Option<Vec<u32>>,
-    /// Flags as the agent sends them: names, or objects with a kind and details.
+    /// Flags as the agent sends them: objects with a `kind` and its details.
     #[serde(deserialize_with = "lenient_list")]
     pub flags: Vec<Value>,
 }
@@ -264,17 +265,18 @@ pub fn view(snapshot: &Snapshot, now_ms: u64) -> Vec<(Tone, String)> {
     if snapshot.runs.is_empty() {
         lines.push((Tone::Plain, "no runs".to_owned()));
     } else {
+        // RUN, STATE, CPU and STEP come first, so an 80-column terminal still shows them.
         let mut rows = vec![(
             Tone::Title,
             [
-                "RUN", "STATE", "LEVEL", "MODES", "CPU", "RAM", "GPU MEM", "CORES", "RESOURCE",
-                "STEP", "REASON",
+                "RUN", "STATE", "CPU", "RAM", "GPU MEM", "STEP", "RESOURCE", "REASON", "CORES",
+                "MODES",
             ]
             .map(str::to_owned)
             .to_vec(),
         )];
         for run in &snapshot.runs {
-            rows.extend(run_rows(run, snapshot.control_level.as_deref()));
+            rows.extend(run_rows(run));
         }
         lines.extend(table(rows, ""));
     }
@@ -289,7 +291,7 @@ pub fn view(snapshot: &Snapshot, now_ms: u64) -> Vec<(Tone, String)> {
     let reference = snapshot.observed_at_unix_ms.unwrap_or(now_ms);
     let mut flags = Vec::new();
     for run in &snapshot.runs {
-        let id = run.run_id.clone().unwrap_or_else(|| UNKNOWN.to_owned());
+        let id = run_id(run);
         for flag in run.flags.iter().filter(|flag| !flag.is_null()) {
             flags.push((Tone::Caution, vec![id.clone(), flag_text(flag, reference)]));
         }
@@ -329,6 +331,17 @@ pub fn plain(snapshot: &Snapshot, now_ms: u64) -> String {
     text
 }
 
+/// How long `--follow` waits between requests: the agent's monitor interval, else 1 s. The floor
+/// keeps a bad value from turning the viewer into a busy loop.
+pub fn refresh_interval(snapshot: &Snapshot) -> std::time::Duration {
+    let ms = snapshot
+        .interval_ms
+        .filter(|ms| *ms > 0)
+        .unwrap_or(1000)
+        .max(100);
+    std::time::Duration::from_millis(ms)
+}
+
 /// Draws the live view: the snapshot's lines, then the keys that quit on the last row.
 pub fn draw(frame: &mut Frame, snapshot: &Snapshot, now_ms: u64, palette: Palette) {
     let area = frame.area();
@@ -354,8 +367,18 @@ pub fn draw(frame: &mut Frame, snapshot: &Snapshot, now_ms: u64, palette: Palett
     }
 }
 
+/// A run's ID as `ps` shows it: `run-` and the first 8 hex characters, which `logs` and
+/// `stop` accept as a unique prefix. Other IDs show whole.
+fn run_id(run: &Run) -> String {
+    match run.run_id.as_deref() {
+        None => UNKNOWN.to_owned(),
+        Some(id) if id.starts_with("run-") => id.chars().take(12).collect(),
+        Some(id) => id.to_owned(),
+    }
+}
+
 /// A run's row, then one row for each further step.
-fn run_rows(run: &Run, agent_level: Option<&str>) -> Vec<(Tone, Vec<String>)> {
+fn run_rows(run: &Run) -> Vec<(Tone, Vec<String>)> {
     let mut state = run
         .state
         .as_deref()
@@ -393,42 +416,41 @@ fn run_rows(run: &Run, agent_level: Option<&str>) -> Vec<(Tone, Vec<String>)> {
         Some(list) if list.is_empty() => "none".to_owned(),
         Some(list) => core_ranges(list),
     };
-    let first = vec![
-        run.run_id.clone().unwrap_or_else(|| UNKNOWN.to_owned()),
-        state,
-        level_short(run.control_level.as_deref().or(agent_level)),
-        modes_text(&run.modes),
-        cpu,
-        ram,
-        gpu,
-        granted,
-    ];
     let steps: Vec<[String; 3]> = if run.steps.is_empty() {
-        vec![["-".to_owned(), "none".to_owned(), "-".to_owned()]]
+        vec![["none".to_owned(), "-".to_owned(), "-".to_owned()]]
     } else {
         run.steps
             .iter()
             .map(|step| {
                 [
+                    step_text(step),
                     step.resource
                         .as_deref()
                         .map_or_else(|| UNKNOWN.to_owned(), resource_name),
-                    step_text(step),
                     step.code.clone().unwrap_or_else(|| "-".to_owned()),
                 ]
             })
             .collect()
     };
+    let head = [run_id(run), state, cpu, ram, gpu];
+    let tail = [granted, modes_text(&run.modes)];
     steps
         .into_iter()
         .enumerate()
         .map(|(index, step)| {
-            let mut row = if index == 0 {
-                first.clone()
+            // Further steps leave the run's own cells empty.
+            let row = if index == 0 {
+                head.iter()
+                    .cloned()
+                    .chain(step)
+                    .chain(tail.iter().cloned())
+                    .collect()
             } else {
-                vec![String::new(); first.len()]
+                vec![String::new(); head.len()]
+                    .into_iter()
+                    .chain(step)
+                    .collect()
             };
-            row.extend(step);
             (tone, row)
         })
         .collect()
@@ -508,20 +530,13 @@ fn words(name: &str) -> String {
     name.replace('_', " ")
 }
 
-fn level_short(level: Option<&str>) -> String {
+fn level_name(level: Option<&str>) -> String {
     match level {
         Some("full") => "Full".to_owned(),
         Some("tracked") => "Tracked".to_owned(),
-        Some("system") => "System".to_owned(),
+        Some("system") => "System mode".to_owned(),
         Some(other) => words(other),
         None => UNKNOWN.to_owned(),
-    }
-}
-
-fn level_name(level: Option<&str>) -> String {
-    match level {
-        Some("system") => "System mode".to_owned(),
-        other => level_short(other),
     }
 }
 
@@ -671,10 +686,66 @@ fn flag_kind(kind: &str) -> String {
     }
 }
 
-/// A flag as one readable phrase. A flag is a name, an object with a `kind` (or `name`, `flag`,
-/// `type`) and details, or an object with one key, the kind, holding the details. A duration
-/// reads after the kind ("starved for 4 min 10 s"); other details follow a colon.
+/// A flag as one readable phrase. The agent's kinds read as their own phrases; any other kind
+/// reads through `generic_flag`, so a new kind still shows.
 fn flag_text(flag: &Value, reference_ms: u64) -> String {
+    match flag.get("kind").and_then(Value::as_str) {
+        Some("starved") => match flag.get("since_unix_ms").and_then(Value::as_u64) {
+            Some(since) if since <= reference_ms => {
+                format!("starved for {}", duration(reference_ms - since))
+            }
+            _ => "starved".to_owned(),
+        },
+        Some("own_affinity") => with_threads("own affinity change", flag),
+        Some("possibly_misdirected") => with_threads("possibly misdirected affinity change", flag),
+        Some("bottleneck") => {
+            let causes: Vec<String> = flag
+                .get("causes")
+                .and_then(Value::as_array)
+                .map(|causes| causes.iter().map(cause_text).collect())
+                .unwrap_or_default();
+            if causes.is_empty() {
+                "single-core bottleneck".to_owned()
+            } else {
+                format!("single-core bottleneck: {}", causes.join(", "))
+            }
+        }
+        _ => generic_flag(flag, reference_ms),
+    }
+}
+
+/// The phrase and the flag's `thread_ids`.
+fn with_threads(phrase: &str, flag: &Value) -> String {
+    let ids: Vec<String> = flag
+        .get("thread_ids")
+        .and_then(Value::as_array)
+        .map(|ids| ids.iter().map(scalar).collect())
+        .unwrap_or_default();
+    match ids.as_slice() {
+        [] => phrase.to_owned(),
+        [one] => format!("{phrase}: thread {one}"),
+        many => format!("{phrase}: threads {}", many.join(", ")),
+    }
+}
+
+/// A likely cause of a single-core bottleneck, in words.
+fn cause_text(cause: &Value) -> String {
+    match cause.get("cause").and_then(Value::as_str) {
+        Some("thread_variable") => match cause.get("name").and_then(Value::as_str) {
+            Some(name) => format!("{name} limits the thread count"),
+            None => "a thread-count variable limits the thread count".to_owned(),
+        },
+        Some("main_thread") => "the busiest thread is the main thread".to_owned(),
+        Some("one_thread") => "one thread does the work".to_owned(),
+        Some(other) => words(other),
+        None => scalar(cause),
+    }
+}
+
+/// Any other flag: a name, an object with a `kind` (or `name`, `flag`, `type`) and details, or an
+/// object with one key, the kind, holding the details. A duration reads after the kind
+/// ("starved for 4 min 10 s"); other details follow a colon.
+fn generic_flag(flag: &Value, reference_ms: u64) -> String {
     let map = match flag {
         Value::String(name) => return flag_kind(name),
         Value::Object(map) => map,
@@ -857,13 +928,15 @@ mod client {
     use anyhow::{Context, Result, bail, ensure};
     use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
     use std::os::unix::net::UnixStream;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     /// The most one snapshot line may hold.
     const MAX_LINE: u64 = 16 * 1024 * 1024;
-    /// How long the agent has to send its first snapshot; later ones come once per interval.
-    const FIRST_REPLY: Duration = Duration::from_secs(15);
+    /// How long the agent has to answer one request.
+    const REPLY_WITHIN: Duration = Duration::from_secs(15);
+    /// One request, one reply line; the agent then closes the connection.
+    const REQUEST: &[u8] = b"{\"op\":\"top\"}\n";
 
     fn coded(code: &str, message: impl Into<String>) -> anyhow::Error {
         TopError {
@@ -880,18 +953,21 @@ mod client {
             && std::io::stdin().is_terminal()
             && std::io::stdout().is_terminal()
             && cursor_control();
-        let mut feed = Feed::open(&socket, args.follow || interactive)?;
-        let first = feed.next()?.ok_or_else(|| {
-            coded(
-                TOP_ERROR,
-                "the agent closed the connection without a snapshot",
-            )
-        })?;
+        let mut asked = Instant::now();
+        let mut reply = match fetch(&socket)? {
+            Fetched::Reply(reply) => *reply,
+            Fetched::NoAgent => return Err(no_agent()),
+            Fetched::Closed => {
+                return Err(coded(
+                    TOP_ERROR,
+                    "the agent closed the connection without a snapshot",
+                ));
+            }
+        };
         if interactive {
             let color = std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
-            return live(feed, first.snapshot, Palette { color });
+            return live(socket, reply, asked, Palette { color });
         }
-        let mut reply = first;
         let mut separator = "";
         loop {
             let text = if args.json {
@@ -903,12 +979,44 @@ mod client {
                 return Ok(0);
             }
             separator = "\n";
-            reply = feed.next()?.ok_or_else(closed)?;
+            let every = super::refresh_interval(&reply.snapshot);
+            match next(&socket, every, &mut asked)? {
+                Some(next) => reply = next,
+                None => return ended(&reply.snapshot, args.json),
+            }
         }
     }
 
-    fn closed() -> anyhow::Error {
-        coded(TOP_ERROR, "the agent closed the connection")
+    /// The next snapshot, asked for `every` after the last request, or `None` once the agent no
+    /// longer answers.
+    fn next(socket: &Path, every: Duration, asked: &mut Instant) -> Result<Option<Reply>> {
+        std::thread::sleep((*asked + every).saturating_duration_since(Instant::now()));
+        *asked = Instant::now();
+        Ok(match fetch(socket)? {
+            Fetched::Reply(reply) => Some(*reply),
+            Fetched::NoAgent | Fetched::Closed => None,
+        })
+    }
+
+    /// The agent stopped answering. A local agent leaves on its own once it has no runs, so a
+    /// last snapshot without runs ends the viewer normally.
+    fn ended(last: &Snapshot, json: bool) -> Result<i32> {
+        ensure!(
+            last.runs.is_empty(),
+            TopError {
+                code: TOP_ERROR.to_owned(),
+                message: "the agent stopped answering while it still listed runs".to_owned(),
+                raw: None,
+            }
+        );
+        if !json {
+            // Nothing is left to report to when stderr itself is closed.
+            let _ = writeln!(
+                std::io::stderr(),
+                "cedegrid: the agent has exited with no runs left"
+            );
+        }
+        Ok(0)
     }
 
     /// Writes to stdout; false when stdout is closed, which ends the viewer quietly.
@@ -939,111 +1047,93 @@ mod client {
         pub snapshot: Snapshot,
     }
 
-    /// The connection to this account's agent, reading one snapshot per line.
-    pub struct Feed {
-        reader: BufReader<UnixStream>,
-        follow: bool,
-        first: bool,
+    enum Fetched {
+        Reply(Box<Reply>),
+        /// Nothing listens: no socket directory, no socket, or a socket left by an agent that
+        /// ended.
+        NoAgent,
+        /// The agent took the connection and ended it without a reply.
+        Closed,
     }
 
-    impl Feed {
-        /// Connects and asks for snapshots. A viewer never starts an agent, and never talks to
-        /// a socket in a directory other users could reach.
-        pub fn open(socket: &Path, follow: bool) -> Result<Self> {
-            if !private_socket_dir(socket)? {
-                return Err(no_agent());
-            }
-            let mut stream = match UnixStream::connect(socket) {
-                Ok(stream) => stream,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                    ) =>
-                {
-                    return Err(no_agent());
-                }
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!(
-                            "the agent's socket {} could not be opened",
-                            socket.display()
-                        )
-                    });
-                }
-            };
-            stream.set_read_timeout(Some(FIRST_REPLY))?;
-            stream.set_write_timeout(Some(FIRST_REPLY))?;
-            let mut request =
-                serde_json::to_vec(&serde_json::json!({"op": "top", "follow": follow}))?;
-            request.push(b'\n');
-            stream
-                .write_all(&request)
-                .context("the request could not be sent to the agent")?;
-            Ok(Self {
-                reader: BufReader::new(stream),
-                follow,
-                first: true,
-            })
+    /// One request on its own connection, and the agent's one reply line. A viewer never starts
+    /// an agent, and never talks to a socket in a directory other users could reach.
+    fn fetch(socket: &Path) -> Result<Fetched> {
+        use std::io::ErrorKind;
+        if !private_socket_dir(socket)? {
+            return Ok(Fetched::NoAgent);
         }
-
-        /// The connection's other handle, to end it from another thread.
-        fn handle(&self) -> Result<UnixStream> {
-            Ok(self.reader.get_ref().try_clone()?)
-        }
-
-        /// The next snapshot, or `None` once the agent closes the connection.
-        pub fn next(&mut self) -> Result<Option<Reply>> {
-            let mut line = Vec::new();
-            let read = match (&mut self.reader)
-                .take(MAX_LINE)
-                .read_until(b'\n', &mut line)
+        let mut stream = match UnixStream::connect(socket) {
+            Ok(stream) => stream,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                ) =>
             {
-                Ok(read) => read,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    bail!(
-                        "the agent did not answer within {} s",
-                        FIRST_REPLY.as_secs()
+                return Ok(Fetched::NoAgent);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "the agent's socket {} could not be opened",
+                        socket.display()
                     )
-                }
-                Err(error) => return Err(error).context("the agent's reply could not be read"),
-            };
-            if read == 0 {
-                return Ok(None);
+                });
             }
-            ensure!(
-                line.ends_with(b"\n") || (line.len() as u64) < MAX_LINE,
-                "a snapshot from the agent is over 16 MiB"
-            );
-            if self.first && self.follow {
-                // Later snapshots come once per monitor interval, however long it is.
-                self.reader.get_ref().set_read_timeout(None)?;
-            }
-            self.first = false;
-            let line = String::from_utf8(line).context("the agent's reply is not UTF-8")?;
-            let line = line.trim_end().to_owned();
-            let value: serde_json::Value =
-                serde_json::from_str(&line).context("the agent's reply is not JSON")?;
-            ensure!(value.is_object(), "the agent's reply is not a JSON object");
-            if let Some(error) = value.get("error") {
-                return Err(TopError {
-                    code: error["code"].as_str().unwrap_or(TOP_ERROR).to_owned(),
-                    message: error["message"]
-                        .as_str()
-                        .unwrap_or("the agent refused the request")
-                        .to_owned(),
-                    raw: Some(line),
-                }
-                .into());
-            }
-            let snapshot = serde_json::from_value(value).context("the agent's snapshot")?;
-            Ok(Some(Reply { line, snapshot }))
+        };
+        stream.set_read_timeout(Some(REPLY_WITHIN))?;
+        stream.set_write_timeout(Some(REPLY_WITHIN))?;
+        // An agent that ends while answering is gone, as one that does not listen.
+        let gone = |error: &std::io::Error| {
+            matches!(
+                error.kind(),
+                ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+            )
+        };
+        match stream.write_all(REQUEST) {
+            Ok(()) => {}
+            Err(error) if gone(&error) => return Ok(Fetched::Closed),
+            Err(error) => return Err(error).context("the request could not be sent to the agent"),
         }
+        let mut line = Vec::new();
+        match BufReader::new(stream)
+            .take(MAX_LINE)
+            .read_until(b'\n', &mut line)
+        {
+            Ok(0) => return Ok(Fetched::Closed),
+            Ok(_) => {}
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                bail!(
+                    "the agent did not answer within {} s",
+                    REPLY_WITHIN.as_secs()
+                )
+            }
+            Err(error) if gone(&error) => return Ok(Fetched::Closed),
+            Err(error) => return Err(error).context("the agent's reply could not be read"),
+        }
+        ensure!(
+            line.ends_with(b"\n") || (line.len() as u64) < MAX_LINE,
+            "a snapshot from the agent is over 16 MiB"
+        );
+        let line = String::from_utf8(line).context("the agent's reply is not UTF-8")?;
+        let line = line.trim_end().to_owned();
+        let value: serde_json::Value =
+            serde_json::from_str(&line).context("the agent's reply is not JSON")?;
+        ensure!(value.is_object(), "the agent's reply is not a JSON object");
+        if let Some(error) = value.get("error") {
+            return Err(TopError {
+                code: error["code"].as_str().unwrap_or(TOP_ERROR).to_owned(),
+                message: error["message"]
+                    .as_str()
+                    .unwrap_or("the agent refused the request")
+                    .to_owned(),
+                raw: Some(line),
+            }
+            .into());
+        }
+        let snapshot = serde_json::from_value(value).context("the agent's snapshot")?;
+        Ok(Fetched::Reply(Box::new(Reply { line, snapshot })))
     }
 
     fn no_agent() -> anyhow::Error {
@@ -1090,33 +1180,36 @@ mod client {
 
     enum Ended {
         Quit,
-        Closed,
+        /// The agent stopped answering after this snapshot.
+        Stopped(Box<Snapshot>),
     }
 
-    /// The live view: redrawn on each snapshot and once a second, so the age stays current,
-    /// until a quit key. The terminal is restored before any error is reported.
-    fn live(feed: Feed, first: Snapshot, palette: Palette) -> Result<i32> {
-        let handle = feed.handle()?;
+    /// The live view: a reader asks once per interval, and the screen is redrawn on each
+    /// snapshot and once a second, so the age stays current, until a quit key. The terminal is
+    /// restored before any error is reported.
+    fn live(socket: PathBuf, first: Reply, asked: Instant, palette: Palette) -> Result<i32> {
         let (sender, receiver) = std::sync::mpsc::channel();
+        let mut every = super::refresh_interval(&first.snapshot);
         std::thread::spawn(move || {
-            let mut feed = feed;
+            let mut asked = asked;
             loop {
-                let next = feed.next();
+                let next = next(&socket, every, &mut asked);
+                if let Ok(Some(reply)) = &next {
+                    every = super::refresh_interval(&reply.snapshot);
+                }
                 let more = matches!(next, Ok(Some(_)));
                 if sender.send(next).is_err() || !more {
                     break;
                 }
             }
         });
-        let ended = {
+        let shown = {
             let _screen = screen::Screen::enter().context("cannot drive the terminal")?;
-            show(&receiver, first, palette)
+            show(&receiver, first.snapshot, palette)
         };
-        // Ends the reader; the agent sees the viewer leave, and its runs are unaffected.
-        let _ = handle.shutdown(std::net::Shutdown::Both);
-        match ended? {
+        match shown? {
             Ended::Quit => Ok(0),
-            Ended::Closed => Err(closed()),
+            Ended::Stopped(last) => ended(&last, false),
         }
     }
 
@@ -1145,7 +1238,9 @@ mod client {
                         snapshot = reply.snapshot;
                         changed = true;
                     }
-                    Ok(Ok(None)) | Err(TryRecvError::Disconnected) => return Ok(Ended::Closed),
+                    Ok(Ok(None)) | Err(TryRecvError::Disconnected) => {
+                        return Ok(Ended::Stopped(Box::new(snapshot)));
+                    }
                     Ok(Err(error)) => return Err(error),
                     Err(TryRecvError::Empty) => break,
                 }
@@ -1319,6 +1414,7 @@ mod tests {
 
     /// 2025-11-29 10:00:00 UTC.
     const OBSERVED: u64 = 1_764_410_400_000;
+    const GPU: &str = "GPU-00000000-1111-2222-3333-444444444444";
 
     fn snapshot(value: serde_json::Value) -> Snapshot {
         serde_json::from_value(value).unwrap()
@@ -1327,6 +1423,7 @@ mod tests {
     fn fixed() -> Snapshot {
         snapshot(serde_json::json!({
             "observed_at_unix_ms": OBSERVED,
+            "interval_ms": 2000,
             "control_level": "tracked",
             "control_reason": "the user's service manager does not delegate the cpu controller",
             "host": {
@@ -1334,43 +1431,49 @@ mod tests {
                 "cpu_busy_millicores": 3250,
                 "ram_total_mib": 64000,
                 "ram_available_mib": 51966,
-                "gpus": [{"uuid": "GPU-0000", "memory_total_mib": 24576,
+                "gpus": [{"uuid": GPU, "memory_total_mib": 24576,
                           "memory_used_mib": 2048, "utilization_percent": 45}]
             },
             "runs": [
                 {
-                    "run_id": "run-0001",
+                    "run_id": "run-1a2b3c4d5e6f708192a3b4c5d6e7f809",
                     "state": "running",
                     "modes": {"cpu": "yield_first", "ram": "yield_first",
                               "gpu_compute": "yield_first", "gpu_memory": "yield_first"},
                     "usage": {"cpu_millicores": 2500, "ram_mib": 1024,
-                              "gpu_memory_mib": {"GPU-0000": 2048}},
+                              "gpu_memory_mib": {GPU: 2048}},
                     "usage_unknown": null,
                     "steps": [
                         {"resource": "cpu", "step": "cap", "code": "external_growth", "target": 1500},
-                        {"resource": "gpu_memory:GPU-0000", "step": "hint",
-                         "code": "yield_step_hint", "target": 1024}
+                        {"resource": format!("gpu_memory:{GPU}"), "step": "hint",
+                         "code": "yield_step_hint", "target": 1024},
+                        {"resource": format!("gpu_compute:{GPU}"), "step": "cap",
+                         "code": "external_growth", "target": 40}
                     ],
                     "granted_cores": [0, 1, 2, 3, 8],
                     "flags": [
                         {"kind": "starved", "since_unix_ms": OBSERVED - 250_000},
-                        {"kind": "below_fair_share", "reason": "the other users' threads get more of the CPU"},
-                        {"bottleneck": {"causes": ["OMP_NUM_THREADS=1"]}},
-                        {"name": "possibly_misdirected", "thread_ids": [4242, 4243]}
+                        {"kind": "bottleneck", "since_interval": 12, "causes": [
+                            {"cause": "thread_variable", "name": "OMP_NUM_THREADS"},
+                            {"cause": "main_thread"},
+                            {"cause": "one_thread"}
+                        ]},
+                        {"kind": "own_affinity", "thread_ids": [4242]},
+                        {"kind": "possibly_misdirected", "thread_ids": [4242, 4243]}
                     ]
                 },
                 {
-                    "run_id": "run-0002",
+                    "run_id": "run-2b3c4d5e6f708192a3b4c5d6e7f8091a",
                     "state": "running",
                     "modes": {"cpu": "performance", "ram": "neutral"},
                     "usage": null,
                     "usage_unknown": "the run's cgroup could not be read",
                     "steps": [],
                     "granted_cores": null,
-                    "flags": ["below_fair_share"]
+                    "flags": [{"kind": "below_fair_share", "reason": "the other users' threads get more of the CPU"}]
                 },
                 {
-                    "run_id": "run-0003",
+                    "run_id": "run-3c4d5e6f708192a3b4c5d6e7f8091a2b",
                     "state": "stopped",
                     "exit_code": 0,
                     "usage": null,
@@ -1386,7 +1489,11 @@ mod tests {
     }
 
     fn drawn(snapshot: &Snapshot, color: bool) -> (String, Buffer) {
-        let mut terminal = Terminal::new(TestBackend::new(200, 40)).unwrap();
+        drawn_at(snapshot, color, 200)
+    }
+
+    fn drawn_at(snapshot: &Snapshot, color: bool, width: u16) -> (String, Buffer) {
+        let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
         terminal
             .draw(|frame| draw(frame, snapshot, OBSERVED + 2_000, Palette { color }))
             .unwrap();
@@ -1433,7 +1540,9 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("GPU            GPU-0000: busy 45%, memory used 2048 of 24576 MiB"),
+            text.contains(&format!(
+                "GPU            {GPU}: busy 45%, memory used 2048 of 24576 MiB"
+            )),
             "{text}"
         );
         assert!(text.contains("q, Esc or Ctrl-C quits"), "{text}");
@@ -1443,13 +1552,20 @@ mod tests {
     fn each_run_has_a_row_with_aligned_columns_and_a_row_per_further_step() {
         let (text, _) = drawn(&fixed(), true);
         let header = row(&text, "RUN");
-        for column in [
-            "STATE", "LEVEL", "MODES", "CPU", "RAM", "GPU MEM", "CORES", "RESOURCE", "STEP",
-            "REASON",
-        ] {
-            assert!(header.contains(column), "{header}");
-        }
-        let first = row(&text, "run-0001");
+        let columns: Vec<&str> = header
+            .split("  ")
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .collect();
+        assert_eq!(
+            columns,
+            [
+                "RUN", "STATE", "CPU", "RAM", "GPU MEM", "STEP", "RESOURCE", "REASON", "CORES",
+                "MODES"
+            ]
+        );
+        // The ID is cut to what `ps` shows.
+        let first = row(&text, "run-1a2b3c4d ");
         let cells: Vec<&str> = first
             .split("  ")
             .map(str::trim)
@@ -1458,32 +1574,56 @@ mod tests {
         assert_eq!(
             cells,
             [
-                "run-0001",
+                "run-1a2b3c4d",
                 "running",
-                "Tracked",
-                "Yield First",
                 "2.50 cores",
                 "1024 MiB",
                 "2048 MiB",
-                "0-3,8",
-                "CPU",
                 "cap to 1.50 cores",
-                "external_growth"
+                "CPU",
+                "external_growth",
+                "0-3,8",
+                "Yield First"
             ]
         );
         // Columns line up under the header.
         assert_eq!(header.find("STATE"), first.find("running"));
         assert_eq!(header.find("REASON"), first.find("external_growth"));
-        // The second step continues under the same run.
+        assert_eq!(header.find("MODES"), first.find("Yield First"));
+        // Further steps continue under the same run; a GPU compute target is a bare number.
         let lines: Vec<&str> = text.lines().collect();
         let at = lines.iter().position(|line| *line == first).unwrap();
         let next = lines[at + 1];
-        assert_eq!(next.find("GPU memory GPU-0000"), header.find("RESOURCE"));
-        assert!(next.contains("hint to 1024 MiB") && next.contains("yield_step_hint"));
-        assert!(next.trim_start().starts_with("GPU memory"), "{next}");
+        assert!(next.starts_with(' '), "{next}");
+        assert_eq!(next.find("hint to 1024 MiB"), header.find("STEP"));
+        assert_eq!(
+            next.find(&format!("GPU memory {GPU}")),
+            header.find("RESOURCE")
+        );
+        assert!(next.ends_with("yield_step_hint"), "{next}");
+        let compute = lines[at + 2];
+        assert_eq!(compute.find("cap to 40 "), header.find("STEP"), "{compute}");
+        assert!(compute.contains(&format!("GPU compute {GPU}")), "{compute}");
+        // No per-run level: the level is the agent's, shown once above.
+        assert!(!header.contains("LEVEL"));
+        assert_eq!(text.matches("Tracked").count(), 1, "{text}");
         // Mixed modes name each resource; an ended run shows its exit code.
-        assert!(row(&text, "run-0002").contains("CPU Performance, RAM Neutral"));
-        assert!(row(&text, "run-0003").contains("stopped (exit 0)"));
+        assert!(row(&text, "run-2b3c4d5e ").contains("CPU Performance, RAM Neutral"));
+        assert!(row(&text, "run-3c4d5e6f ").contains("stopped (exit 0)"));
+    }
+
+    #[test]
+    fn an_80_column_terminal_still_shows_run_state_cpu_and_step() {
+        let (text, _) = drawn_at(&fixed(), true, 80);
+        let header = row(&text, "RUN");
+        for column in ["RUN", "STATE", "CPU", "STEP"] {
+            assert!(header.contains(column), "{column} cut off in {header:?}");
+        }
+        let first = row(&text, "run-1a2b3c4d ");
+        for cell in ["running", "2.50 cores", "cap to"] {
+            assert!(first.contains(cell), "{cell:?} cut off in {first:?}");
+        }
+        assert_eq!(header.find("STEP"), first.find("cap to"));
     }
 
     #[test]
@@ -1509,22 +1649,53 @@ mod tests {
         let (text, _) = drawn(&fixed(), true);
         assert!(text.contains("\nFlags\n"), "{text}");
         for phrase in [
-            "run-0001  starved for 4 min 10 s",
-            "run-0001  below fair share: the other users' threads get more of the CPU",
-            "run-0001  bottleneck: causes OMP_NUM_THREADS=1",
-            "run-0001  possibly misdirected affinity change: threads 4242, 4243",
-            "run-0002  below fair share",
-            "run-0002  usage unknown: the run's cgroup could not be read",
+            "run-1a2b3c4d  starved for 4 min 10 s",
+            "run-1a2b3c4d  single-core bottleneck: OMP_NUM_THREADS limits the thread count, \
+             the busiest thread is the main thread, one thread does the work",
+            "run-1a2b3c4d  own affinity change: thread 4242",
+            "run-1a2b3c4d  possibly misdirected affinity change: threads 4242, 4243",
+            "run-2b3c4d5e  below fair share: the other users' threads get more of the CPU",
+            "run-2b3c4d5e  usage unknown: the run's cgroup could not be read",
         ] {
             assert!(text.contains(phrase), "{phrase:?} missing in:\n{text}");
         }
+        let flag = |value: serde_json::Value| flag_text(&value, OBSERVED);
+        // Known kinds with details missing still read.
+        assert_eq!(flag(serde_json::json!({"kind": "starved"})), "starved");
         assert_eq!(
-            flag_text(&serde_json::json!({"kind": "starved", "for_s": 45}), 0),
-            "starved for 45 s"
+            flag(serde_json::json!({"kind": "starved", "since_unix_ms": OBSERVED + 1})),
+            "starved"
         );
         assert_eq!(
-            flag_text(&serde_json::json!({"type": "new_flag", "level": 3}), 0),
+            flag(serde_json::json!({"kind": "bottleneck"})),
+            "single-core bottleneck"
+        );
+        assert_eq!(
+            flag(
+                serde_json::json!({"kind": "bottleneck", "causes": [{"cause": "thread_variable"}, {"cause": "new_cause"}]})
+            ),
+            "single-core bottleneck: a thread-count variable limits the thread count, new cause"
+        );
+        assert_eq!(
+            flag(serde_json::json!({"kind": "own_affinity", "thread_ids": []})),
+            "own affinity change"
+        );
+        // Any other kind or form reads generically.
+        assert_eq!(
+            flag(serde_json::json!({"kind": "waiting", "for_s": 45})),
+            "waiting for 45 s"
+        );
+        assert_eq!(
+            flag(serde_json::json!({"kind": "new_flag", "level": 3})),
             "new flag: level 3"
+        );
+        assert_eq!(
+            flag(serde_json::json!("below_fair_share")),
+            "below fair share"
+        );
+        assert_eq!(
+            flag(serde_json::json!({"new_flag": {"reason": "why"}})),
+            "new flag: why"
         );
     }
 
@@ -1579,7 +1750,7 @@ mod tests {
         assert!(!line.contains("0.00"), "{line}");
         // A missing usage leaves every usage cell unknown.
         let (text, _) = drawn(&fixed(), true);
-        let line = row(&text, "run-0002");
+        let line = row(&text, "run-2b3c4d5e ");
         assert_eq!(line.matches("unknown").count(), 3, "{line}");
     }
 
@@ -1652,7 +1823,7 @@ mod tests {
         let line = row(&text, "run-0001");
         assert!(line.contains("unknown") && line.contains("cap"), "{line}");
         assert!(text.contains("run-0001  3"), "{text}");
-        assert!(text.contains("run-0001  starved: since earlier"), "{text}");
+        assert!(text.contains("run-0001  starved\n"), "{text}");
     }
 
     #[test]
@@ -1669,6 +1840,16 @@ mod tests {
         assert_eq!(utc(OBSERVED), "2025-11-29 10:00:00 UTC");
         assert_eq!(resource_name("gpu_compute:GPU-1"), "GPU compute GPU-1");
         assert_eq!(observed(Some(OBSERVED + 5), OBSERVED), utc(OBSERVED + 5));
+    }
+
+    #[test]
+    fn follow_asks_again_each_agent_interval() {
+        let every = |value: serde_json::Value| refresh_interval(&snapshot(value)).as_millis();
+        assert_eq!(every(serde_json::json!({"interval_ms": 2000})), 2000);
+        // Missing or zero: one second; too short a value is held to the floor.
+        assert_eq!(every(serde_json::json!({})), 1000);
+        assert_eq!(every(serde_json::json!({"interval_ms": 0})), 1000);
+        assert_eq!(every(serde_json::json!({"interval_ms": 5})), 100);
     }
 
     #[test]
