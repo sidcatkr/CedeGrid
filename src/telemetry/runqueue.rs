@@ -122,6 +122,9 @@ pub(super) struct RunQueue {
     threads: BTreeMap<(u32, u64, u32), Thread>,
     /// Where the next scan starts, as a position in process ID order.
     cursor: usize,
+    /// Where the next read of a process's threads starts, as a position in thread ID order, for
+    /// a process with more threads than one scan reads.
+    thread_cursor: BTreeMap<(u32, u64), usize>,
 }
 
 impl RunQueue {
@@ -130,6 +133,7 @@ impl RunQueue {
             root: root.into(),
             threads: BTreeMap::new(),
             cursor: 0,
+            thread_cursor: BTreeMap::new(),
         }
     }
 
@@ -152,11 +156,16 @@ impl RunQueue {
             .collect();
         self.threads
             .retain(|(pid, start, _), _| live.contains(&(*pid, *start)));
+        self.thread_cursor.retain(|key, _| live.contains(key));
         let mut unreadable: BTreeSet<u32> = BTreeSet::new();
         let count = processes.len();
         let mut read = 0usize;
         let mut visited = 0usize;
         let first = if count == 0 { 0 } else { self.cursor % count };
+        // The bound counts threads, not processes: a process with more threads than a scan
+        // reads is read in turns, from where the last scan stopped, so one process with 10,000
+        // threads costs no more than the bound (003 SC-009).
+        let mut partial = false;
         while visited < count && read < max_threads {
             let (pid, start, uid) = processes[(first + visited) % count];
             visited += 1;
@@ -165,24 +174,31 @@ impl RunQueue {
                 unreadable.insert(uid);
                 continue;
             };
-            let mut listed = BTreeSet::new();
-            for entry in entries.flatten() {
-                let Some(tid) = entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|n| n.parse::<u32>().ok())
-                else {
-                    continue;
-                };
-                listed.insert(tid);
-                let Some(delay_ns) = std::fs::read_to_string(entry.path().join("schedstat"))
+            let mut tids: Vec<u32> = entries
+                .flatten()
+                .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+                .collect();
+            tids.sort_unstable();
+            let listed: BTreeSet<u32> = tids.iter().copied().collect();
+            let from =
+                self.thread_cursor.get(&(pid, start)).copied().unwrap_or(0) % tids.len().max(1);
+            // From the cursor to the end of the list at most; the next scan goes on from there.
+            let take = (tids.len() - from).min(max_threads - read);
+            for tid in &tids[from..from + take] {
+                read += 1;
+                let path = self
+                    .root
+                    .join(pid.to_string())
+                    .join("task")
+                    .join(tid.to_string())
+                    .join("schedstat");
+                let Some(delay_ns) = std::fs::read_to_string(path)
                     .ok()
                     .and_then(|text| text.split_whitespace().nth(1)?.parse::<u64>().ok())
                 else {
                     continue;
                 };
-                read += 1;
-                let key = (pid, start, tid);
+                let key = (pid, start, *tid);
                 let rate = match self.threads.get(&key) {
                     Some(last) if delay_ns >= last.delay_ns && now_ns > last.at_ns => {
                         (delay_ns - last.delay_ns).saturating_mul(1000) / (now_ns - last.at_ns)
@@ -198,9 +214,19 @@ impl RunQueue {
                     },
                 );
             }
+            if from + take < tids.len() {
+                self.thread_cursor.insert((pid, start), from + take);
+                partial = true;
+            } else {
+                self.thread_cursor.remove(&(pid, start));
+            }
             // A thread the process no longer lists has exited.
             self.threads
                 .retain(|(p, s, tid), _| (*p, *s) != (pid, start) || listed.contains(tid));
+        }
+        // A process left part read is where the next scan resumes.
+        if partial {
+            visited -= 1;
         }
         self.cursor = if count == 0 {
             0
@@ -349,6 +375,40 @@ mod tests {
         // Process 40 lists no task directory: its user's wait is unknown.
         let result = queue.sample(&processes, 100, 5_000_000_000);
         assert_eq!(result[&1800].0, None);
+    }
+
+    /// The bound counts threads within a process too: one process with more threads than a scan
+    /// reads is read in turns, and the next scan resumes in it (003 SC-009).
+    #[test]
+    fn a_process_with_many_threads_is_read_in_turns_within_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for tid in 100..110 {
+            thread(root, 10, tid, 0);
+        }
+        thread(root, 20, 20, 0);
+        let processes = [(10, 1, 1500), (20, 1, 1600)];
+        let mut queue = RunQueue::new(root);
+        let mut seen = BTreeSet::new();
+        for second in 1..=4u64 {
+            let before = queue.threads.len();
+            queue.sample(&processes, 3, second * 1_000_000_000);
+            assert!(
+                queue.threads.len() - before <= 3,
+                "scan {second} read more than the bound"
+            );
+            seen.extend(queue.threads.keys().map(|(_, _, tid)| *tid));
+            // Process 10 is still part read, so process 20 waits its turn.
+            if second < 4 {
+                assert!(
+                    !seen.contains(&20),
+                    "scan {second} moved on before process 10 was read"
+                );
+            }
+        }
+        assert!((100..110).all(|tid| seen.contains(&tid)), "{seen:?}");
+        queue.sample(&processes, 3, 5_000_000_000);
+        assert!(queue.threads.keys().any(|(pid, _, _)| *pid == 20));
     }
 
     #[test]
