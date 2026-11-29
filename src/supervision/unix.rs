@@ -2070,7 +2070,9 @@ pub(super) fn supervise(
             })
             .spawn()
             .context("cannot spawn trusted worker gate")?;
-        // Only the gate holds the slave now, so the master reads its end when the run's do.
+        // Only the gate may hold the slave now, so the master reads its end when the run's
+        // do: the command keeps its copy of the slave until it is dropped.
+        drop(gate_command);
         let terminal = terminal.map(|(master, slave)| {
             drop(slave);
             master
