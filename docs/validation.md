@@ -907,7 +907,7 @@ time, in 64.9–66.9 s with no kill; by hand the kernel killed three of the twel
 
 ### Install on a clean account (`f181efc`, `45119ad`, `25e9cf2`)
 
-The 003 gate in [native-gates.md](../specs/003-everyday-cli/native-gates.md) ran on 2026-11-26 on
+The 003 gate in `specs/003-everyday-cli/native-gates.md` ran on 2026-11-26 on
 the Linux x86_64 test host as an existing non-root account, with release files built from the
 branch and served on loopback. With an empty `HOME`, `install.sh` installed the pinned 0.2.0
 binary into `~/.local/bin` (mode 755, nothing else written to `HOME`) and said the directory was
