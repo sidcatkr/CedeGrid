@@ -639,10 +639,14 @@ impl Collector {
         if !sysinfo::IS_SUPPORTED_SYSTEM {
             return None;
         }
+        // Without tasks: sysinfo would otherwise read every thread as a process of its own on
+        // each sample, which with 10,000 threads on the host costs several percent of a core
+        // (003 SC-009). Threads are read where they are needed, within their own bounds.
         self.processes.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::All,
             true,
             sysinfo::ProcessRefreshKind::nothing()
+                .without_tasks()
                 .with_cpu()
                 .with_memory()
                 .with_user(sysinfo::UpdateKind::OnlyIfNotSet),
