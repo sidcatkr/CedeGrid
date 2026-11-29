@@ -2,7 +2,7 @@
   "fields": [
     {
       "default": "generated",
-      "flag": "--task-id",
+      "flag": null,
       "help": "The task's name within its job.",
       "kind": "text, not empty",
       "name": "task_id",
@@ -90,7 +90,7 @@
     },
     {
       "default": "false",
-      "flag": "--no-escape",
+      "flag": null,
       "help": "Whether the task promises that no process leaves its tree.",
       "kind": "true or false",
       "name": "no_escape",
@@ -106,7 +106,7 @@
     },
     {
       "default": "none",
-      "flag": "--input-artifact",
+      "flag": null,
       "help": "Published files fetched and checked before the task starts.",
       "kind": "list of published artifacts",
       "name": "input_artifacts",

@@ -25,7 +25,8 @@ pub struct Field {
 pub const FIELDS: &[Field] = &[
     Field {
         name: "task_id",
-        flag: Some("--task-id"),
+        // A run's ID comes from its agent.
+        flag: None,
         typescript: "taskId",
         kind: "text, not empty",
         default: "generated",
@@ -113,7 +114,8 @@ pub const FIELDS: &[Field] = &[
     },
     Field {
         name: "no_escape",
-        flag: Some("--no-escape"),
+        // `run` always sets it: a run's processes stay in its tree (FR-054).
+        flag: None,
         typescript: "noEscape",
         kind: "true or false",
         default: "false",
@@ -129,7 +131,8 @@ pub const FIELDS: &[Field] = &[
     },
     Field {
         name: "input_artifacts",
-        flag: Some("--input-artifact"),
+        // Published artifacts come from a coordinator's store, which a local run has none of.
+        flag: None,
         typescript: "inputArtifacts",
         kind: "list of published artifacts",
         default: "none",

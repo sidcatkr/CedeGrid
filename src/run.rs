@@ -1088,4 +1088,21 @@ mod tests {
         assert!(super::task(&parse(&["--gpu-vram-mib", "2048"]), Path::new("/")).is_err());
         assert!(super::task(&parse(&["--gpu", "first"]), Path::new("/")).is_err());
     }
+
+    /// T015: `run` takes a flag for every task-schema field that names one, by that name.
+    #[test]
+    fn run_has_a_flag_for_every_schema_field_with_one() {
+        use clap::CommandFactory;
+        let command = Cli::command();
+        let flags: std::collections::BTreeSet<String> = command
+            .get_arguments()
+            .filter_map(|argument| argument.get_long().map(|long| format!("--{long}")))
+            .collect();
+        for field in crate::task_schema::FIELDS {
+            if let Some(flag) = field.flag {
+                assert!(flags.contains(flag), "{} has no {flag}", field.name);
+            }
+        }
+    }
 }
+

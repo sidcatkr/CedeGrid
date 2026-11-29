@@ -27,7 +27,8 @@ Both are added to the Python and TypeScript SDKs in the same change (Principle V
 
 ## Generated surfaces
 - **CLI**: `run` flags are generated from the schema; `argv` and `cwd` come from the command
-  line.
+  line. `task_id` (the agent names a run), `no_escape` (`run` always sets it) and
+  `input_artifacts` (a local run has no coordinator store to fetch from) have no `run` flag.
 - **Fixture**: `tests/contracts/task-schema.json` is exported from the schema by a test that
   fails when the file is stale.
 - **SDK checks**:
