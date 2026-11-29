@@ -189,17 +189,13 @@ help deploy or tunnel the service, but is not part of job semantics.
 |---|---|---|
 | Linux GNU x86_64 / ARM64 | Coordinator, execution, CLI, SDKs | glibc 2.35, kernel 5.15 |
 | macOS Intel / Apple Silicon | Coordinator, native execution, CLI, SDKs | macOS 14 |
-| Windows x86_64 | Client CLI and SDKs | Windows 11 24H2 |
 | NVIDIA GPU | Optional NVML observation and controlled execution | Compatible NVIDIA driver/NVML, fresh activity and memory evidence, and verified release of owned contexts |
 
 This is the target matrix; consult the gate manifest for actual qualification.
 GPU admission depends on detected capabilities and current activity. Specific
 GPU models used in validation are recorded in the evidence rather than defining
-minimum hardware requirements. The Windows native npm package is currently
-unavailable because npm rejected its name through spam detection; the SDK and
-standalone release files remain separate distribution options.
-Windows execution, agents, recovery, and storage mutation are refused before
-initialization. macOS uses a verified direct-child fallback. Linux pidfd, delegated
+minimum hardware requirements. Release 0.3.0 has no Windows build.
+macOS uses a verified direct-child fallback. Linux pidfd, delegated
 cgroup v2 controls, CPU affinity, and PSI require runtime capability evidence.
 
 Durable coordinator storage requires a qualified local filesystem. An explicitly

@@ -20,18 +20,19 @@ import zipfile
 import release_version
 
 # The gates every stable release needs. 0.3 dropped the npm and PyPI registry gates and added the
-# SDK files and the install script (003 FR-073).
+# SDK files and the install script (003 FR-073), and has no Windows build (user, 2026-11-29).
 REQUIRED = {
     'SOURCE-RUST', 'CONTRACTS', 'SDK-PYTHON', 'SDK-TYPESCRIPT',
     'PLATFORM-LINUX-X64', 'PLATFORM-LINUX-ARM64', 'PLATFORM-MACOS-X64',
-    'PLATFORM-MACOS-ARM64', 'PLATFORM-WIN', 'SDK-FILES', 'INSTALL-SCRIPT',
+    'PLATFORM-MACOS-ARM64', 'SDK-FILES', 'INSTALL-SCRIPT',
     'RENAME-CONFIG-UPGRADE', 'RECOVERY-MACOS', 'PHYSICAL-THREE-HOST',
     'GPU-RTX5060TI', 'GPU-L4', 'ARTIFACT-CONTROL', 'SUPPLY-CHAIN', 'PUBLIC-EVIDENCE',
 }
 STATUSES = {'PASS', 'FAIL', 'BLOCKED', 'NOT_RUN'}
 ROOT = Path(__file__).resolve().parent.parent
 VERSION = release_version.version(ROOT)
-NATIVE = {'darwin-arm64','darwin-x64','linux-arm64-gnu','linux-x64-gnu','win32-x64'}
+# Windows is not part of 0.3.0 (user, 2026-11-29).
+NATIVE = {'darwin-arm64','darwin-x64','linux-arm64-gnu','linux-x64-gnu'}
 # The Debian packages for System mode (005 FR-033): the CLI package holds the native binary.
 DEB_ARCH = {'linux-x64-gnu': 'amd64', 'linux-arm64-gnu': 'arm64'}
 INSTALL_SCRIPT = 'install/install.sh'
@@ -198,8 +199,7 @@ def verify_homebrew(packages, artifacts):
 def relevant_hashes(gate_id, artifacts, native):
     paths = {item['path']: item['sha256'] for item in artifacts}
     platform = {'PLATFORM-LINUX-X64': 'linux-x64-gnu', 'PLATFORM-LINUX-ARM64': 'linux-arm64-gnu',
-                'PLATFORM-MACOS-X64': 'darwin-x64', 'PLATFORM-MACOS-ARM64': 'darwin-arm64',
-                'PLATFORM-WIN': 'win32-x64'}
+                'PLATFORM-MACOS-X64': 'darwin-x64', 'PLATFORM-MACOS-ARM64': 'darwin-arm64'}
     sdk = sdk_files()
     if gate_id in platform:
         return {native.get(platform[gate_id], {}).get('sha256')}

@@ -26,7 +26,6 @@ jobs:
           - {runner: ubuntu-22.04-arm, target: linux-arm64-gnu}
           - {runner: macos-15-intel, target: darwin-x64}
           - {runner: macos-15, target: darwin-arm64}
-          - {runner: windows-2025, target: win32-x64}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     steps:
@@ -84,8 +83,7 @@ jobs:
             --binary linux-x64-gnu=native/native-linux-x64-gnu/cedegrid \
             --binary linux-arm64-gnu=native/native-linux-arm64-gnu/cedegrid \
             --binary darwin-x64=native/native-darwin-x64/cedegrid \
-            --binary darwin-arm64=native/native-darwin-arm64/cedegrid \
-            --binary win32-x64=native/native-win32-x64/cedegrid.exe
+            --binary darwin-arm64=native/native-darwin-arm64/cedegrid
           python tools/pack_source_review.py --source "$GITHUB_WORKSPACE" --output "$GITHUB_WORKSPACE/source-export" --public-candidate
           python - <<'PY'
           import json,shutil,sys

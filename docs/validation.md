@@ -13,7 +13,6 @@ Continuous integration runs on every push and pull request:
   - formatting, Clippy with warnings denied and the serial Rust test suite
   - the Python SDK and tool tests
   - `doctor` and `observe` smoke runs
-- Windows: client-path compilation, plus the `policy`, `telemetry` and `cli` tests.
 - Rust 1.88: all-target check.
 - SDKs: Python 3.10–3.14 and Node 22.14 and later.
 

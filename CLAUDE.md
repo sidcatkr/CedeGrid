@@ -76,8 +76,8 @@ PYTHONPATH="$PWD/python" python3 -m unittest discover -s tests -p 'test_*.py'
 - A failed integration test keeps its `.distributed-service-*` or `..*.cedegrid-control`
   directory as evidence. Don't bulk-delete them. `tests/agent.rs` removes its `.agent-test-*`
   directories after success, failure or panic; only a killed run leaves one.
-- Windows CI checks client paths only: `cargo check --all-targets` and
-  `cargo test --lib --test policy --test telemetry --test cli`.
+- Windows is out of 0.3.0 (no CI job, no release files). Its `cfg(windows)` client paths stay,
+  but nothing checks them now; don't add new Windows-only code.
 
 ## Invariants
 

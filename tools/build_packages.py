@@ -28,7 +28,6 @@ TARGETS = {
     'linux-arm64-gnu': ('linux', 'cedegrid'),
     'darwin-x64': ('darwin', 'cedegrid'),
     'darwin-arm64': ('darwin', 'cedegrid'),
-    'win32-x64': ('win32', 'cedegrid.exe'),
 }
 INSTALL_SCRIPT = ROOT / 'tools' / 'install.sh'
 VERSION_PLACEHOLDER = '@VERSION@'

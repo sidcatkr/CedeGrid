@@ -40,7 +40,8 @@ Rust, Python and TypeScript, and native gates on a Linux test host (`native-gate
 with the tasks).
 
 **Target Platform**: Linux for control levels and contention evidence. macOS keeps today's
-rootless limits for `run`. Windows client paths keep compiling.
+rootless limits for `run`. Windows is out of 0.3.0 (user, 2026-11-29): no CI job and no release
+files; its client paths stay in the code, unchecked.
 
 **Project Type**: CLI with a per-user agent and supervisor processes; SDK libraries.
 

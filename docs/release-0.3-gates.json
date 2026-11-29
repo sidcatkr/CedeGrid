@@ -157,19 +157,6 @@
       "reason": "Not run against a 0.3.0 candidate yet."
     },
     {
-      "id": "PLATFORM-WIN",
-      "description": "Final Windows11 24H2 x64 client, no NVIDIA; execution refusal before mutation",
-      "targets": [
-        "x86_64-pc-windows-msvc"
-      ],
-      "status": "NOT_RUN",
-      "source_commit": null,
-      "source_sha256": null,
-      "artifact_sha256": [],
-      "evidence": [],
-      "reason": "Not run against a 0.3.0 candidate yet."
-    },
-    {
       "id": "RENAME-CONFIG-UPGRADE",
       "description": "Clean public rename, separated loaders, converter equivalence and offline-state compatibility",
       "targets": [

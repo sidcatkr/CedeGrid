@@ -28,7 +28,6 @@ together and run `cargo check` so Cargo.lock follows. The release's gates file i
 | `cedegrid.rb` | The Homebrew formula, with each macOS and Linux tarball's sha256 written in |
 | `cedegrid-VERSION-linux-x64-gnu.tar.gz`, `cedegrid-VERSION-linux-arm64-gnu.tar.gz` | The CLI for Linux, glibc 2.35 and kernel 5.15 or newer |
 | `cedegrid-VERSION-darwin-arm64.tar.gz`, `cedegrid-VERSION-darwin-x64.tar.gz` | The CLI for macOS 14 or newer |
-| `cedegrid-VERSION-win32-x64.zip` | The Windows client, which refuses to run work |
 | `cedegrid_VERSION_amd64.deb`, `cedegrid_VERSION_arm64.deb`, `cedegrid-system_VERSION_*.deb` | System mode packages, for administrators |
 | `cedegrid-VERSION-py3-none-any.whl`, `cedegrid-VERSION.tar.gz` | The Python SDK, wheel and sdist |
 | `cedegrid-VERSION.tgz` | The TypeScript SDK |
@@ -45,7 +44,7 @@ tarball has no `bin` entry, no optional native packages and no install hook. Nei
 command; the CLI is its own file.
 
 macOS binaries have an ad-hoc integrity signature after stripping build provenance paths. They
-are not Developer ID signed or notarized. Windows binaries are not Authenticode signed.
+are not Developer ID signed or notarized.
 Checksums and build attestations identify release files; no certificate-backed platform-signing
 claim is made.
 
@@ -54,7 +53,7 @@ claim is made.
 `tools/build_native.py` produces immutable native candidates and their build records; it
 remaps private paths, strips debug records and hashes the final binary. Linux cross builds use
 Zig with a glibc 2.35 sysroot. ARM64 links preserve the Cortex-A53 erratum workaround through
-LLVM. Windows cross builds may use cargo-xwin with an isolated SDK/CRT cache. Native execution
+LLVM. Release 0.3.0 has no Windows files. Native execution
 on the minimum OS is still required after cross compilation.
 
 `tools/build_packages.py --out NEW_DIRECTORY --binary TARGET=PATH ...` builds the wheel and
