@@ -216,6 +216,50 @@ Pass (FR-056, SC-006): the contender reaches its demand after own work moves off
 is never recorded as satisfied while it waits; no affinity change reaches a thread outside the
 run (the bystander's mask stays the same).
 
+`load.py N S OUT` runs N processes that repeat a fixed hash for S seconds and writes each
+second's count of hashes to OUT as a JSON line:
+
+```python
+#!/usr/bin/env python3
+import hashlib, json, multiprocessing, sys, time
+
+def worker(deadline, counter):
+    while time.monotonic() < deadline:
+        hashlib.pbkdf2_hmac('sha256', b'cedegrid-gate', b'fixed-seed', 300)
+        with counter.get_lock():
+            counter.value += 1
+
+if __name__ == '__main__':
+    procs, seconds, path = int(sys.argv[1]), float(sys.argv[2]), sys.argv[3]
+    counter = multiprocessing.Value('Q', 0)
+    deadline = time.monotonic() + seconds
+    workers = [multiprocessing.Process(target=worker, args=(deadline, counter)) for _ in range(procs)]
+    for w in workers:
+        w.start()
+    last, out = 0, open(path, 'a', buffering=1)
+    while any(w.is_alive() for w in workers):
+        time.sleep(1)
+        now = counter.value
+        out.write(json.dumps({'t': time.time(), 'units': now - last}) + '\n')
+        last = now
+```
+
+The commands, with a fresh `HOME` for the first account so the run starts its own agent:
+
+```sh
+# Second account: the contender alone, for its rate without own work.
+taskset -c 2,3 python3 load.py 2 20 alone.jsonl
+# First account: own work at the Tracked level, and a bystander outside the run.
+export CEDEGRID_TEST_FORCE_TRACKED=1
+cedegrid run -d --mode yield_first --cpu-millicores 1000 -- python3 load.py 20 150 own.jsonl
+sleep 400 & bystander=$!
+# Second account, 20 s after the run starts:
+taskset -c 2,3 python3 load.py 2 90 with.jsonl
+# First account, each second until the run ends:
+cedegrid ps --json
+grep -H Cpus_allowed_list /proc/<each own pid>/task/*/status /proc/$bystander/status
+```
+
 ### Evidence
 
 2026-11-29, the same host, at `64a8aa5`, with the run asking 20,000 millicores:
@@ -234,3 +278,67 @@ run (the bystander's mask stays the same).
 - The bystander's mask was unchanged.
 
 The gate runs again on the builds with these fixes.
+
+## Thread-ID calls (T083, T085, FR-043)
+
+The pinned-contender commands above, twice on a kernel with thread pidfds (Linux 6.9 or later):
+once as they are, and once with `CEDEGRID_TEST_FORCE_PROC_THREADS=1` also set for the first
+account, which forces the `/proc/<pid>/task/<tid>` fallback on that kernel.
+
+Pass (FR-043): within one monitor interval of each grant change, every own thread's
+`Cpus_allowed_list` is the run's granted CPUs; the bystander's mask never changes; and neither
+`cedegrid ps --json` nor the agent log reports a possibly misdirected change.
+
+## Contended-CPU placement (T104, T105, SC-013)
+
+Own work and the contender share four CPUs that are four separate physical cores (on a host
+with SMT, not two threads of one core). Below they are CPUs 12 to 15; the contender uses 12 and
+13. Two phases of 330 s run back to back with the same contender schedule:
+
+1. CedeGrid: own work in Neutral at the Tracked level, its scope the four CPUs. With a fresh
+   `HOME`, the run's agent starts inside the mask and takes it as the run's scope:
+   `CEDEGRID_TEST_FORCE_TRACKED=1 taskset -c 12-15 cedegrid run -d --mode neutral -- python3
+   load.py 4 330 own.jsonl`, with `cedegrid ps --json` recorded each second.
+2. Fixed: the same own work without CedeGrid on the two CPUs the contender does not use, which
+   is own work's Neutral share of the four beside one contender:
+   `taskset -c 14,15 python3 load.py 4 330 own-fixed.jsonl`.
+
+In each phase, 15 s after own work starts, the second account runs
+`taskset -c 12,13 python3 latency.py 2 300 30 latency.json`: two processes, on for 30 s and off
+for 30 s, that repeat a fixed unit of about 0.2 ms back to back while on and keep each unit's
+wall time:
+
+```python
+#!/usr/bin/env python3
+import array, hashlib, json, multiprocessing, sys, time
+
+def worker(seconds, period, queue):
+    times, start = array.array('I'), time.monotonic()
+    while (now := time.monotonic()) - start < seconds:
+        if int((now - start) // period) % 2:
+            time.sleep(0.01)
+            continue
+        t0 = time.perf_counter_ns()
+        hashlib.pbkdf2_hmac('sha256', b'cedegrid-gate', b'fixed-seed', 200)
+        times.append((time.perf_counter_ns() - t0) // 1000)
+    queue.put(times.tobytes())
+
+if __name__ == '__main__':
+    procs, seconds, period, path = int(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3]), sys.argv[4]
+    queue = multiprocessing.Queue()
+    workers = [multiprocessing.Process(target=worker, args=(seconds, period, queue)) for _ in range(procs)]
+    for w in workers:
+        w.start()
+    times = array.array('I')
+    for _ in workers:
+        times.frombytes(queue.get())
+    ordered = sorted(times)
+    pick = lambda q: ordered[min(len(ordered) - 1, int(q * len(ordered)))]
+    json.dump({'units': len(ordered), 'p50_us': pick(0.50), 'p99_us': pick(0.99)}, open(path, 'w'))
+```
+
+Pass (SC-013): the contender's p99 beside CedeGrid is at most 1.2 times its p99 beside the fixed
+allocation; own threads leave CPUs 12 and 13 while the contender is on; and own work's granted
+CPUs change at most once per switch of the contender (at most 10 changes in 300 s). Report 029
+run 4 ran own work in Performance, which under Principle II's per-job modes never gives cores
+back to another user, so the gate runs own work in Neutral.

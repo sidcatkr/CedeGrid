@@ -28,7 +28,11 @@ an administrator can stop them with `systemctl stop`.
 
 ## Install
 
+Both packages are files on the release page, listed in its `SHA256SUMS` with the other release
+files. Download them with `SHA256SUMS`, check them, then install both:
+
 ```sh
+sha256sum --check --ignore-missing SHA256SUMS
 sudo apt install ./cedegrid_<version>_amd64.deb ./cedegrid-system_<version>_amd64.deb
 sudo usermod -aG cedegrid <user>      # then the user logs in again
 ```

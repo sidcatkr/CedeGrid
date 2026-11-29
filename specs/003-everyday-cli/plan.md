@@ -266,6 +266,29 @@ principal's allowed CPUs.
   treats as a contending principal. Per-user evidence for a second account uses the
   cross-cgroup contender. If no second account exists, creating one is a host change and needs
   the user's approval first.
+- **No same-cgroup case at Full (T114, 2026-11-29)**: a Full run's processes sit in their own
+  leaf under the agent's scope (`jobs/<run>`), and only the run's verified family enters it. A
+  contender started from the run's own session stays in the session's scope, a sibling subtree
+  under the user's slice, so at Full it is a cross-cgroup contender, which the cross-cgroup
+  gates measure. The only way into the leaf is for a process of the same account to write
+  itself into the leaf's `cgroup.procs`; CedeGrid neither counts that as a contender scenario
+  nor acts on such a process, since it is not in the run's verified set, and the leaf's
+  cleanup needs reconciliation rather than `cgroup.kill` (`src/cgroup.rs`). FR-053 therefore
+  asks for the same-cgroup contender at the Tracked level only.
+
+### Follow-up for the next version: Full moves cores too (T112, 2026-11-29)
+In 0.3.0 the Full level makes no per-thread call (FR-056, research R15 and R17, T080, T081): it
+verifies its members through its cgroup, not per thread, and gives CPU back through the cgroup's
+limit as in 001. So contended-CPU placement (FR-057) applies at the Tracked level only. The
+question for the next version's `/speckit-clarify`: should Full also move cores, which needs
+- each leaf member verified per process from `cgroup.procs` through a pidfd, with Principle I's
+  parent, user and liveness checks, before any call;
+- the thread-ID rule (FR-043) for every `sched_setaffinity`, as at Tracked;
+- the same scan bound (SC-009) for the extra reads each interval;
+- or `cpuset.cpus` on the leaf instead, if the user's manager delegates the cpuset controller,
+  which moves no thread one by one but is often not delegated.
+Until then a Full run beside a pinned contender gives back by its CPU limit, not by placement,
+and `doctor` names the level.
 
 ## Item 048: root refusal, install channel and contended-CPU placement (2026-11-02)
 
@@ -328,7 +351,8 @@ script as release assets. No wire, SDK, config or contract fixture change.
 - Step churn: a CPU step on own work changes at most once per change in the contender's
   measured load (001 SC-009). It holds while the contender's demand stays within the
   measurement band.
-- Native gate (SC-013): report 029 run 4's shape again: 4 CPUs, Performance, the second account
+- Native gate (SC-013): report 029 run 4's shape again: 4 CPUs, Performance (Neutral since
+  per-job modes, 2026-11-29: a Performance run gives no core back), the second account
   saturating two of them 30 s on and 30 s off for 300 s. Own work runs beside it once with
   CedeGrid and once as a fixed `taskset` allocation of the same own share, in the same run. It
   reports the contender's p50 and p99 and own work's step changes. It passes when the

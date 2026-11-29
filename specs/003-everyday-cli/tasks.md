@@ -215,7 +215,7 @@ Native gates and docs:
 - [ ] T053 [US6] Gate G3: a cross-cgroup contender under a second account. Creating an account is a host change that needs the user's approval. Pass criteria as T051 (SC-004).
 - [X] T054 [US6] Gate G4: descendants (fork, daemonize, setuid program, work outside the tree).
 - [ ] T055 [US6] Gates G6 and G7: measure both thread-pool launch strategies and set the default; measure GPU utilization under CPU contention with and without SCHED_IDLE before changing the GPU default.
-- [ ] T056 [US6] Update docs/guarantees.md with the generic description:
+- [X] T056 [US6] Update docs/guarantees.md with the generic description:
   - Full and Tracked; Tracked is not containment;
   - the one-core limit across cgroups;
   - the fair share is not a guarantee;
@@ -277,7 +277,8 @@ Native gates and docs:
 - [X] T067 [P] [US5] Test first in tests/cli.rs: `doctor` prints ✓/✗ per check with a fix hint, the control level with its reason, and evidence coverage; it falls back to `[ok]`/`[fail]` under `NO_COLOR`, and supports `--json` (SC-010).
 - [X] T068 [US5] Implement the checks in src/explain.rs.
   - *The control level line joins when T011's `control_level::detect_now()` lands: `CheckInputs.level`.*
-- [ ] T069 [US5] Write the install and first-run guide in README.md and docs/, with generic text only, including when to submit many independent pieces of work as separate tasks (FR-062).
+- [X] T069 [US5] Write the install and first-run guide in README.md and docs/, with generic text only, including when to submit many independent pieces of work as separate tasks (FR-062).
+  - *Done (2026-11-29):* README.md "First run" after the install section: `run`, `-d`, `ps`, `logs`, `top`, `stop`, the Ctrl-C steps, per-script settings and their precedence, `--explain`, `doctor`, and the bottleneck advice with separate tasks (FR-062); docs/system-mode.md says where the System mode packages come from and how to check them.
 
 ## Phase 10: Polish and cross-cutting
 
@@ -285,7 +286,8 @@ Native gates and docs:
   - *In part (001 thread, 2026-11-29):* SC-003 passes at `64a8aa5` (CPU 1.0012, GPU 0.9957 of bare); SC-005, Tracked against Full, is still to run.
 - [ ] T071 Gate G8: the evidence scan cost with 10,000 threads (SC-009).
   - *In part (001 thread, 2026-11-29):* failed at +7.4% of a core; the cause, a scan that read every thread of each process it visited, is fixed in `44bfbe8`; to run again.
-- [ ] T072 [P] Add every new file to the ALLOWLIST in tools/pack_source_review.py, update the CLAUDE.md layout map and docs/validation.md rows, and run the export check.
+- [X] T072 [P] Add every new file to the ALLOWLIST in tools/pack_source_review.py, update the CLAUDE.md layout map and docs/validation.md rows, and run the export check.
+  - *Done (2026-11-29):* `tests/own_share.rs` and `python/tests/test_own_cost.py` added to the ALLOWLIST; the CLAUDE.md layout map names every module under `src/`; the public-candidate export check passes (287 files, round trip verified).
 - [ ] T073 Full verification: fmt, clippy, the 1.88 check, the serial suite, Python, npm and the Docker Linux check.
 
 ## Phase 11: Convergence (item 019: thread-ID calls and per-core contention)
@@ -311,7 +313,8 @@ per-core contention. Tests first; T039 and T040 build on T074–T078.
   - *In part (001 thread, `bdd6ec3`, 2026-11-26):* the policy half: `allowed_cpus` and the satisfied gate; the core request through the actuator is the agent's, with the core lever.
 - [ ] T082 [P] [US6] Test first, then implement: `ps` and `ps --json` show `possibly_misdirected` with the thread IDs, and the run log records each one once. Per FR-043, data-model Run.flags, contracts/cli.md (missing)
   - *In part (2026-11-29):* the supervisor reports new own-mask and possibly misdirected thread IDs (`SupervisorReport::Cores`); the agent records each once as an `own_affinity` or `possibly_misdirected` event in its log and shows them in each run's `flags` (`{"kind", "thread_ids"}`) in `ps --json` and `top`. The `ps` table column and a Linux test that forces a misdirected thread are still to do.
-- [ ] T083 [US6] Add the "Pinned contender" and "Thread-ID calls" gates to specs/003-everyday-cli/native-gates.md with exact commands and pass criteria (plan: native gates). Per FR-056, FR-043 (missing)
+- [X] T083 [US6] Add the "Pinned contender" and "Thread-ID calls" gates to specs/003-everyday-cli/native-gates.md with exact commands and pass criteria (plan: native gates). Per FR-056, FR-043 (missing)
+  - *Done (2026-11-29):* "Pinned contender" now has its exact commands and `load.py`, and "Thread-ID calls" its runs and pass criteria.
 - [ ] T084 [US6] Gate, at the Tracked level: a contender pinned with `taskset` to two of own work's cores reaches its demand after own work moves off them and is never recorded as satisfied while it waits; record the evidence in native-gates.md. Per FR-056, SC-006 (missing)
 - [ ] T085 [US6] Gate: on a kernel with thread pidfds and again with `CEDEGRID_TEST_FORCE_PROC_THREADS=1`, a Tracked run's affinity changes reach only verified threads, and no change is reported as possibly misdirected in a normal run; record the evidence in native-gates.md. Per FR-043, SC-006 (missing)
 
@@ -351,11 +354,13 @@ Contended-CPU placement (FR-057, SC-013):
   - *Done (001 thread, 2026-11-29):* `contended_cpus` in the snapshot; the agent passes own per-CPU use from `telemetry::ThreadReading` through `Collector::fill_contended_cpus`. T100's Full-level `cpu.weight` variant is a recorded follow-up.
 - [x] T103 [US6] Implement placement in src/policy/ladder.rs and src/contention.rs, with the record fields `placement` (`none` \| `moved_off` \| `weight`) and `duty_after_placement`, applied through the Tracked affinity lever (src/supervision/tracked.rs, T078) and `cpu.weight` in src/cgroup.rs, until T100 and T101 pass. Per FR-057 (missing)
   - *Done (001 thread, `bdd6ec3`, 2026-11-26):* re-scoped with 001: a run with a core lever (`AllocationFacts.cpu_cores`) is granted whole cores (`Decision.granted_cores`, reason `cpu_cores_granted`) instead of being paused; fewer cores apply at once, more wait the scale-up interval, unknown keeps the last grant, Performance and Aggressive get every core.
-- [ ] T104 [US6] Add "Contended-CPU placement" to specs/003-everyday-cli/native-gates.md with exact commands: report 029 run 4's shape beside CedeGrid and beside a fixed `taskset` allocation of the same own share, in the same run, recording the contender's p50 and p99 and own work's step changes. It passes when the contender's p99 beside Tracked caps is at most 1.2× its p99 beside the fixed allocation. Per SC-013 (missing)
+- [X] T104 [US6] Add "Contended-CPU placement" to specs/003-everyday-cli/native-gates.md with exact commands: report 029 run 4's shape beside CedeGrid and beside a fixed `taskset` allocation of the same own share, in the same run, recording the contender's p50 and p99 and own work's step changes. It passes when the contender's p99 beside Tracked caps is at most 1.2× its p99 beside the fixed allocation. Per SC-013 (missing)
+  - *Done (2026-11-29):* "Contended-CPU placement" in native-gates.md, with `latency.py`, the two phases and the pass criteria; own work runs in Neutral, since a Performance run gives no core back.
 - [ ] T105 [US6] Gate: run "Contended-CPU placement" on the test host and record the p99 ratio against the 1.2× bound and the step changes in native-gates.md and docs/validation.md. Per SC-013 (missing)
 
 - [X] T107 [US5] Add the secondary channels: a Homebrew formula kept in packaging/homebrew/cedegrid.rb that installs the release tarball by its sha256, and a crates.io publish step in .github/workflows/release.yml for `cargo install --locked cedegrid`. Both publish only on the user's release go. Per FR-073 (missing)
-- [ ] T106 Update docs/guarantees.md, README.md, the CLAUDE.md layout map, `ALLOWLIST` and Cargo `include` for FR-057, FR-073 and FR-082. Per Constitution VIII (missing)
+- [X] T106 Update docs/guarantees.md, README.md, the CLAUDE.md layout map, `ALLOWLIST` and Cargo `include` for FR-057, FR-073 and FR-082. Per Constitution VIII (missing)
+  - *Done (2026-11-29):* docs/guarantees.md "Control levels" covers FR-057 placement and FR-082 (the refusal, and the level from the host's state); README.md leads with the install script and the secondary channels (FR-073); the layout map and ALLOWLIST as in T072; Cargo `include` already covers every new file through its globs.
 
 ## Dependencies and execution order
 
@@ -399,10 +404,12 @@ Item 048's converge against constitution 7.0.0 and `specs/001-contention-modes/f
   - *Done (converge, 2026-11-26):* FR-052, FR-051, FR-056 and FR-057 depend on the mode: Performance and Aggressive keep every core and get no floor hint or drain.
 - [x] T111 Re-run plan.md's Constitution Check against 7.0.0 (row II: the OOM order and the memory fair share at the floors), and update the version references in spec.md, research.md R3 and R4, and T039. Per Constitution II, plan: Constitution Check (contradicts)
   - *Done (converge, 2026-11-26):* plan.md's Constitution Check re-checked against 9.2.0; the spec cites 9.2.0.
-- [ ] T112 Plan the follow-up "Full moves cores too": whether Full verifies its leaf members per thread through `cgroup.procs` plus a pidfd and takes the core move, through `/speckit-clarify` (FR-056, R15, R17, T080, T081 say Full makes no per-thread call). Per follow-ups "019 analyze C1" (partial)
+- [X] T112 Plan the follow-up "Full moves cores too": whether Full verifies its leaf members per thread through `cgroup.procs` plus a pidfd and takes the core move, through `/speckit-clarify` (FR-056, R15, R17, T080, T081 say Full makes no per-thread call). Per follow-ups "019 analyze C1" (partial)
+  - *Done (2026-11-29):* plan.md "Follow-up for the next version: Full moves cores too" records the question and what each answer needs; 0.3.0 keeps FR-056 (no per-thread call at Full), and the question goes to `/speckit-clarify` with the next version's spec.
 - [x] T113 Set and validate the numeric default of the wait level that marks a principal as contending (T003, T043; src/config.rs, research R7), test first in tests/contention.rs. Per FR-050, FR-056, follow-ups "019 analyze A1" (missing)
   - *Done (001 thread, `bdd6ec3`, 2026-11-26):* the contending wait level's default is set and validated in `src/config.rs`, with its test in `tests/contention.rs`.
-- [ ] T114 Add a Full-level same-cgroup contender case to T052 and native-gates.md, or record in plan.md why Full cannot have one and amend FR-053. Per FR-053 (partial)
+- [X] T114 Add a Full-level same-cgroup contender case to T052 and native-gates.md, or record in plan.md why Full cannot have one and amend FR-053. Per FR-053 (partial)
+  - *Done (2026-11-29):* plan.md "No same-cgroup case at Full" records why a Full run cannot share its leaf with a contender; FR-053 now asks for the same-cgroup contender at the Tracked level only.
 - [ ] T115 Add a failing test in tests/run_cli.rs before T038 for the one-line Tracked notice and the `--require-containment` refusal (exit 3). Per FR-040, US6 scenarios 2 and 3 (partial)
   - *In part (2026-11-29):* `a_tracked_run_says_so_in_one_line` and `require_containment_refuses_a_tracked_run_with_exit_3` in tests/run_cli.rs, each through a local agent of its own with `CEDEGRID_TEST_FORCE_TRACKED=1`, failed before T038's change and pass after it; `only_a_tracked_run_gets_the_one_line_notice` and `require_containment_refuses_only_tracked` in tests/control_level.rs cover the texts.
 - [ ] T116 Add to T058 (tests/run_cli.rs) the `[run."<script>"]` write, the kept comments, the read-only floors and the one-line notice naming the file. Per FR-020, FR-021, FR-026, US3 scenarios 1, 2 and 5 (partial)
