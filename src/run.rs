@@ -387,6 +387,7 @@ pub fn ensure_agent(executable: &Path) -> Result<PathBuf> {
             return Ok(socket);
         }
         if let Some(status) = child.try_wait()? {
+            print_log_tail(&log_dir.join("agent.log"));
             bail!(
                 "the local agent ended at start ({status}); see {}",
                 log_dir.join("agent.log").display()
@@ -394,10 +395,24 @@ pub fn ensure_agent(executable: &Path) -> Result<PathBuf> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    print_log_tail(&log_dir.join("agent.log"));
     bail!(
         "the local agent did not answer within 3 s; see {}",
         log_dir.join("agent.log").display()
     )
+}
+
+/// The last lines of the agent's log on stderr, so a failed start says why (T017).
+#[cfg(unix)]
+fn print_log_tail(log: &Path) {
+    const LINES: usize = 10;
+    let Ok(text) = std::fs::read_to_string(log) else {
+        return;
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    for line in &lines[lines.len().saturating_sub(LINES)..] {
+        eprintln!("  {line}");
+    }
 }
 
 /// `cedegrid run`: the exit code to leave with.
