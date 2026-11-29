@@ -41,6 +41,20 @@ pub struct LocalCoordinator {
     stopping: Mutex<std::collections::BTreeSet<String>>,
     /// Runs whose stop the user forced, not yet passed to their supervisors.
     forced: Mutex<std::collections::BTreeSet<String>>,
+    /// What the agent last saw and decided, for `ps` and `top`.
+    seen: Mutex<Seen>,
+    /// The control level, detected once: detection asks the user's service manager.
+    level: std::sync::OnceLock<crate::control_level::Detected>,
+}
+
+/// The agent's last interval as `ps` and `top` show it (contracts/local-agent.md).
+#[derive(Default)]
+struct Seen {
+    observed_at_unix_ms: Option<u64>,
+    host: serde_json::Value,
+    /// Each allocation's modes, usage, steps and granted cores, by assignment ID.
+    runs: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+    reasons: Vec<crate::model::ReasonCode>,
 }
 
 /// How a run looks to its user (003 data model): its state and, once it ended, how.
@@ -52,6 +66,9 @@ pub struct RunView {
     pub state: &'static str,
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
+    /// The attempt the run's latest state belongs to.
+    #[serde(skip)]
+    pub assignment_id: Option<String>,
 }
 
 impl RunView {
@@ -107,6 +124,8 @@ impl LocalCoordinator {
             waiting: AtomicUsize::new(0),
             stopping: Mutex::default(),
             forced: Mutex::default(),
+            seen: Mutex::default(),
+            level: std::sync::OnceLock::new(),
         })
     }
 
@@ -229,6 +248,120 @@ impl LocalCoordinator {
         }))
     }
 
+    /// Records the interval the agent just decided, for `ps` and `top`.
+    pub(super) fn record_interval(
+        &self,
+        snapshot: &crate::model::Snapshot,
+        allocations: &[crate::model::Allocation],
+        decision: &crate::model::Decision,
+    ) {
+        use serde_json::json;
+        let host = json!({
+            "cpu_capacity_millicores": snapshot.cpu_capacity_millicores,
+            "cpu_busy_millicores": snapshot.cpu_busy_millicores,
+            "ram_total_mib": snapshot.total_ram_mib,
+            "ram_available_mib": snapshot.available_ram_mib,
+            "gpus": snapshot.gpus.iter().map(|gpu| json!({
+                "uuid": gpu.uuid,
+                "memory_total_mib": gpu.total_memory_mib,
+                "memory_used_mib": gpu.used_memory_mib,
+                "utilization_percent": gpu.utilization_percent,
+            })).collect::<Vec<_>>(),
+        });
+        let runs = allocations
+            .iter()
+            .map(|allocation| {
+                let steps: Vec<serde_json::Value> = decision
+                    .actions
+                    .iter()
+                    .filter(|action| action.allocation_id == allocation.id)
+                    .map(|action| {
+                        json!({
+                            "resource": action.resource,
+                            "step": action.step,
+                            "code": action.code,
+                            "target": action.target,
+                        })
+                    })
+                    .collect();
+                let detail = json!({
+                    "modes": decision
+                        .allocation_modes
+                        .get(&allocation.id)
+                        .unwrap_or(&allocation.modes),
+                    "usage": allocation.observed.as_ref().map(|usage| json!({
+                        "cpu_millicores": usage.cpu_millicores,
+                        "ram_mib": usage.ram_mib,
+                        "gpu_memory_mib": usage.gpu_memory_mib,
+                    })),
+                    "usage_unknown": allocation.usage_unknown,
+                    "steps": steps,
+                    "granted_cores": decision.granted_cores.get(&allocation.id),
+                    "flags": [],
+                });
+                let serde_json::Value::Object(detail) = detail else {
+                    unreachable!("json! of an object")
+                };
+                (allocation.id.clone(), detail)
+            })
+            .collect();
+        *self
+            .seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Seen {
+            observed_at_unix_ms: Some(snapshot.observed_at_unix_ms),
+            host,
+            runs,
+            reasons: decision.reason_codes.clone(),
+        };
+    }
+
+    /// The control level of this agent's runs.
+    pub fn level(&self) -> &crate::control_level::Detected {
+        self.level.get_or_init(crate::control_level::detect_now)
+    }
+
+    /// This user's runs as `ps --json` and `top` show them: each run's state, and while it is
+    /// not over, its modes, usage, steps, granted cores and flags from the last interval.
+    pub fn detailed_runs(&self) -> Result<Vec<serde_json::Value>> {
+        let runs = self.runs()?;
+        let seen = self
+            .seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        runs.into_iter()
+            .map(|run| {
+                let mut value = serde_json::to_value(&run)?;
+                if let (false, Some(detail), serde_json::Value::Object(fields)) = (
+                    run.ended(),
+                    run.assignment_id.as_ref().and_then(|id| seen.runs.get(id)),
+                    &mut value,
+                ) {
+                    fields.extend(detail.clone());
+                }
+                Ok(value)
+            })
+            .collect()
+    }
+
+    /// The `top` reply (contracts/local-agent.md).
+    pub fn top(&self) -> Result<serde_json::Value> {
+        let runs = self.detailed_runs()?;
+        let level = self.level();
+        let seen = self
+            .seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(serde_json::json!({
+            "observed_at_unix_ms": seen.observed_at_unix_ms,
+            "control_level": level.level,
+            "control_reason": level.reason,
+            "host": seen.host,
+            "runs": runs,
+            "reasons": seen.reasons,
+        }))
+    }
+
     /// This user's runs, oldest first.
     pub fn runs(&self) -> Result<Vec<RunView>> {
         match self.operator_request(Request::Status { job_id: None })? {
@@ -294,6 +427,7 @@ impl LocalCoordinator {
         });
         let ended = |outcome: &crate::supervision::ExecutionOutcome| RunView {
             run_id: record.task_id.clone(),
+            assignment_id: record.assignment_id.clone(),
             // A run whose process never started was refused.
             state: if outcome.record.identity.is_some() {
                 "stopped"
@@ -305,6 +439,7 @@ impl LocalCoordinator {
         };
         let plain = |state| RunView {
             run_id: record.task_id.clone(),
+            assignment_id: record.assignment_id.clone(),
             state,
             exit_code: None,
             signal: None,
@@ -511,6 +646,7 @@ pub enum LocalRequest {
         env: BTreeMap<String, String>,
     },
     Ps,
+    Top,
     Stop {
         run_id: String,
         /// Skip the drain (`stop --force`).
@@ -592,8 +728,12 @@ pub fn answer(local: &LocalCoordinator, request: LocalRequest) -> serde_json::Va
             Ok(run_id) => serde_json::json!({ "run_id": run_id }),
             Err(error) => refusal("ERR_CEDEGRID_RUN_REFUSED", format!("{error:#}")),
         },
-        LocalRequest::Ps => match local.runs() {
+        LocalRequest::Ps => match local.detailed_runs() {
             Ok(runs) => serde_json::json!({ "runs": runs }),
+            Err(error) => refusal("ERR_CEDEGRID_LOCAL", format!("{error:#}")),
+        },
+        LocalRequest::Top => match local.top() {
+            Ok(reply) => reply,
             Err(error) => refusal("ERR_CEDEGRID_LOCAL", format!("{error:#}")),
         },
         LocalRequest::Logs {

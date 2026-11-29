@@ -499,7 +499,9 @@ pub fn ps(json: bool) -> Result<i32> {
         println!("{}", serde_json::json!({ "runs": runs }));
         return Ok(0);
     }
-    let header = ["RUN", "STATE", "EXIT"].map(str::to_owned).to_vec();
+    let header = ["RUN", "STATE", "CPU", "RAM", "STEP", "EXIT"]
+        .map(str::to_owned)
+        .to_vec();
     let rows: Vec<Vec<String>> = std::iter::once(header)
         .chain(runs.as_array().into_iter().flatten().map(|run| {
             let exit = match (run["exit_code"].as_i64(), run["signal"].as_i64()) {
@@ -507,9 +509,41 @@ pub fn ps(json: bool) -> Result<i32> {
                 (None, Some(signal)) => format!("signal {signal}"),
                 (None, None) => "-".to_owned(),
             };
+            let usage = &run["usage"];
+            // CPU in cores, with the cores the lever grants after a slash.
+            let cpu = match (
+                usage["cpu_millicores"].as_u64(),
+                run["granted_cores"].as_array(),
+            ) {
+                (Some(used), Some(cores)) => format!("{:.1}/{}", used as f64 / 1000.0, cores.len()),
+                (Some(used), None) => format!("{:.1}", used as f64 / 1000.0),
+                (None, _) => "-".to_owned(),
+            };
+            let ram = usage["ram_mib"]
+                .as_u64()
+                .map_or_else(|| "-".to_owned(), |mib| format!("{mib} MiB"));
+            // The first step in force, with its resource.
+            let step = run["steps"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|step| step["step"].as_str().is_some_and(|name| name != "none"))
+                .map_or_else(
+                    || "-".to_owned(),
+                    |step| {
+                        format!(
+                            "{} {}",
+                            step["resource"].as_str().unwrap_or_default(),
+                            step["step"].as_str().unwrap_or_default()
+                        )
+                    },
+                );
             vec![
                 run["run_id"].as_str().unwrap_or_default().to_owned(),
                 run["state"].as_str().unwrap_or_default().to_owned(),
+                cpu,
+                ram,
+                step,
                 exit,
             ]
         }))

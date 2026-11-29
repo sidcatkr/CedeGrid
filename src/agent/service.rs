@@ -3315,6 +3315,9 @@ pub async fn run(
             mark = LoopCost::thread_ns();
             state.share_observation(&snapshot);
             state.actuate(&mut decision, &allocations)?;
+            if let Transport::Local(local) = &state.client.transport {
+                local.record_interval(&snapshot, &allocations, &decision);
+            }
             // This interval acted on its sample: renewals may go on (FR-079).
             state.acted_sample_at = state.sampled_at;
             mark = state.cost.charge("actuate", mark);
