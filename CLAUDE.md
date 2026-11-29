@@ -11,19 +11,27 @@ yields that capacity when other workloads need it.
   - `agent.rs` and `agent/`: the rootless node agent. `agent/service.rs` runs each loop:
     sample, evaluate policy, drain, report and launch. `launch`, `publishing`, `replay`,
     `reconcile` (restart), `report` (contention report) and `client` hold its stages;
-    `supervisor` is the per-assignment supervisor process.
+    `supervisor` is the per-assignment supervisor process. `local` is the per-user local agent
+    that `run`, `ps`, `logs`, `stop` and `top` reach; `full` gives it the Full level's
+    transient scope; `recovery`, `oom` and `history` hold restart recovery, OOM-kill checks
+    and the journal reads of each loop.
   - `supervision.rs`, `child_supervision.rs`, `managed_children.rs`: the per-assignment
     supervisor, launch barrier, drain/terminate lifecycle and SDK-managed children. The Unix
-    lifecycle is `supervision/unix.rs`, which includes `child_supervision.rs`.
+    lifecycle is `supervision/unix.rs`, which includes `child_supervision.rs`;
+    `supervision/family.rs` keeps a run's verified descendants.
   - `policy.rs`: pure, deterministic admission and yield decisions; `evaluate` runs named
     phases in order on a private `Interval` context, in `policy/measure.rs`,
-    `policy/ladder.rs` and `policy/admission.rs`. `contention.rs`: modes,
+    `policy/ladder.rs` and `policy/admission.rs`, with arrival order for Performance and
+    Aggressive in `policy/arrival.rs`. `contention.rs`: modes,
     mode targets, the yield ladder, victim order and the reason-code catalog.
   - `actuation.rs`: supervisor-side steps on owned processes (duty-cycle caps, pauses) and the
     resource-target file.
   - `telemetry.rs` (sysinfo; NVML devices in `telemetry/gpu.rs`, own work's usage in
-    `telemetry/managed.rs`) and `kernel.rs` (pidfd, PSI, cgroup readback): read-only
-    observation.
+    `telemetry/managed.rs`, per-process reads in `telemetry/processes.rs`, run-queue wait in
+    `telemetry/runqueue.rs`, per-thread CPU in `telemetry/threads.rs`, CPU topology in
+    `telemetry/topology.rs`, subordinate IDs in `telemetry/subuid.rs`) and `kernel.rs`
+    (pidfd, PSI, cgroup readback): read-only observation. `bottleneck.rs`: pure single-core
+    bottleneck detection over those reads.
   - `execution_model.rs`: the `LaunchBackend` and `ExecutionJournal` traits, implemented by
     `rootless.rs` and `cgroup.rs` (delegated cgroup v2 subtree only).
   - `state.rs`, `execution_state.rs`, `namespace.rs`: the SQLite ledger, supervisor journal
@@ -33,8 +41,14 @@ yields that capacity when other workloads need it.
   - `artifacts.rs`, `publication.rs` (worker RPC socket), `publication_gc.rs`, `config.rs`
     (TOML, `config_version = 1`), `config_migration.rs`, `backup.rs`, `upgrade.rs`, `numeric.rs`.
   - `setup.rs`: `cedegrid setup` and its flags, with the keyboard interface and line prompts
-    in `setup/interface.rs`. `explain.rs`: the
+    in `setup/interface.rs` and `cedegrid setup SCRIPT` in `setup/script.rs`. `explain.rs`: the
     `observe` and `doctor` renderings.
+  - `run.rs`: `cedegrid run`, with per-script settings and their precedence in `run/scope.rs`.
+    `top.rs`: `cedegrid top`; `tui_style.rs`: the one look of `setup` and `top`.
+    `control_level.rs`: the Full or Tracked level a launch gets, detected without changing the
+    host. `task_schema.rs`: the one list of task fields for `run` and both SDKs.
+  - `system_mode.rs` (client side, and the refusal to run as root) and `broker.rs` with
+    `broker/`: System mode.
   - `storage_qualification.rs` (storage diagnostics); `lib.rs` declares the modules.
 - `tests/`: Rust integration tests (`*.rs`), tool tests (`test_*.py`), shared test modules
   (`tests/support/`) and the contract fixture `tests/contracts/cedegrid-0.2.json`.

@@ -385,10 +385,10 @@ for another principal, for unknown activity or at a floor breach, whatever the n
 only the operator's envelope steps it, on memory and GPU memory only. The node's other jobs then give what its target needs as
 far as they can, so another workload can get less than the node's mode promises; this is a known
 limitation of per-job modes. In the other direction, a job in Yield First or Neutral on a node in
-Performance or Aggressive gives CPU and GPU compute back as on a node of its own mode, for that
-mode's target over all own work there, without holding the node's admission; on memory it gives
-way at the floors and above its own mode's target, but Yield First's memory margin is not applied
-to the aggregate. Performance, the default, is held to doing better for own work
+Performance or Aggressive gives CPU, GPU compute, RAM and GPU memory back as on a node of its own
+mode, for that mode's target over all own work there, without holding the node's admission. On
+memory that includes Yield First's margin, the floors and escalation past the unknown window, as
+far as the jobs below Performance can; the floors still close admission. Performance, the default, is held to doing better for own work
 than the same work started on plain Linux: no gate shape may fall behind it (SC-018), and the
 gain gates measure the gain (006 SC-004, SC-005). Performance
 takes no step on running work for another principal, for own usage above its admission target
@@ -1063,6 +1063,46 @@ System-wide pressure cannot tell own from external waiting and adds no evidence
 back (`psi_unknown`). PSI feeds CPU saturation only, never memory, GPU or floor
 breaches, gives every mode the same evidence, and is read without writing anything.
 [Linux PSI definitions](https://docs.kernel.org/accounting/psi.html)
+
+## Control levels: Full and Tracked
+
+Every launch (`cedegrid run`, SDK tasks and cluster assignments) runs at one of two control
+levels, detected at launch and shown with its reason (`cedegrid doctor`, `ps`, `top`):
+
+- **Full**: the run gets its own transient scope from the user's service manager, with the cpu
+  and memory controllers delegated. CedeGrid acts on the run through that cgroup.
+- **Tracked**: without a delegated cgroup, the run's supervisor is the child subreaper of its
+  tree and verifies each descendant through a pidfd before acting on it. CPU goes back through
+  affinity (whole cores) for a `run` and through whole-task pauses for SDK tasks; RAM has no cap
+  and no address-space limit. Tracked is not containment: a process can leave the tree, for
+  example by starting work through another daemon (`systemd-run --user`, a terminal multiplexer
+  server started elsewhere), and work started outside the tree is not tracked, measured or
+  acted on.
+
+Limits that follow from the levels:
+
+- Across cgroups at the Tracked level, a Yield First run under full contention keeps about one
+  core: an affinity mask cannot be empty, and the idle scheduling class does not reach across
+  groups. The kernel splits CPU between sibling user groups by weight.
+- The fair share is the level own work does not yield below, not a level it is promised. In one
+  shared CPU cgroup the kernel splits CPU per thread, so a contender with more threads takes
+  more; own work then says it is below its fair share and why, and CedeGrid never raises its
+  thread count or priority to win CPU back. Where contenders share the run's cgroup, a Neutral
+  run with the affinity lever corrects its core count from measured use toward its share.
+- When a run keeps fewer cores than its scope, it keeps the ones other users do not wait on or
+  use: first away from a waiting user's CPUs, then away from CPUs others keep busy. The core
+  count itself never changes for placement, so the fair share holds.
+
+An administrator can give users the Full level without CedeGrid running as root: enable
+lingering for the account (`loginctl enable-linger USER`) so its service manager keeps running,
+and delegate the cpu and memory controllers to user managers (a drop-in for `user@.service`
+with `Delegate=cpu memory pids`). Neither is required; without them runs are Tracked.
+
+CedeGrid refuses to run as root: every command, its hidden helpers included, prints one line
+saying to run the same command as one's own user without `sudo`, or with `--json` the
+`ERR_CEDEGRID_ROOT` error object, and exits 3. System mode's root broker is the one component
+that runs as root, within the limits that section lists. The control level comes from the
+host's state, never from `sudo` or from how CedeGrid was installed.
 
 ## Deadlines and leases
 

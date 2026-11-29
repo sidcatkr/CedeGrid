@@ -506,8 +506,10 @@ without delegation, and check the output and `--json`.
   First and Neutral, SDK hints MUST come earlier than at the Full level, and a drain MUST
   checkpoint and resume automatically when memory frees; in Performance and Aggressive nothing
   is hinted, drained or sent TERM for a floor breach (floors by mode).
-- **FR-053**: Native gates MUST cover a same-cgroup contender and a cross-cgroup contender, at
-  both levels. Any host change a gate needs MUST have the user's approval first.
+- **FR-053**: Native gates MUST cover a cross-cgroup contender at both levels and a
+  same-cgroup contender at the Tracked level. At Full a run has a leaf of its own that only its
+  verified family enters, so a contender from its session is cross-cgroup there (plan: native
+  gates). Any host change a gate needs MUST have the user's approval first.
 - **FR-054**: Work started outside the run's tree, such as through another daemon or a terminal
   multiplexer server, MUST NOT be tracked, and the docs MUST say so.
 - **FR-055**: Docs MAY mention that an administrator can enable per-user lingering and

@@ -278,15 +278,15 @@ impl Interval<'_> {
         self.moving_down = moving_down;
     }
 
-    /// Whether a step is a gentler job's CPU or GPU compute yield beside a node in Performance
-    /// or Aggressive. Admission there is as plain Linux would start work, so such a step holds
-    /// none of it: it restarts no cooldown, keeps no claim on the room and counts as no own work
-    /// yielding (Principle II, 006 FR-007a).
+    /// Whether a step is a gentler job's yield beside a node in Performance or Aggressive.
+    /// Admission there is as plain Linux would start work, so such a step holds none of it: it
+    /// restarts no cooldown, keeps no claim on the room and counts as no own work yielding
+    /// (Principle II, 006 FR-007a). The floors still close memory admission on their own.
     pub(super) fn gentle_step(&self, id: &str, key: &ResourceKey) -> bool {
         let yielding = match key {
             ResourceKey::Cpu => self.cpu_yield.is_some(),
             ResourceKey::GpuCompute(uuid) => self.gpu_yield.contains_key(uuid),
-            _ => false,
+            ResourceKey::Ram | ResourceKey::GpuMemory(_) => self.memory_yield.contains_key(key),
         };
         yielding
             && self

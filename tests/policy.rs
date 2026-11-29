@@ -6564,6 +6564,410 @@ mod per_job_modes {
             settled.iter().map(|i| i.usage[0]).collect::<Vec<_>>()
         );
     }
+
+    /// A job on a memory resource for `memory_run`: its mode there and what it would hold
+    /// without a step.
+    struct Held {
+        id: &'static str,
+        mode: ContentionMode,
+        wants: u64,
+    }
+
+    fn held(id: &'static str, mode: ContentionMode, wants: u64) -> Held {
+        Held { id, mode, wants }
+    }
+
+    /// A memory run: each interval's step per job on the resource, and its admission code.
+    struct MemoryRun {
+        steps: Vec<BTreeMap<String, (YieldStep, Option<u64>)>>,
+        admission: Vec<Option<String>>,
+    }
+
+    impl MemoryRun {
+        /// Every step a job took on the resource.
+        fn of(&self, id: &str) -> Vec<(YieldStep, Option<u64>)> {
+            self.steps
+                .iter()
+                .filter_map(|steps| steps.get(id).copied())
+                .collect()
+        }
+
+        /// The first step a job took on the resource.
+        fn first(&self, id: &str) -> Option<(YieldStep, Option<u64>)> {
+            self.of(id).first().copied()
+        }
+    }
+
+    /// The node, in `node`, that a memory run uses.
+    fn memory_node(node: ContentionMode) -> Config {
+        let mut cfg = cfg();
+        cfg.contention.default_mode = node;
+        if node == ContentionMode::Aggressive {
+            cfg.contention.max_mode = Some(ContentionMode::Aggressive);
+            cfg.contention
+                .acknowledge_caution
+                .insert("aggressive_mode".into());
+        }
+        cfg
+    }
+
+    /// Runs the policy every 500 ms on RAM (32 000 MiB, a 1 000 MiB floor), or with `gpu` on
+    /// one device's memory (16 000 MiB, a 1 000 MiB floor), with `external` MiB of user 4242's
+    /// beside the jobs. Each job holds what it wants within its hint target and leaves at a
+    /// drain or TERM. `known` says in which intervals the host reads the resource's usage.
+    fn memory_run(
+        node: ContentionMode,
+        gpu: bool,
+        jobs: &[Held],
+        external: u64,
+        envelope: Option<u64>,
+        known: &dyn Fn(u64) -> bool,
+        intervals: u64,
+    ) -> MemoryRun {
+        let cfg = memory_node(node);
+        let (key, kind) = if gpu {
+            (
+                ResourceKey::GpuMemory("GPU-test".into()),
+                ResourceKind::GpuMemory,
+            )
+        } else {
+            (ResourceKey::Ram, ResourceKind::Ram)
+        };
+        let mut engine = PolicyEngine::new();
+        let mut applied: BTreeMap<String, (YieldStep, Option<u64>)> = BTreeMap::new();
+        let mut gone = std::collections::BTreeSet::new();
+        let mut run = MemoryRun {
+            steps: vec![],
+            admission: vec![],
+        };
+        for i in 0..intervals {
+            let used = |job: &Held| match applied.get(job.id) {
+                Some((YieldStep::Cap | YieldStep::Hint, Some(target))) => job.wants.min(*target),
+                _ => job.wants,
+            };
+            let present: Vec<&Held> = jobs.iter().filter(|j| !gone.contains(j.id)).collect();
+            let own: u64 = present.iter().map(|j| used(j)).sum();
+            let allocations: Vec<Allocation> = present
+                .iter()
+                .map(|job| {
+                    // A device reading of 0 is still a reading: a missing entry is unknown.
+                    let (requested, observed) = if gpu {
+                        let mut observed = resources(100, 100, 0);
+                        observed.gpu_memory_mib.insert("GPU-test".into(), used(job));
+                        (resources(100, 100, job.wants), observed)
+                    } else {
+                        (resources(100, 1000, 0), resources(100, used(job), 0))
+                    };
+                    let mut a =
+                        allocation(job.id, AllocationPhase::Running, requested, Some(observed));
+                    a.modes = BTreeMap::from([(kind, job.mode)]);
+                    a
+                })
+                .collect();
+            let mut snap = if gpu { gpu_snapshot() } else { snapshot() };
+            let read = known(i);
+            if gpu {
+                snap.gpus[0].used_memory_mib = read.then_some((own + external).min(16_000));
+                snap.gpus[0].external_process_ids =
+                    Some(if external > 0 { vec![42_420] } else { vec![] });
+            } else {
+                snap.available_ram_mib = read.then(|| 32_000u64.saturating_sub(own + external));
+            }
+            let mut other = PrincipalUsage {
+                uid: Some(4242),
+                ..PrincipalUsage::default()
+            };
+            if gpu {
+                other.gpu_memory_mib = BTreeMap::from([("GPU-test".to_string(), external)]);
+            } else {
+                other.ram_mib = external;
+            }
+            snap.principals = Some(vec![super::cpu_principal(4141, true, 0), other]);
+            let ids: Vec<&str> = present.iter().map(|j| j.id).collect();
+            let input = PolicyInput {
+                facts: ids
+                    .iter()
+                    .map(|id| {
+                        let facts = AllocationFacts {
+                            hint_ready: true,
+                            observes_drain: true,
+                            ..AllocationFacts::default()
+                        };
+                        (id.to_string(), facts)
+                    })
+                    .collect(),
+                allocations,
+                envelope: envelope.map(|mib| {
+                    if gpu {
+                        resources(8000, 32_000, mib)
+                    } else {
+                        resources(8000, mib, 0)
+                    }
+                }),
+                ..PolicyInput::default()
+            };
+            let decision = engine.evaluate(&cfg, &snap, &input, i * 500).unwrap();
+            applied = decision
+                .actions
+                .iter()
+                .filter(|a| a.resource == key)
+                .map(|a| (a.allocation_id.clone(), (a.step, a.target)))
+                .collect();
+            for (id, (step, _)) in &applied {
+                if *step >= YieldStep::Drain {
+                    gone.insert(id.clone());
+                }
+            }
+            run.steps.push(applied.clone());
+            run.admission.push(
+                decision.resources[&key]
+                    .admission
+                    .as_ref()
+                    .and_then(|admission| admission.code().map(str::to_owned)),
+            );
+        }
+        run
+    }
+
+    /// RAM, or with `gpu` GPU memory at half the sizes, as `memory_run` takes them.
+    fn sized(gpu: bool, mib: u64) -> u64 {
+        if gpu { mib / 2 } else { mib }
+    }
+
+    /// Whether a run never steps `id`'s memory.
+    fn untouched(run: &MemoryRun, id: &str) -> bool {
+        run.of(id).iter().all(|(step, _)| *step == YieldStep::None)
+    }
+
+    /// Modes are per job (Principle II): on a node whose mode is Performance or Aggressive, a
+    /// Yield First job gives memory back for Yield First's target over all own memory, as on a
+    /// Yield First node: for the margin alone, for more than it holds and at a floor breach. The
+    /// Performance job beside it is never stepped, and the yield holds no admission there. RAM and
+    /// GPU memory alike.
+    #[test]
+    fn a_yield_first_job_gives_back_memory_on_a_performance_node() {
+        use ContentionMode::*;
+        for gpu in [false, true] {
+            // Own work beside 4000 MiB of user 4242's: Yield First's target is the 27 000 MiB
+            // left above the floor less its 6 200 MiB margin (on GPU memory 13 000 less 3 000).
+            // The margin alone asks 1 200 MiB of the Yield First job (1 000 MiB), the second case
+            // more than it holds, and the third breaches the floor.
+            for (eager, ram, vram, breach) in [
+                (18_000, 2800, 1000, false),
+                (22_000, 0, 0, false),
+                (24_000, 0, 0, true),
+            ] {
+                let first = if gpu { vram } else { ram };
+                let jobs = [
+                    held("gentle", YieldFirst, sized(gpu, 4000)),
+                    held("eager", Performance, sized(gpu, eager)),
+                ];
+                let run =
+                    |node| memory_run(node, gpu, &jobs, sized(gpu, 4000), None, &|_| true, 120);
+                let there = run(YieldFirst);
+                assert_eq!(
+                    there.first("gentle"),
+                    Some((YieldStep::Hint, Some(first))),
+                    "gpu {gpu}, {eager}"
+                );
+                for node in [Performance, Aggressive] {
+                    let here = run(node);
+                    assert_eq!(
+                        here.of("gentle"),
+                        there.of("gentle"),
+                        "gpu {gpu}, {eager}, {node:?}"
+                    );
+                    assert!(untouched(&here, "eager"), "gpu {gpu}, {eager}, {node:?}");
+                    if !breach {
+                        assert!(
+                            here.admission
+                                .iter()
+                                .all(|code| code.as_deref() != Some("admission_own_work_yielding")),
+                            "gpu {gpu}, {eager}, {node:?}: {:?}",
+                            here.admission
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same for a Neutral job (Principle II): on a Performance node it gives way at a floor
+    /// breach as on a Neutral node, also beside a Yield First job, which gives way as on a Yield
+    /// First node. The Performance job keeps its memory (FR-023).
+    #[test]
+    fn a_neutral_job_gives_back_memory_on_a_performance_node() {
+        use ContentionMode::*;
+        for gpu in [false, true] {
+            let external = sized(gpu, 4000);
+            let jobs = [
+                held("gentle", Neutral, sized(gpu, 4000)),
+                held("eager", Performance, sized(gpu, 24_000)),
+            ];
+            let here = memory_run(Performance, gpu, &jobs, external, None, &|_| true, 120);
+            let there = memory_run(Neutral, gpu, &jobs, external, None, &|_| true, 120);
+            assert_eq!(here.of("gentle"), there.of("gentle"), "gpu {gpu}");
+            assert_eq!(
+                here.first("gentle"),
+                Some((YieldStep::Hint, Some(sized(gpu, 4000) - 1000))),
+                "gpu {gpu}"
+            );
+            assert!(untouched(&here, "eager"), "gpu {gpu}");
+            // Beside a Yield First job: each gives way at its own mode's level.
+            let jobs = [
+                held("first", YieldFirst, sized(gpu, 500)),
+                held("gentle", Neutral, sized(gpu, 6000)),
+                held("eager", Performance, sized(gpu, 22_000)),
+            ];
+            let here = memory_run(Performance, gpu, &jobs, external, None, &|_| true, 120);
+            let neutral = memory_run(Neutral, gpu, &jobs, external, None, &|_| true, 120);
+            let yield_first = memory_run(YieldFirst, gpu, &jobs, external, None, &|_| true, 120);
+            assert_eq!(here.of("gentle"), neutral.of("gentle"), "gpu {gpu}");
+            assert!(!here.of("gentle").is_empty(), "gpu {gpu}");
+            assert_ne!(here.of("gentle"), yield_first.of("gentle"), "gpu {gpu}");
+            assert_eq!(here.first("first"), yield_first.first("first"), "gpu {gpu}");
+            assert!(untouched(&here, "eager"), "gpu {gpu}");
+        }
+    }
+
+    /// A job in Performance keeps its memory beside another user's on every node mode: it is not
+    /// hinted, drained or sent TERM for Yield First's margin, beside gentler jobs or alone, or at a
+    /// floor breach, where the kernel decides (FR-023, FR-030). Alone above a Yield First node's
+    /// target, that node's admission stays closed.
+    #[test]
+    fn a_performance_job_keeps_its_memory_whatever_the_node_mode() {
+        use ContentionMode::*;
+        for gpu in [false, true] {
+            let external = sized(gpu, 4000);
+            for node in [YieldFirst, Neutral, Performance, Aggressive] {
+                for eager in [18_000, 22_000, 24_000, 28_000] {
+                    for beside in [None, Some(YieldFirst), Some(Neutral)] {
+                        let mut jobs = vec![held("eager", Performance, sized(gpu, eager))];
+                        if let Some(mode) = beside {
+                            jobs.push(held("gentle", mode, sized(gpu, 2000)));
+                        }
+                        let run = memory_run(node, gpu, &jobs, external, None, &|_| true, 80);
+                        assert!(
+                            untouched(&run, "eager"),
+                            "gpu {gpu}, {node:?}, {eager} beside {beside:?}: {:?}",
+                            run.of("eager")
+                        );
+                    }
+                }
+            }
+            let jobs = [held("eager", Performance, sized(gpu, 22_000))];
+            let run = memory_run(YieldFirst, gpu, &jobs, external, None, &|_| true, 80);
+            assert!(untouched(&run, "eager"), "gpu {gpu}");
+            assert!(
+                run.admission.iter().all(Option::is_some),
+                "gpu {gpu}: {:?}",
+                run.admission
+            );
+        }
+    }
+
+    /// The operator envelope still steps a Performance job's memory on every node mode, for own
+    /// memory beyond it and no more: never for Yield First's margin, and its step holds while the
+    /// memory reading is unknown. On CPU the envelope steps no Performance job (FR-030, FR-057,
+    /// 006 FR-007a; `the_envelope_steps_a_performance_job_on_memory_only`).
+    #[test]
+    fn the_envelope_steps_a_performance_jobs_memory_whatever_the_node_mode() {
+        use ContentionMode::*;
+        for gpu in [false, true] {
+            // Beside 8000 MiB of user 4242's, Yield First's target is 16 800 MiB, below the
+            // envelope of 17 500 MiB: the Yield First job gives all it holds, and the Performance
+            // job only what own memory holds beyond the envelope.
+            let jobs = [
+                held("gentle", YieldFirst, sized(gpu, 2000)),
+                held("eager", Performance, sized(gpu, 18_000)),
+            ];
+            let (external, envelope) = (sized(gpu, 8000), sized(gpu, 17_500));
+            for node in [YieldFirst, Neutral, Performance, Aggressive] {
+                let run = memory_run(node, gpu, &jobs, external, Some(envelope), &|_| true, 80);
+                assert_eq!(
+                    run.first("gentle"),
+                    Some((YieldStep::Hint, Some(0))),
+                    "gpu {gpu}, {node:?}"
+                );
+                assert!(!run.of("eager").is_empty(), "gpu {gpu}, {node:?}");
+                assert!(
+                    run.of("eager")
+                        .iter()
+                        .all(|step| *step == (YieldStep::Hint, Some(envelope))),
+                    "gpu {gpu}, {node:?}: {:?}",
+                    run.of("eager")
+                );
+                let unknown =
+                    memory_run(node, gpu, &jobs, external, Some(envelope), &|i| i < 10, 80);
+                assert!(
+                    unknown.steps[9..]
+                        .iter()
+                        .all(|steps| steps.get("eager") == Some(&(YieldStep::Hint, Some(envelope)))),
+                    "gpu {gpu}, {node:?}: {:?}",
+                    unknown.of("eager")
+                );
+                let roomy = memory_run(
+                    node,
+                    gpu,
+                    &jobs,
+                    external,
+                    Some(sized(gpu, 30_000)),
+                    &|_| true,
+                    80,
+                );
+                assert!(untouched(&roomy, "eager"), "gpu {gpu}, {node:?}");
+            }
+        }
+    }
+
+    /// Unknown memory is never free (FR-008, Principle III): on a Performance node, escalation
+    /// past the unknown window reaches a gentler job beside a Performance job as on a node of its
+    /// own mode. On no node does it reach the Performance job, and admission stays closed while
+    /// the reading is unknown.
+    #[test]
+    fn unknown_memory_escalates_to_a_gentler_job_on_a_performance_node() {
+        use ContentionMode::*;
+        for gpu in [false, true] {
+            let external = sized(gpu, 4000);
+            let known = |i: u64| i < 4;
+            for gentle in [YieldFirst, Neutral] {
+                let jobs = [
+                    held("gentle", gentle, sized(gpu, 4000)),
+                    held("eager", Performance, sized(gpu, 18_000)),
+                ];
+                let here = memory_run(Performance, gpu, &jobs, external, None, &known, 80);
+                let there = memory_run(gentle, gpu, &jobs, external, None, &known, 80);
+                assert_eq!(
+                    here.of("gentle"),
+                    there.of("gentle"),
+                    "gpu {gpu}, {gentle:?}"
+                );
+                assert!(
+                    here.steps[4..]
+                        .iter()
+                        .any(|steps| steps.contains_key("gentle")),
+                    "gpu {gpu}, {gentle:?}"
+                );
+                assert!(untouched(&here, "eager"), "gpu {gpu}, {gentle:?}");
+                assert!(
+                    here.admission[4..].iter().all(Option::is_some),
+                    "gpu {gpu}, {gentle:?}: {:?}",
+                    here.admission
+                );
+                // A gentler node escalates to its gentler job and never to the Performance job.
+                assert!(untouched(&there, "eager"), "gpu {gpu}, {gentle:?}");
+            }
+            let alone = [held("eager", Performance, sized(gpu, 18_000))];
+            for node in [YieldFirst, Neutral, Performance] {
+                let run = memory_run(node, gpu, &alone, external, None, &known, 80);
+                assert!(untouched(&run, "eager"), "gpu {gpu}, {node:?}");
+                assert!(
+                    run.admission[4..].iter().all(Option::is_some),
+                    "gpu {gpu}, {node:?}"
+                );
+            }
+        }
+    }
 }
 
 /// Whole-task holds: CPU and GPU compute take no rate cap (FR-089, R89).

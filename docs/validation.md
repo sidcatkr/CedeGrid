@@ -918,6 +918,25 @@ passed as before, and a first `cedegrid run` straight after the install started 
 local agent, ran the work and ended `completed` with exit 0, with nothing set up in between
 (SC-012: pass).
 
+### 003 gates on the test host (`64a8aa5`, `8d15814`)
+
+On 2026-11-29, before the test host's Linux moved from its NVMe SSD to its HDD, these 003 gates
+ran on the SSD (details in `specs/003-everyday-cli/native-gates.md`):
+
+- G5 overhead (SC-003): CPU benchmark 1.0012 and GPU benchmark 0.9957 of bare under `run`:
+  pass.
+- G4 descendants: forked and daemonized children stop with the run; a setgid program and work
+  through the user's service manager are untouched: pass.
+- G8 scan cost (SC-009): +7.4% of one core with 10,000 threads of another account: fail. The
+  run-queue scan read every thread of each process it visited; `44bfbe8` bounds threads within a
+  process.
+- T084 pinned contender: the grant kept every CPU because a Yield First run on a node whose
+  default is Performance took its share from the node's mode, a breach of Principle II's "modes
+  are per job"; fixed for CPU and GPU compute in `c1b0b64` and `19b19f3`.
+
+The remaining 003 gates run on the HDD; CPU and GPU numbers are comparable across the move,
+storage-sensitive ones are not.
+
 ## Rules for validation runs
 
 - Report these statuses separately:

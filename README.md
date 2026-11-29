@@ -38,6 +38,8 @@ refuses to run as root and says when `~/.local/bin` is not on `PATH`. Then:
 cedegrid run python3 train.py
 ```
 
+No configuration file is needed for that; see [First run](#first-run).
+
 Other ways to install the same version:
 
 - **Homebrew**, on macOS or Linux: `brew install sidcatkr/cedegrid/cedegrid`. The formula
@@ -65,6 +67,46 @@ compiler:
 cargo build --release --locked
 ./target/release/cedegrid --version
 ```
+
+## First run
+
+`cedegrid run` starts work under CedeGrid through your own local agent, and starts that agent
+first when none runs:
+
+```sh
+cedegrid run python3 train.py
+cedegrid run --mode yield_first -- make -j8
+```
+
+It prints whether the run went to your System mode agent or a local one and, when the run is
+tracked rather than contained, one line saying why. Then it shows the output. Ctrl-C once stops
+the run and shows it drain, a second time ends it at once, and a third time leaves the viewer
+while the agent finishes the stop. With `-d` the run continues in the background:
+
+```sh
+cedegrid run -d python3 train.py
+cedegrid ps              # your runs: state, control level, modes, CPU, RAM, GPU, step and reason
+cedegrid logs RUN -f     # the run's output; leaving the viewer does not affect the run
+cedegrid top             # host resources, your runs and the reason for each step, live
+cedegrid stop RUN        # drain, then end; --force ends it at once
+```
+
+Every command takes `--json`. CedeGrid refuses to run as root: run each command as your own
+user, without `sudo`.
+
+Settings for one script go in `./cedegrid.toml`, written by `cedegrid setup train.py` or by
+`--save` on a run. A flag on the command line wins over that entry, the entry over the host's
+setup, and the setup over the built-in default. `cedegrid run --explain python3 train.py`
+prints each value the run uses and where it comes from before starting it; `--explain` with no
+command prints them and starts nothing. `cedegrid doctor` checks the host and gives a fix for
+each failed check, including the control level runs get here.
+
+When `ps` or `top` says a run is bottlenecked on one thread, the run keeps one core busy and
+leaves most of its other granted cores idle. `--threads auto` sets `OMP_NUM_THREADS`,
+`MKL_NUM_THREADS` and `OPENBLAS_NUM_THREADS` to the granted core count when the cause is one of
+those variables set to 1. When the work is many independent pieces, such as one input file or
+one parameter set each, submit them as separate tasks, with the SDKs or one `cedegrid run` each,
+instead of one run that loops over them.
 
 ## Build and use
 

@@ -620,6 +620,9 @@ struct Interval<'a> {
     cpu_yield: Option<ContentionMode>,
     /// The same on GPU compute, per device, set by the ladder (Principle II).
     gpu_yield: BTreeMap<String, ContentionMode>,
+    /// The same on RAM and each device's memory, set by the ladder: running memory work gives
+    /// way at that mode's target, as on a node of that mode (Principle II).
+    memory_yield: BTreeMap<ResourceKey, ContentionMode>,
     /// CedeGrid's own CPU this interval: own work's side, out of external usage (FR-069).
     cedegrid_cpu: u64,
     /// CPU contention has fully ended: Yield First and Neutral return CPU in one move,
@@ -756,6 +759,7 @@ impl<'a> Interval<'a> {
             cpu_own_hold: false,
             cpu_yield: None,
             gpu_yield: BTreeMap::new(),
+            memory_yield: BTreeMap::new(),
             cedegrid_cpu: 0,
             cpu_contention_ended: false,
             cpu_new_only: false,

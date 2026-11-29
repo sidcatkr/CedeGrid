@@ -550,8 +550,14 @@ impl<'a> Interval<'a> {
         // A gentler running job yields on CPU at its own mode, as on a node of that mode
         // (Principle II).
         let yielding = kind == ResourceKind::Cpu && self.cpu_yield.is_some();
-        let mode = match self.cpu_yield {
-            Some(mode) if yielding => mode,
+        // On memory it gives way at its own mode's target, as on a node of that mode.
+        let memory_yield = self.memory_yield_mode(&key);
+        if let Some(mode) = memory_yield {
+            self.memory_yield.insert(key.clone(), mode);
+        }
+        let mode = match (self.cpu_yield, memory_yield) {
+            (Some(mode), _) if yielding => mode,
+            (_, Some(mode)) => mode,
             _ => governing(config, kind),
         };
         // Performance and Aggressive hold every step while a measurement is unknown and never
@@ -636,6 +642,7 @@ impl<'a> Interval<'a> {
         // and Aggressive, whatever the governing mode, as without CedeGrid; the kernel decides at
         // exhaustion. The envelope still applies in full.
         let mut keeps_mode_memory = false;
+        let mut floor_bound = u64::MAX;
         if floor_breach {
             let protected = input
                 .allocations
@@ -651,8 +658,8 @@ impl<'a> Interval<'a> {
                 judged_total.saturating_sub(amount_of(&key, envelope))
             });
             keeps_mode_memory = envelope_excess == 0;
-            usage_excess =
-                usage_excess.min(judged_total.saturating_sub(protected).max(envelope_excess));
+            floor_bound = judged_total.saturating_sub(protected).max(envelope_excess);
+            usage_excess = usage_excess.min(floor_bound);
         }
         // What own work holds beyond the operator envelope, which steps jobs of every mode except
         // on CPU in Performance and Aggressive (006 FR-007a).
@@ -679,6 +686,32 @@ impl<'a> Interval<'a> {
         if usage_excess > 0 && !yielding {
             note_excess(&mut self.over_target, &key, usage_excess);
         }
+        // Reclaim episodes, like admission, follow the node's own excess.
+        let node_excess = usage_excess;
+        // Memory gives way by levels (Principle II, FR-023, FR-030): where a gentler job yields
+        // at its own mode's target, each mode's jobs are asked what that mode's target needs over
+        // all own memory, the gentlest first, as on a node of that mode; jobs in Performance and
+        // Aggressive are asked only for own memory beyond the envelope, whatever the node's mode.
+        // A level's gap is how much less than the excess its jobs are asked.
+        let mut level_gaps = BTreeMap::new();
+        let mut level_targets = BTreeMap::new();
+        if kind.is_memory() {
+            let need = |target: u64| judged_total.saturating_sub(target).min(floor_bound);
+            if let Some(gentlest) = memory_yield {
+                for mode in [ContentionMode::YieldFirst, ContentionMode::Neutral] {
+                    if mode >= gentlest {
+                        level_targets.insert(mode, self.memory_target_for(&key, mode));
+                    }
+                }
+                usage_excess = usage_excess.max(need(level_targets[&gentlest]));
+                for (mode, target) in &level_targets {
+                    level_gaps.insert(*mode, usage_excess.saturating_sub(need(*target)));
+                }
+            }
+            for mode in [ContentionMode::Performance, ContentionMode::Aggressive] {
+                level_gaps.insert(mode, usage_excess.saturating_sub(envelope_excess));
+            }
+        }
         // Own usage over its target while the budget did not fall is enforced first: no step is
         // entered until usage has stayed over the target for the dwell; then it steps with its
         // own cause (FR-011).
@@ -702,8 +735,7 @@ impl<'a> Interval<'a> {
         }
         // Opportunistic work nobody can act on cannot be released first. Where all own
         // memory gives way, work that holds none of the memory is not work left (FR-024).
-        let by_holding =
-            kind != ResourceKind::Cpu && governing(config, kind) <= ContentionMode::Neutral;
+        let by_holding = kind != ResourceKind::Cpu && mode <= ContentionMode::Neutral;
         let opportunistic_left = input.allocations.iter().any(|a| {
             !is_guaranteed(a)
                 && amount_of(&key, &self.charges[&a.id]) > 0
@@ -755,7 +787,15 @@ impl<'a> Interval<'a> {
         } else {
             amount_of(&key, &self.budget).saturating_sub(judged_total) / held_back
         };
-        if kind.is_memory() && (floor_breach || usage_excess > 0) {
+        // A gentler job's held step rises only toward its own level's target.
+        let level_spare = level_targets
+            .iter()
+            .map(|(mode, target)| {
+                let spare = target.saturating_sub(judged_total);
+                (*mode, spare.checked_div(held_back).unwrap_or(0))
+            })
+            .collect();
+        if kind.is_memory() && (floor_breach || node_excess > 0) {
             self.next.reclaiming.insert(key.clone());
         }
         Frame {
@@ -763,6 +803,7 @@ impl<'a> Interval<'a> {
             key,
             kind,
             measurement_known,
+            measured: !held,
             cause,
             critical,
             timing,
@@ -780,6 +821,46 @@ impl<'a> Interval<'a> {
             save_progress,
             keeps_mode_memory,
             envelope_excess,
+            level_gaps,
+            level_spare,
+        }
+    }
+
+    /// The gentlest running job's mode on a memory resource, where it is below Performance and
+    /// the node's mode there is Performance or Aggressive (Principle II).
+    fn memory_yield_mode(&self, key: &ResourceKey) -> Option<ContentionMode> {
+        let kind = key.kind();
+        if !kind.is_memory() || governing(self.config, kind) < ContentionMode::Performance {
+            return None;
+        }
+        self.input
+            .allocations
+            .iter()
+            .filter(|a| {
+                a.phase == AllocationPhase::Running
+                    && match key {
+                        ResourceKey::GpuMemory(uuid) => {
+                            self.charges[&a.id].gpu_memory_mib.contains_key(uuid)
+                        }
+                        _ => true,
+                    }
+            })
+            .map(|a| self.allocation_modes[&a.id][&kind])
+            .min()
+            .filter(|mode| *mode < ContentionMode::Performance)
+    }
+
+    /// The target own memory gives way to for jobs of `mode`: a gentler job's own mode's where
+    /// it yields at that mode's, as a node of that mode computes it (Principle II); otherwise,
+    /// and while the resource is unknown, the node's budget.
+    fn memory_target_for(&self, key: &ResourceKey, mode: ContentionMode) -> u64 {
+        match self.mode_targets.get(key) {
+            Some(targets)
+                if self.memory_yield.contains_key(key) && mode < ContentionMode::Performance =>
+            {
+                targets[&mode]
+            }
+            _ => amount_of(key, &self.budget),
         }
     }
 
@@ -927,10 +1008,14 @@ impl<'a> Interval<'a> {
                 }
             })
             .collect();
-        // A job in Performance or Aggressive keeps its memory at a floor breach and yields no
-        // CPU, running or reserved, not even for the operator envelope, whatever the governing
-        // mode (FR-023, FR-030, 006 FR-007a).
-        if frame.keeps_mode_memory || kind == ResourceKind::Cpu {
+        // A job in Performance or Aggressive yields no CPU, running or reserved, not even for the
+        // operator envelope; its running memory yields only for the envelope, and at a floor
+        // breach its reservation keeps its memory too, whatever the governing mode (FR-023,
+        // FR-030, 006 FR-007a).
+        if kind == ResourceKind::Cpu
+            || frame.keeps_mode_memory
+            || !pending_pass && frame.envelope_excess == 0
+        {
             victims.retain(|v| v.mode < ContentionMode::Performance);
         }
         victim_order(&mut victims, needed);
@@ -950,7 +1035,7 @@ impl<'a> Interval<'a> {
                 });
                 if above_own_target {
                     planned.insert(victim.id.clone());
-                    self.plan_victim(frame, victim, pending_pass, false, &mut 0);
+                    self.plan_victim(frame, victim, pending_pass, false, 0, &mut 0);
                 }
             }
             return;
@@ -1128,7 +1213,7 @@ impl<'a> Interval<'a> {
                 let mut share = asked;
                 let id = (victim.id.clone(), key.clone());
                 planned.insert(victim.id.clone());
-                self.plan_victim(frame, victim, pending_pass, false, &mut share);
+                self.plan_victim(frame, victim, pending_pass, false, 0, &mut share);
                 let paused = self
                     .next
                     .ladder
@@ -1185,11 +1270,14 @@ impl<'a> Interval<'a> {
         if !pending_pass && frame.save_progress {
             self.list_save_progress(key, &over);
         }
+        // Running work is asked by its mode's level (Principle II); reservations by the node's.
+        let gap = |mode: ContentionMode| if pending_pass { 0 } else { frame.gap(mode) };
         if over.is_empty() {
             let mut remaining = needed;
             for victim in victims {
                 planned.insert(victim.id.clone());
-                self.plan_victim(frame, victim, pending_pass, false, &mut remaining);
+                let gap = gap(victim.mode);
+                self.plan_victim(frame, victim, pending_pass, false, gap, &mut remaining);
             }
             return;
         }
@@ -1199,6 +1287,13 @@ impl<'a> Interval<'a> {
             .map_or(0, |fair| frame.own_usage.saturating_sub(*fair));
         let mut first = needed.min(excess);
         let mut rest = needed - first;
+        // A level's over-share part is the part of its own need above the fair share: the gap
+        // its part leaves, the rest of its gap falling on what it is asked beyond.
+        let first_gap = |mode: ContentionMode| {
+            needed
+                .min(excess)
+                .saturating_sub(needed.saturating_sub(gap(mode)).min(excess))
+        };
         // The over-share part, in their order, as built: each task's ask and what it counts.
         let mut parts: BTreeMap<String, OverSharePart> = BTreeMap::new();
         for id in &over {
@@ -1206,8 +1301,9 @@ impl<'a> Interval<'a> {
                 continue;
             };
             let at_turn = first;
-            let (counted, step) = self.dry_plan(frame, victim.clone(), first);
-            let asked = victim.amount.min(at_turn);
+            let at_gap = first_gap(victim.mode);
+            let (counted, step) = self.dry_plan(frame, victim.clone(), at_gap, first);
+            let asked = victim.amount.min(at_turn.saturating_sub(at_gap));
             let settled = step.is_some_and(|step| step >= YieldStep::Drain);
             if settled {
                 // A decided drain frees all the task holds, the rest of it for the remainder.
@@ -1257,15 +1353,19 @@ impl<'a> Interval<'a> {
             };
             planned.insert(victim.id.clone());
             let Some(part) = parts.get(&victim.id).copied() else {
-                self.plan_victim(frame, victim, false, false, &mut rest);
+                let gap = gap(victim.mode);
+                self.plan_victim(frame, victim, false, false, gap, &mut rest);
                 continue;
             };
             // Beyond its part it is asked what the cost order asks of it, less its own part.
             let beyond = rest.min(open.saturating_sub(part.passed));
+            let at_gap = first_gap(victim.mode);
             if part.settled || beyond == 0 || view.amount == 0 {
-                self.plan_victim(frame, victim, false, true, &mut part.at_turn.clone());
+                let mut at_turn = part.at_turn;
+                self.plan_victim(frame, victim, false, true, at_gap, &mut at_turn);
                 continue;
             }
+            let beyond_gap = beyond.min(gap(victim.mode).saturating_sub(at_gap));
             // One step for both parts: its share of the excess and what it is asked beyond it.
             let before = self
                 .prev
@@ -1273,7 +1373,8 @@ impl<'a> Interval<'a> {
                 .get(&(victim.id.clone(), key.clone()))
                 .map_or(YieldStep::None, |s| s.step);
             let mut both = part.at_turn.saturating_add(beyond);
-            self.plan_victim(frame, victim.clone(), false, true, &mut both);
+            let both_gap = at_gap.saturating_add(beyond_gap);
+            self.plan_victim(frame, victim.clone(), false, true, both_gap, &mut both);
             let freed = match self.next.ladder.get(&(victim.id.clone(), key.clone())) {
                 Some(next) if next.step == YieldStep::Cap => victim
                     .amount
@@ -1288,7 +1389,7 @@ impl<'a> Interval<'a> {
                 {
                     view.amount
                 }
-                Some(_) => view.amount.min(beyond),
+                Some(_) => view.amount.min(beyond - beyond_gap),
                 None => 0,
             };
             rest = rest.saturating_sub(freed);
@@ -1413,13 +1514,20 @@ impl<'a> Interval<'a> {
                 });
             }
         }
-        let mut remaining = projected.saturating_sub(amount_of(key, &self.budget));
+        // Each mode's tasks are hinted toward their own mode's target where a gentler job yields
+        // at it, as the ladder asks them (Principle II).
+        let gentlest = self.memory_yield.get(key).copied();
+        let base = self.memory_target_for(key, gentlest.unwrap_or(ContentionMode::Aggressive));
+        let mut remaining = projected.saturating_sub(base);
         victim_order(&mut victims, remaining);
         for victim in victims {
-            if remaining == 0 {
-                break;
+            let gap = self
+                .memory_target_for(key, victim.mode)
+                .saturating_sub(base);
+            let part = victim.amount.min(remaining.saturating_sub(gap));
+            if part == 0 {
+                continue;
             }
-            let part = victim.amount.min(remaining);
             remaining -= part;
             self.plan_early_hint(frame, victim, part);
         }
@@ -1490,6 +1598,7 @@ impl<'a> Interval<'a> {
         &mut self,
         frame: &Frame,
         victim: VictimFacts,
+        gap: u64,
         remaining: u64,
     ) -> (u64, Option<YieldStep>) {
         let id = (victim.id.clone(), frame.key.clone());
@@ -1500,7 +1609,7 @@ impl<'a> Interval<'a> {
             self.next.ladder.get(&id).cloned(),
         );
         let mut left = remaining;
-        self.plan_victim(frame, victim, false, true, &mut left);
+        self.plan_victim(frame, victim, false, true, gap, &mut left);
         let step = self.next.ladder.get(&id).map(|next| next.step);
         (self.statuses, self.over_target, self.hint_deadlines) = (saved.0, saved.1, saved.2);
         match saved.3 {
@@ -1511,8 +1620,9 @@ impl<'a> Interval<'a> {
     }
 
     /// The over-share tasks on a memory resource: the shortest prefix of the victims, in victim
-    /// order, whose memory covers own memory above its fair share, as the OOM mark picks them
-    /// (FR-023). None while the share is unknown or own memory is within it.
+    /// order, whose memory covers own memory above its fair share, as the OOM mark picks them,
+    /// which never picks a job in Performance or Aggressive (FR-023, FR-030). None while the share
+    /// is unknown or own memory is within it.
     fn over_share(&self, key: &ResourceKey, victims: &[VictimFacts], own: u64) -> Vec<String> {
         let Some(excess) = key
             .kind()
@@ -1524,7 +1634,11 @@ impl<'a> Interval<'a> {
         else {
             return Vec::new();
         };
-        let mut ordered = victims.to_vec();
+        let mut ordered: Vec<VictimFacts> = victims
+            .iter()
+            .filter(|v| v.mode < ContentionMode::Performance)
+            .cloned()
+            .collect();
         victim_order(&mut ordered, excess);
         let mut covered = 0u64;
         let mut over = Vec::new();
@@ -1559,13 +1673,15 @@ impl<'a> Interval<'a> {
             .map(|targets| targets[&mode].max(kept_cpu(kind, allocation)).max(fair))
     }
 
-    /// One victim's next step on a resource, and what it frees of `remaining`.
+    /// One victim's next step on a resource, asked `remaining` less `gap`, and what it frees of
+    /// `remaining`.
     fn plan_victim(
         &mut self,
         frame: &Frame,
         victim: VictimFacts,
         pending_pass: bool,
         over_share: bool,
+        gap: u64,
         remaining: &mut u64,
     ) {
         let (input, prev, now) = (self.input, self.prev, self.now);
@@ -1578,9 +1694,15 @@ impl<'a> Interval<'a> {
             .and_then(|a| self.ceiling(key, a))
             .filter(|_| !pending_pass);
         let own_excess = limit.map_or(0, |limit| (victim.amount + kept).saturating_sub(limit));
-        // A gentler job's CPU yield beside a node in Performance or Aggressive holds no admission
+        // Memory of a job in Performance or Aggressive yields only for the envelope (FR-030).
+        let own_excess = if kind.is_memory() && victim.mode >= ContentionMode::Performance {
+            own_excess.min(frame.envelope_excess)
+        } else {
+            own_excess
+        };
+        // A gentler job's yield beside a node in Performance or Aggressive holds no admission
         // there, which is as plain Linux would start work (006 FR-007a).
-        if own_excess > 0 && !(kind == ResourceKind::Cpu && self.cpu_yield.is_some()) {
+        if own_excess > 0 && !self.gentle_step(&victim.id, key) {
             note_excess(&mut self.over_target, key, own_excess);
         }
         // CPU takes no rate cap, so running CPU work is held back by whole tasks (FR-089): a job
@@ -1592,7 +1714,8 @@ impl<'a> Interval<'a> {
         } else {
             own_excess
         };
-        let excess = (*remaining).max(own_excess);
+        let asked = remaining.saturating_sub(gap);
+        let excess = asked.max(own_excess);
         let mut state = prev.ladder.get(&(victim.id.clone(), key.clone()));
         // A CPU drain planned while the allocation was pending cancelled its reservation; if
         // it runs anyway, it is re-planned as running work, which CPU contention alone never
@@ -1671,7 +1794,7 @@ impl<'a> Interval<'a> {
                 unavailable,
                 excess: if contended { excess } else { 0 },
                 external: frame.external,
-                measurement_known: frame.measurement_known,
+                measurement_known: frame.known_for(victim.mode),
                 cause: frame.cause,
                 usage: (kind == ResourceKind::Cpu && !pending_pass)
                     .then(|| victim.amount.saturating_add(kept)),
@@ -1686,7 +1809,7 @@ impl<'a> Interval<'a> {
                     } else {
                         victim
                             .amount
-                            .saturating_add(frame.spare_share)
+                            .saturating_add(frame.spare_for(victim.mode))
                             .saturating_add(kept)
                     }
                     .min(limit.unwrap_or(u64::MAX)),
@@ -1764,7 +1887,7 @@ impl<'a> Interval<'a> {
         if over_share && kind.is_memory() && step.is_some_and(|step| step >= YieldStep::Drain) {
             *remaining = remaining.saturating_sub(victim.amount);
         } else if waiting {
-            *remaining = remaining.saturating_sub(victim.amount.min(*remaining));
+            *remaining = remaining.saturating_sub(victim.amount.min(asked));
         } else if let Some(next) = &decision.state {
             // A newly applied step, or a cap lowered below usage, is expected to release its
             // share; the next observation shows whether it did. Without counting a lowered
@@ -1774,7 +1897,7 @@ impl<'a> Interval<'a> {
                     .saturating_sub(next.target.unwrap_or(victim.amount + kept)),
                 _ if next.step <= before => 0,
                 YieldStep::Pause | YieldStep::Drain | YieldStep::Terminate => victim.amount,
-                _ => victim.amount.min(*remaining),
+                _ => victim.amount.min(asked),
             };
             *remaining = remaining.saturating_sub(freed);
         }
@@ -1846,6 +1969,7 @@ impl<'a> Interval<'a> {
             ) {
                 continue;
             }
+            let mode = self.allocation_modes[&allocation.id][&kind];
             let decision = plan_step(
                 Some(state),
                 &LadderInput {
@@ -1865,13 +1989,13 @@ impl<'a> Interval<'a> {
                         .unwrap_or_default(),
                     excess: 0,
                     external: frame.external,
-                    measurement_known: frame.measurement_known
+                    measurement_known: frame.known_for(mode)
                         && !self.unknown_allocations.contains(id),
                     cause: frame.cause,
                     target: None,
                     usage: None,
                 },
-                &frame.timing_for(config, self.allocation_modes[&allocation.id][&kind]),
+                &frame.timing_for(config, mode),
                 now,
             );
             if let Some(next) = decision.state {
@@ -2495,6 +2619,8 @@ struct Frame {
     key: ResourceKey,
     kind: ResourceKind,
     measurement_known: bool,
+    /// The measurement is known this interval, without the unknown window's escalation.
+    measured: bool,
     cause: YieldCause,
     external: u64,
     critical: bool,
@@ -2519,9 +2645,39 @@ struct Frame {
     /// Own work beyond the operator envelope, the only excess jobs in Performance and
     /// Aggressive pay (FR-030, FR-057).
     envelope_excess: u64,
+    /// On memory, by job mode: how much less than `usage_excess` that mode's running jobs are
+    /// asked. Empty on CPU (Principle II, FR-030).
+    level_gaps: BTreeMap<ContentionMode, u64>,
+    /// Where gentler jobs yield memory at their own modes' targets: each such mode's part of
+    /// what its target allows beyond own memory, toward which its held steps rise.
+    level_spare: BTreeMap<ContentionMode, u64>,
 }
 
 impl Frame {
+    /// How much less than the running excess a job of `mode` is asked.
+    fn gap(&self, mode: ContentionMode) -> u64 {
+        self.level_gaps.get(&mode).copied().unwrap_or(0)
+    }
+
+    /// A job of `mode`'s part of the room toward which its held step rises.
+    fn spare_for(&self, mode: ContentionMode) -> u64 {
+        self.level_spare
+            .get(&mode)
+            .copied()
+            .unwrap_or(self.spare_share)
+    }
+
+    /// Whether a job of `mode` acts on the measurement: memory steps of jobs in Performance and
+    /// Aggressive hold while it is unknown and never escalate for it, whatever the node's mode
+    /// (FR-008, FR-022, FR-030).
+    fn known_for(&self, mode: ContentionMode) -> bool {
+        if self.kind.is_memory() && mode >= ContentionMode::Performance {
+            self.measured
+        } else {
+            self.measurement_known
+        }
+    }
+
     /// The resource's timing at a job's own mode's pace: each job yields and
     /// rises at its own mode's pace, and once CPU contention has fully ended
     /// it rises after the dwell alone (FR-034).
