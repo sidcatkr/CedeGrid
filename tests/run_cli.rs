@@ -242,7 +242,19 @@ impl Home {
             "{} is too long for a socket",
             home.socket().display()
         );
+        home.write_config("");
         home
+    }
+
+    /// The agent's configuration: a small RAM floor, so a host or container with little memory
+    /// still admits the tests' small runs, then `extra`.
+    fn write_config(&self, extra: &str) {
+        fs::create_dir_all(self.config().parent().unwrap()).unwrap();
+        fs::write(
+            self.config(),
+            format!("config_version = 1\n\n[ram]\nreserve_mib = 256\nreserve_percent = 0\n{extra}"),
+        )
+        .unwrap();
     }
 
     fn path(&self) -> &Path {
@@ -735,12 +747,7 @@ fn concurrent_first_runs_share_one_agent() {
 #[test]
 fn a_local_agent_exits_when_idle_and_removes_its_socket() {
     let home = Home::new();
-    fs::create_dir_all(home.config().parent().unwrap()).unwrap();
-    fs::write(
-        home.config(),
-        "config_version = 1\n\n[local]\nidle_exit_s = 2\n",
-    )
-    .unwrap();
+    home.write_config("\n[local]\nidle_exit_s = 2\n");
     let job = ticker(30);
     let mut viewer = Process::spawn(home.command(&with_job(&["run", "--"], &job)));
     viewer.wait_for_output("tick-0\n", LIMIT);
@@ -1073,12 +1080,7 @@ fn a_one_thread_run_on_many_cores_is_flagged_as_a_bottleneck() {
         return;
     }
     let home = Home::new();
-    fs::create_dir_all(home.config().parent().unwrap()).unwrap();
-    fs::write(
-        home.config(),
-        "config_version = 1\n\n[bottleneck]\nwindow_intervals = 2\n",
-    )
-    .unwrap();
+    home.write_config("\n[bottleneck]\nwindow_intervals = 2\n");
     let job = vec![
         python(),
         "-c".to_owned(),

@@ -581,7 +581,7 @@ pub fn main(args: RunArgs) -> Result<i32> {
         return Ok(0);
     }
     // Follow the run's output until it ends (FR-015); Ctrl-C asks the run to stop.
-    let Some(last) = follow_to(&socket, &run_id, true, args.json)? else {
+    let Some(last) = follow_to(&socket, &run_id, true, args.json, Some(&task.resources))? else {
         // The user pressed Ctrl-C twice: the shell's code for an interrupt.
         return Ok(130);
     };
@@ -640,7 +640,7 @@ pub fn follow(
     run_id: &str,
     stop_on_interrupt: bool,
 ) -> Result<Option<serde_json::Value>> {
-    follow_to(socket, run_id, stop_on_interrupt, false)
+    follow_to(socket, run_id, stop_on_interrupt, false, None)
 }
 
 /// As `follow`; with `output_to_stderr`, the run's standard output goes to stderr too, so
@@ -651,6 +651,7 @@ pub fn follow_to(
     run_id: &str,
     stop_on_interrupt: bool,
     output_to_stderr: bool,
+    asked: Option<&Resources>,
 ) -> Result<Option<serde_json::Value>> {
     use std::io::Write;
     use std::sync::atomic::Ordering;
@@ -668,6 +669,8 @@ pub fn follow_to(
     let mut handled = 0;
     // The run's flags are read every few seconds; a bottleneck is said once (FR-062).
     let (mut flags_read_at, mut bottleneck_said) = (Instant::now(), false);
+    // A run still waiting for admission after a few seconds says why, once.
+    let (viewer_started, mut wait_said) = (Instant::now(), false);
     loop {
         if !bottleneck_said && flags_read_at.elapsed() >= Duration::from_secs(5) {
             flags_read_at = Instant::now();
@@ -704,6 +707,13 @@ pub fn follow_to(
         if let Some(whole) = reply["run_id"].as_str() {
             run_id = whole.to_owned();
         }
+        if !wait_said
+            && reply["state"] == "starting"
+            && viewer_started.elapsed() >= Duration::from_secs(3)
+        {
+            wait_said = true;
+            eprintln!("cedegrid: run {run_id} {}", waiting_reason(socket, asked));
+        }
         let out = reply["stdout"].as_str().unwrap_or_default();
         let err = reply["stderr"].as_str().unwrap_or_default();
         if !out.is_empty() && output_to_stderr {
@@ -729,6 +739,42 @@ pub fn follow_to(
         if drained {
             std::thread::sleep(Duration::from_millis(200));
         }
+    }
+}
+
+/// Why the agent has not started a run yet, from its last decision's reasons.
+#[cfg(unix)]
+fn waiting_reason(socket: &Path, asked: Option<&Resources>) -> String {
+    let top = ask(socket, &serde_json::json!({"op": "top"})).unwrap_or_default();
+    let mut why: Vec<String> = top["reasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|reason| reason["text"].as_str().map(str::to_owned))
+        .collect();
+    // What the run asks beside what the agent can admit now says which resource holds it.
+    let room = &top["headroom"];
+    if let Some(asked) = asked {
+        for (name, wanted, free, unit) in [
+            (
+                "CPU",
+                asked.cpu_millicores,
+                room["cpu_millicores"].as_u64(),
+                "millicores",
+            ),
+            ("RAM", asked.ram_mib, room["ram_mib"].as_u64(), "MiB"),
+        ] {
+            if let Some(free) = free.filter(|free| *free < wanted) {
+                why.push(format!(
+                    "it asks {wanted} {unit} of {name} and the agent can admit {free} now"
+                ));
+            }
+        }
+    }
+    if why.is_empty() {
+        "is waiting for the agent to admit it".to_owned()
+    } else {
+        format!("is waiting for admission: {}", why.join("; "))
     }
 }
 

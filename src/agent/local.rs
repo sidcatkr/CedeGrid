@@ -59,6 +59,8 @@ struct Seen {
     /// Each allocation's modes, usage, steps and granted cores, by assignment ID.
     runs: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
     reasons: Vec<crate::model::ReasonCode>,
+    /// What the agent can admit now, after one charge per allocation.
+    headroom: serde_json::Value,
 }
 
 /// A whole run ID's length: `run-` and 32 hex digits.
@@ -332,10 +334,25 @@ impl LocalCoordinator {
             .seen
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Seen {
+            headroom: json!({
+                "cpu_millicores": decision.admission_headroom.cpu_millicores,
+                "ram_mib": decision.admission_headroom.ram_mib,
+                "gpu_memory_mib": decision.admission_headroom.gpu_memory_mib,
+            }),
             observed_at_unix_ms: Some(snapshot.observed_at_unix_ms),
             host,
             runs,
-            reasons: decision.reason_codes.clone(),
+            // The catalog's coded reasons, else the decision's plain ones, such as an
+            // admission hold, which may carry no code.
+            reasons: if decision.reason_codes.is_empty() {
+                decision
+                    .reasons
+                    .iter()
+                    .map(|text| crate::model::ReasonCode::new("", text.clone()))
+                    .collect()
+            } else {
+                decision.reason_codes.clone()
+            },
         };
     }
 
@@ -411,6 +428,7 @@ impl LocalCoordinator {
             "host": seen.host,
             "runs": runs,
             "reasons": seen.reasons,
+            "headroom": seen.headroom,
         }))
     }
 
