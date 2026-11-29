@@ -8166,6 +8166,17 @@ mod core_lever {
         assert!(!paused(&decision));
     }
 
+    /// Every core is granted away except one: beside another user, in another CPU cgroup, who
+    /// keeps nearly every CPU busy and waits for more, Yield First keeps one (FR-048).
+    #[test]
+    fn yield_first_keeps_one_core_when_another_user_wants_every_cpu() {
+        let decision = run_beside(ContentionMode::YieldFirst, 7900, Some(4000), None);
+        let cpus = granted(&decision);
+        assert!(!cpus.is_empty(), "{cpus:?}");
+        assert!(cpus.len() <= 2, "{cpus:?}");
+        assert!(!paused(&decision));
+    }
+
     /// A user waiting for the first core gets it: the granted cores move off the CPUs it may
     /// use, still the fair share's two cores (FR-056).
     #[test]

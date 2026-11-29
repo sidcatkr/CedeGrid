@@ -333,8 +333,8 @@ Root refusal (FR-082, SC-011):
 - [X] T088 [P] [US5] Test first in tests/control_level.rs (`control_level_ignores_sudo`): detection gives the same level with and without `SUDO_UID`, `SUDO_USER` and `SUDO_COMMAND` set and for any install path, and its recorded inputs hold none of them. Per FR-082 (missing)
 - [X] T089 [US5] Make src/control_level.rs (T011) take only the user manager, delegation and the authorized controls, until T088 passes. Per FR-082 (missing)
   - *Done (2026-11-29):* `control_level::Inputs`, `inputs_now` and `detect_from` hold what detection reads; `detect_now` is `detect_from(&inputs_now())`, and the `systemctl --user` probe gets no `SUDO_*` variable.
-- [ ] T090 [US5] Add a step to .github/workflows/ci.yml on the Ubuntu runner: `sudo -n target/debug/cedegrid <command>` for every subcommand, expecting the one line and exit 3. Per SC-011 (missing)
-  - *In part (2026-11-29):* the step is in the `native` job on the Linux runners, with the commands read from `--help` and the hidden ones named; its first run on GitHub is pending.
+- [X] T090 [US5] Add a step to .github/workflows/ci.yml on the Ubuntu runner: `sudo -n target/debug/cedegrid <command>` for every subcommand, expecting the one line and exit 3. Per SC-011 (missing)
+  - *Done (2026-11-29):* the step is in the `native` job on the Linux runners, with the commands read from `--help` and the hidden ones named; it passed on ubuntu-22.04 and ubuntu-22.04-arm at `ea3046b`.
 - [X] T091 [US5] Extend T067's test in tests/cli.rs with `✓ runs as a user other than root`, then add the check in src/explain.rs. Per FR-071, FR-082 (missing)
 
 Install channel (FR-073, SC-012):
@@ -412,8 +412,10 @@ Item 048's converge against constitution 7.0.0 and `specs/001-contention-modes/f
   - *Done (2026-11-29):* plan.md "No same-cgroup case at Full" records why a Full run cannot share its leaf with a contender; FR-053 now asks for the same-cgroup contender at the Tracked level only.
 - [ ] T115 Add a failing test in tests/run_cli.rs before T038 for the one-line Tracked notice and the `--require-containment` refusal (exit 3). Per FR-040, US6 scenarios 2 and 3 (partial)
   - *In part (2026-11-29):* `a_tracked_run_says_so_in_one_line` and `require_containment_refuses_a_tracked_run_with_exit_3` in tests/run_cli.rs, each through a local agent of its own with `CEDEGRID_TEST_FORCE_TRACKED=1`, failed before T038's change and pass after it; `only_a_tracked_run_gets_the_one_line_notice` and `require_containment_refuses_only_tracked` in tests/control_level.rs cover the texts.
-- [ ] T116 Add to T058 (tests/run_cli.rs) the `[run."<script>"]` write, the kept comments, the read-only floors and the one-line notice naming the file. Per FR-020, FR-021, FR-026, US3 scenarios 1, 2 and 5 (partial)
-- [ ] T117 Add to T039 (tests/tracked.rs) a case showing the Tracked actuator never grants fewer than one core under cross-cgroup contention. Per FR-048, edge case "Every core is granted away except one" (partial)
+- [X] T116 Add to T058 (tests/run_cli.rs) the `[run."<script>"]` write, the kept comments, the read-only floors and the one-line notice naming the file. Per FR-020, FR-021, FR-026, US3 scenarios 1, 2 and 5 (partial)
+  - *Done (2026-11-29):* in tests/setup_script.rs, not tests/run_cli.rs: `flags_write_the_entry_and_keep_comments` (the `[run."train.py"]` write with comments kept), `floors_the_cap_and_margins_are_refused_for_a_script` and `host_wide_values_are_read_only_and_entry_values_change_in_place` (read-only floors in the interface); tests/per_job.rs asserts the one-line notice naming the file (`cedegrid: using [run."sub/train.py"] from ../cedegrid.toml`).
+- [X] T117 Add to T039 (tests/tracked.rs) a case showing the Tracked actuator never grants fewer than one core under cross-cgroup contention. Per FR-048, edge case "Every core is granted away except one" (partial)
+  - *Done (2026-11-29):* tests/tracked.rs does not exist; the case is `core_lever::yield_first_keeps_one_core_when_another_user_wants_every_cpu` in tests/contention.rs (another user in another CPU cgroup keeps 7.9 of 8 CPUs busy and waits for 4 more: the grant keeps one or two cores and pauses nothing), beside `yield_first_keeps_at_least_one_core`. The supervisor skips an empty core command (src/supervision/unix.rs), so no grant reaches the actuator below one core.
 
 ## Phase 14: Convergence (item 058, no distribution through npm or PyPI)
 
