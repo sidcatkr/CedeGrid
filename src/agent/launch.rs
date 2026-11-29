@@ -570,6 +570,7 @@ pub(super) async fn start_assignment(
         detector: Some(detector),
         bottleneck: None,
         starved_since: None,
+        last_reading: None,
     })
 }
 

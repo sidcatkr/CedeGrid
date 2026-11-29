@@ -307,6 +307,7 @@ fn reattach_supervisor(config: &Config, record: &ExecutionRecord) -> Result<Chil
         detector: Some(detector),
         bottleneck: None,
         starved_since: None,
+        last_reading: None,
     };
     send(&mut slot, &Control::Query)?;
     let deadline = Instant::now() + Duration::from_secs(2);

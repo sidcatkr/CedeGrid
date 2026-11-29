@@ -799,6 +799,8 @@ struct ChildSlot {
     bottleneck: Option<crate::bottleneck::Bottleneck>,
     /// Since when an idle-class run has been runnable with almost no CPU (003 FR-046).
     starved_since: Option<std::time::SystemTime>,
+    /// This interval's per-thread reading of the run, unknown as None.
+    last_reading: Option<crate::telemetry::ThreadReading>,
 }
 
 /// What the slot pass last read from the journal for a slot, at which change key; while the
@@ -910,8 +912,11 @@ impl ChildSlot {
             applied: self.applied.clone(),
             applied_targets: self.applied_targets.clone(),
             ram_cap: false,
-            // The launch's control level is the agent's to report (003 FR-040, FR-052).
-            tracked: false,
+            // A rootless launch is the Tracked level: no cgroup holds its RAM (003 FR-052).
+            tracked: self
+                .prepared
+                .as_ref()
+                .is_some_and(|record| record.backend == "rootless"),
             step_codes: self.step_codes.clone(),
             outside_family: self.outside_family,
             outside_reason: self.outside_reason.map(|reason| reason.code().into()),
@@ -2796,6 +2801,7 @@ mod drain_tests {
             detector: None,
             bottleneck: None,
             starved_since: None,
+            last_reading: None,
         }
     }
 
