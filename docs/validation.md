@@ -905,15 +905,19 @@ of 4096 MiB for 30 s each, more than the host's RAM and swap. CedeGrid ran all t
 time, in 64.9–66.9 s with no kill; by hand the kernel killed three of the twelve in every run
 (SC-005: pass).
 
-### Install on a clean account (`f181efc`, `45119ad`)
+### Install on a clean account (`f181efc`, `45119ad`, `25e9cf2`)
 
 The 003 gate in [native-gates.md](../specs/003-everyday-cli/native-gates.md) ran on 2026-11-26 on
 the Linux x86_64 test host as an existing non-root account, with release files built from the
 branch and served on loopback. With an empty `HOME`, `install.sh` installed the pinned 0.2.0
 binary into `~/.local/bin` (mode 755, nothing else written to `HOME`) and said the directory was
 not on `PATH`. From a tarball with one byte changed it stopped with nothing installed. The
-release build's strip step had first failed on Linux with Rust 1.98.1 (`45119ad` fixes it). The
-first `cedegrid run` waits for `run` to land, so SC-012 is not met yet.
+release build's strip step had first failed on Linux with Rust 1.98.1 (`45119ad` fixes it).
+
+On 2026-11-29 the whole gate ran again at `25e9cf2`, which has `cedegrid run`. Steps 1 to 3
+passed as before, and a first `cedegrid run` straight after the install started that `HOME`'s
+local agent, ran the work and ended `completed` with exit 0, with nothing set up in between
+(SC-012: pass).
 
 ## Rules for validation runs
 

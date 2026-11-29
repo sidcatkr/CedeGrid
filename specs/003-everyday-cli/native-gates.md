@@ -88,14 +88,23 @@ SHA256SUMS line; nothing was installed`; and the second `HOME` stays empty.
 
 ### 4. A first run
 
+The work writes a file, so the check does not depend on how `run` shows the work's output. The
+run starts this `HOME`'s own local agent, which keeps running afterwards; stop it last.
+
 ```sh
+cd "$CLEAN"
 env -i HOME="$CLEAN" PATH="$CLEAN/.local/bin:/usr/local/bin:/usr/bin:/bin" \
-  cedegrid run python3 -c 'print("first run")'
+  cedegrid run python3 -c 'open("first-run.txt", "w").write("first run\n")'
 echo "exit $?"
+cat "$CLEAN/first-run.txt"
+pkill -u "$(id -u)" -f -- "--config $CLEAN/.config/cedegrid/cedegrid.toml agent --local"
 kill "$SERVER"
 ```
 
-Pass: `first run` and exit 0, with no step between the install and this command.
+Pass: `cedegrid: run RUN-ID started through this account's local agent`, then
+`cedegrid: run RUN-ID completed` and exit 0; the file holds `first run`; and nothing was set up
+between the install and this command. Under `env -i` no user service manager answers, so the run
+reports the Tracked level; that is expected here.
 
 ### Evidence
 
@@ -109,4 +118,14 @@ release files built from `f181efc` with `45119ad`'s strip fix, served on loopbac
 | 3. Changed tarball | exit 1, `does not match its SHA256SUMS line; nothing was installed`, the second `HOME` empty | pass |
 | 4. First run | `cedegrid run` is not in this build yet | waits for `run` |
 
-SC-012 is not met until step 4 passes.
+2026-11-29, the same host and account, all four steps again with release files built from
+`25e9cf2`, which has `cedegrid run`:
+
+| Step | Result | Verdict |
+|---|---|---|
+| 1. Release files | built with `build_native.py` and packed as above; no home path in the binary | pass |
+| 2. Empty `HOME` | exit 0, `Installed cedegrid 0.2.0`, the `PATH` hint, mode 755, only `.local/bin/cedegrid` in the new `HOME` | pass |
+| 3. Changed tarball | exit 1, `does not match its SHA256SUMS line; nothing was installed`, the second `HOME` empty | pass |
+| 4. First run | the run started this `HOME`'s local agent (Tracked: no user service manager under `env -i`), ended `completed` with exit 0, and the work wrote `first run`; the agent was stopped afterwards | pass |
+
+SC-012 is met.
