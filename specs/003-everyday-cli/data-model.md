@@ -75,6 +75,7 @@ Floors, the node cap and margins cannot appear in a per-job entry; validation re
 | `scan` | threads visited, threads total | Bounded by `evidence.max_threads_per_interval`. |
 | `allowed_cpus` | list of CPU ids | Union of the principal's processes' `Cpus_allowed_list`, read-only (FR-056). |
 | `pinned_overlap` | list of CPU ids, or unknown | `allowed_cpus` ∩ own work's granted cores; unknown when `allowed_cpus` is. While the principal's wait stays at the contending level for the probe's response window and the overlap is non-empty or unknown, the probe does not record it as satisfied. |
+| `contended_cpus` | list of CPU ids, or unknown | Snapshot field (FR-057): per-CPU busy time from `/proc/stat` less own work's per-CPU use, at CPU `principal_min_percent` of the CPU or more, joined with waiting users' `allowed_cpus` narrower than the host's; unknown counts as contended. |
 
 ## Control level detection
 | Field | Type | Rules |

@@ -353,6 +353,11 @@ pub struct Snapshot {
     pub cedegrid_cpu_lower_millicores: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cedegrid_cpu_window_lower_millicores: Option<u64>,
+    /// The CPUs a run that keeps fewer cores leaves first (003 FR-057): those other principals
+    /// use, by per-CPU busy time less own work's, and those a waiting user is pinned to, with
+    /// every CPU whose reading is unknown; `None` when per-CPU busy time cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contended_cpus: Option<Vec<u32>>,
     pub total_ram_mib: u64,
     pub available_ram_mib: Option<u64>,
     pub gpu_inventory: CapabilityStatus,
@@ -495,6 +500,12 @@ pub struct AllocationFacts {
     /// it the RAM cap step is unavailable.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ram_cap: bool,
+    /// The run launched at the Tracked control level (003 FR-040): it has no leaf, so its RAM
+    /// takes no cap whatever `ram_cap` says, and in Yield First and Neutral its hint starts one
+    /// hint deadline earlier than at Full (FR-052, research R9). The agent sets it from the
+    /// launch's detected level.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tracked: bool,
     /// Catalog codes the supervisor reported for steps held above their target or
     /// found unavailable, per resource.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -513,6 +524,10 @@ pub struct AllocationFacts {
     /// instead of by whole-task pauses (003 FR-043).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_cores: Option<CoreLever>,
+    /// Other users' work shares the run's CPU cgroup, where CPU is split per thread, so a Neutral
+    /// run's cores follow its measured use (003 FR-047, FR-051); false where it is not known.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cpu_cgroup_shared: bool,
 }
 
 /// The cores a run's affinity lever can grant (003 FR-043): each physical core as its logical

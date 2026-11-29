@@ -201,6 +201,9 @@ impl<'a> Interval<'a> {
         for pending_pass in [true, false] {
             self.plan_pass(&frame, pending_pass, &mut planned);
         }
+        if frame.key == ResourceKey::Ram {
+            self.plan_early_hints(&frame);
+        }
         if own_hold {
             self.hold_unchanged(&frame, &planned);
         } else {
@@ -250,8 +253,10 @@ impl<'a> Interval<'a> {
     /// running own work, in whole physical cores, at least one (FR-048); a job in Performance or
     /// Aggressive keeps every core, as plain Linux would run it. Fewer cores apply at once, more
     /// after the mode's scale-up interval, and an unknown measurement keeps the last grant. The
-    /// cores chosen first avoid the CPUs a waiting user may use, where it may use fewer than the
-    /// scope's (FR-056). Returns the CPU the grants take from the runs' current use.
+    /// cores kept avoid the contended CPUs first and the CPUs a waiting user may use, where it
+    /// may use fewer than the scope's, last (FR-056, FR-057); see `keep_cores`. A Neutral run that
+    /// shares its CPU cgroup with other users corrects its count from measured use (FR-051); see
+    /// `shared_cgroup_cores`. Returns the CPU the grants take from the runs' current use.
     fn plan_core_grants(&mut self, frame: &Frame) -> u64 {
         let (config, input, prev, now) = (self.config, self.input, self.prev, self.now);
         let levers: Vec<(&Allocation, &crate::model::CoreLever)> = input
@@ -289,24 +294,85 @@ impl<'a> Interval<'a> {
             .flatten()
             .copied()
             .collect();
+        // A user waiting for CPUs own work would take: pinned to fewer CPUs than the scope's, or
+        // with CPUs or a principal list that cannot be read (FR-056, 001 FR-091).
+        let pinned_wait = self.snapshot.principals.as_ref().is_none_or(|principals| {
+            principals.iter().any(|p| {
+                !p.is_owner
+                    && p.cpu_wait_millicores.is_some_and(|wait| wait >= floor)
+                    && p.allowed_cpus
+                        .as_ref()
+                        .is_none_or(|cpus| (cpus.len() as u64).saturating_mul(1000) < capacity)
+            })
+        });
+        // Unknown per-CPU use counts as contended (Principle III).
+        let contended: Option<BTreeSet<u32>> = self
+            .snapshot
+            .contended_cpus
+            .as_ref()
+            .map(|cpus| cpus.iter().copied().collect());
+        let rank = |core: &Vec<u32>| {
+            if core.iter().any(|cpu| avoid.contains(cpu)) {
+                CoreRank::Waited
+            } else if contended
+                .as_ref()
+                .is_none_or(|set| core.iter().any(|cpu| set.contains(cpu)))
+            {
+                CoreRank::Contended
+            } else {
+                CoreRank::Free
+            }
+        };
         let thresholds = config.contention.thresholds(ResourceKind::Cpu);
+        let dwell_ms = u64::from(thresholds.min_step_dwell_intervals)
+            .saturating_mul(config.monitor.interval_ms);
         let mut freed = 0u64;
         for (allocation, lever) in levers {
             let id = &allocation.id;
             let mode = self.allocation_modes[id][&ResourceKind::Cpu];
             let total = lever.cores.len();
+            // The lever's cores the last grant holds whole, by position.
+            let held: Option<BTreeSet<usize>> = prev.granted_cores.get(id).map(|cpus| {
+                (0..total)
+                    .filter(|i| lever.cores[*i].iter().all(|c| cpus.contains(c)))
+                    .collect()
+            });
+            let before = held.as_ref().map(BTreeSet::len);
+            let fair = cores_for(part, lever).clamp(1, total);
+            let shared = input.facts.get(id).is_some_and(|f| f.cpu_cgroup_shared);
             let wanted = if mode >= ContentionMode::Performance {
                 total
+            } else if mode == ContentionMode::Neutral
+                && shared
+                && let Some(held) = held.as_ref().filter(|held| !held.is_empty())
+            {
+                let used = allocation
+                    .observed
+                    .as_ref()
+                    .filter(|_| allocation.usage_unknown.is_none())
+                    .map(|observed| observed.cpu_millicores);
+                match used {
+                    // Unknown use keeps the count.
+                    None => held.len(),
+                    Some(used) => {
+                        let band = allocation
+                            .observed_upper
+                            .as_ref()
+                            .map_or(0, |upper| upper.cpu_millicores.saturating_sub(used));
+                        shared_cgroup_cores(
+                            lever,
+                            held,
+                            part,
+                            fair,
+                            used,
+                            floor.max(band),
+                            pinned_wait,
+                        )
+                    }
+                }
             } else {
-                cores_for(part, lever).clamp(1, total)
+                fair
             };
-            let before = prev.granted_cores.get(id).map(|cpus| {
-                lever
-                    .cores
-                    .iter()
-                    .filter(|core| core.iter().all(|c| cpus.contains(c)))
-                    .count()
-            });
             let changed_at = prev.core_changed_at.get(id).copied().unwrap_or(0);
             let count = match before {
                 Some(before) if !frame.measurement_known => before,
@@ -327,15 +393,11 @@ impl<'a> Interval<'a> {
                     now
                 },
             );
-            let touches = |core: &&Vec<u32>| core.iter().any(|cpu| avoid.contains(cpu));
-            let mut cpus: Vec<u32> = lever
-                .cores
+            let ranks: Vec<CoreRank> = lever.cores.iter().map(rank).collect();
+            let kept = self.keep_cores(id, lever, &ranks, held.as_ref(), count, dwell_ms);
+            let mut cpus: Vec<u32> = kept
                 .iter()
-                .filter(|core| !touches(core))
-                .chain(lever.cores.iter().filter(|core| touches(core)))
-                .take(count)
-                .flatten()
-                .copied()
+                .flat_map(|i| lever.cores[*i].iter().copied())
                 .collect();
             cpus.sort_unstable();
             freed = freed.saturating_add(
@@ -350,6 +412,51 @@ impl<'a> Interval<'a> {
             self.granted_cores.insert(id.clone(), cpus);
         }
         freed
+    }
+
+    /// The `count` lever cores a run keeps, by position (003 FR-057, `place_cores`). While the
+    /// count holds, the cores it holds stay unless a better choice exists: a move off a waiting
+    /// user's CPUs applies at once (FR-056), and one off measured use only once the same cores
+    /// have stayed contended for the step dwell, so per-CPU noise does not move the grant every
+    /// interval (001 SC-009).
+    fn keep_cores(
+        &mut self,
+        id: &str,
+        lever: &crate::model::CoreLever,
+        ranks: &[CoreRank],
+        held: Option<&BTreeSet<usize>>,
+        count: usize,
+        dwell_ms: u64,
+    ) -> BTreeSet<usize> {
+        let best = place_cores(&lever.cores, ranks, held, count);
+        let Some(held) = held.filter(|held| held.len() == count && **held != best) else {
+            return best;
+        };
+        let waited = |set: &BTreeSet<usize>| {
+            set.iter()
+                .filter(|i| ranks[**i] == CoreRank::Waited)
+                .count()
+        };
+        if waited(&best) < waited(held) {
+            return best;
+        }
+        let leaving: BTreeSet<u32> = held
+            .difference(&best)
+            .flat_map(|i| lever.cores[*i].iter().copied())
+            .collect();
+        let (since, still) = match self.prev.core_contended.get(id) {
+            Some((since, cpus)) if !cpus.is_disjoint(&leaving) => {
+                (*since, cpus.intersection(&leaving).copied().collect())
+            }
+            _ => (self.now, leaving),
+        };
+        if self.now.saturating_sub(since) >= dwell_ms {
+            return best;
+        }
+        self.next
+            .core_contended
+            .insert(id.to_string(), (since, still));
+        held.clone()
     }
 
     /// The CPU target running own work is held to: the budget, never below the equal share a
@@ -1114,6 +1221,168 @@ impl<'a> Interval<'a> {
         }
     }
 
+    /// Each running Tracked task's RAM lead (003 FR-052): its growth over the last hint deadline,
+    /// that is its reading now less its lowest reading within the deadline. The readings are kept
+    /// for that one deadline; a task without a reading this interval has no lead.
+    fn ram_leads(&mut self) -> BTreeMap<String, u64> {
+        let (config, input, prev, now) = (self.config, self.input, self.prev, self.now);
+        let mut leads = BTreeMap::new();
+        for allocation in &input.allocations {
+            if allocation.phase != AllocationPhase::Running
+                || !input.facts.get(&allocation.id).is_some_and(|f| f.tracked)
+            {
+                continue;
+            }
+            let window = hint_deadline_ms(config, ResourceKind::Ram, is_guaranteed(allocation));
+            let mut readings = prev
+                .ram_readings
+                .get(&allocation.id)
+                .cloned()
+                .unwrap_or_default();
+            readings.retain(|(at, _)| now.saturating_sub(*at) <= window);
+            if let Some(observed) = allocation
+                .observed
+                .as_ref()
+                .filter(|_| !self.unknown_allocations.contains(&allocation.id))
+            {
+                readings.push_back((now, observed.ram_mib));
+                let lowest = readings.iter().map(|(_, mib)| *mib).min().unwrap_or(0);
+                leads.insert(
+                    allocation.id.clone(),
+                    observed.ram_mib.saturating_sub(lowest),
+                );
+            }
+            if !readings.is_empty() {
+                self.next
+                    .ram_readings
+                    .insert(allocation.id.clone(), readings);
+            }
+        }
+        leads
+    }
+
+    /// At the Tracked level RAM has no cap, so in Yield First and Neutral a task's hint starts
+    /// one hint deadline earlier than at Full (003 FR-052, research R9). Full's first RAM step,
+    /// a `memory.high` cap or the hint, comes when own RAM is over its budget. A Tracked task is
+    /// judged here at its usage plus its lead, its growth over the last hint deadline: where own
+    /// RAM so projected is over the budget while own RAM itself is not, the growing tasks are
+    /// hinted for the projected excess, in victim order, each for at most its lead, toward what
+    /// keeps own RAM within the budget. Under steady growth the hint comes one hint deadline
+    /// before the excess. It never drains by itself: its deadline runs from its start, and a
+    /// drain or TERM waits for the excess, which FR-037's compliance then judges.
+    fn plan_early_hints(&mut self, frame: &Frame) {
+        let leads = self.ram_leads();
+        if !frame.measurement_known
+            || frame.cause != YieldCause::ExternalGrowth
+            || frame.usage_excess > 0
+        {
+            return;
+        }
+        let (input, key) = (self.input, &frame.key);
+        let mut projected = frame.own_usage;
+        let mut victims = Vec::new();
+        for allocation in &input.allocations {
+            let Some(lead) = leads.get(&allocation.id).copied() else {
+                continue;
+            };
+            let mode = self.allocation_modes[&allocation.id][&ResourceKind::Ram];
+            if mode >= ContentionMode::Performance {
+                continue;
+            }
+            projected = projected.saturating_add(lead);
+            let facts = ladder_facts(input, key, &allocation.id);
+            let hint = !facts
+                .unavailable
+                .get(key)
+                .is_some_and(|steps| steps.contains(&YieldStep::Hint));
+            // A task over its own mode's target already yields for it in the ladder.
+            let within = self
+                .ceiling(key, allocation)
+                .is_none_or(|limit| judged(input, &self.charges, key, allocation) <= limit);
+            if lead > 0 && hint && within {
+                victims.push(VictimFacts {
+                    id: allocation.id.clone(),
+                    controllable: !facts.uncontrollable,
+                    frees: true,
+                    pending: false,
+                    mode,
+                    guaranteed: is_guaranteed(allocation),
+                    progress_lost_ms: facts.progress_lost_ms,
+                    amount: lead,
+                });
+            }
+        }
+        let mut remaining = projected.saturating_sub(amount_of(key, &self.budget));
+        victim_order(&mut victims, remaining);
+        for victim in victims {
+            if remaining == 0 {
+                break;
+            }
+            let part = victim.amount.min(remaining);
+            remaining -= part;
+            self.plan_early_hint(frame, victim, part);
+        }
+    }
+
+    /// One Tracked task's early hint for `part` of the projected excess: its target is its usage
+    /// plus the rest of its lead, within its own mode's target, and the step never drains.
+    fn plan_early_hint(&mut self, frame: &Frame, victim: VictimFacts, part: u64) {
+        let (input, now) = (self.input, self.now);
+        let key = &frame.key;
+        let Some(allocation) = input.allocations.iter().find(|a| a.id == victim.id) else {
+            return;
+        };
+        let usage = judged(input, &self.charges, key, allocation);
+        let target = usage
+            .saturating_add(victim.amount - part)
+            .min(self.ceiling(key, allocation).unwrap_or(u64::MAX));
+        let timing = self.victim_timing(frame, victim.mode, victim.guaranteed);
+        let id = (victim.id.clone(), key.clone());
+        let decision = plan_step(
+            self.prev.ladder.get(&id),
+            &LadderInput {
+                kind: frame.kind,
+                guaranteed: victim.guaranteed,
+                // The excess is only projected: drain and TERM wait for the excess itself.
+                allow_drain: false,
+                unavailable: ladder_facts(input, key, &victim.id)
+                    .unavailable
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_default(),
+                excess: part,
+                external: frame.external,
+                measurement_known: frame.measurement_known,
+                cause: frame.cause,
+                target: Some(target),
+                usage: None,
+                memory_usage: Some(usage),
+                room: self.floor_room.get(key).copied(),
+            },
+            &timing,
+            now,
+        );
+        if !decision.skipped.is_empty() {
+            note(
+                &mut self.statuses,
+                key.clone(),
+                "step_skipped_unavailable",
+                format!(
+                    "allocation {}: unavailable steps {:?} were skipped",
+                    victim.id, decision.skipped
+                ),
+            );
+        }
+        let Some(next) = decision.state else {
+            return;
+        };
+        if next.step == YieldStep::Hint {
+            self.hint_deadlines
+                .insert(id.clone(), timing.hint_deadline_ms);
+        }
+        self.next.ladder.insert(id, next);
+    }
+
     /// One over-share task's step and what it counts against `remaining`, without recording
     /// anything: its effects are taken back.
     fn dry_plan(
@@ -1198,7 +1467,7 @@ impl<'a> Interval<'a> {
         over_share: bool,
         remaining: &mut u64,
     ) {
-        let (config, input, prev, now) = (self.config, self.input, self.prev, self.now);
+        let (input, prev, now) = (self.input, self.prev, self.now);
         let (key, kind) = (&frame.key, frame.kind);
         let allocation = input.allocations.iter().find(|a| a.id == victim.id);
         let kept = allocation.map_or(0, |a| kept_cpu(kind, a));
@@ -1228,14 +1497,7 @@ impl<'a> Interval<'a> {
         if replanned_pending_drain(state, kind, pending_pass, victim.guaranteed) {
             state = None;
         }
-        // A Guaranteed hint waits the Guaranteed hint deadline (FR-024).
-        let mut victim_timing = frame.timing_for(config, victim.mode);
-        if victim.guaranteed && kind.is_memory() && !frame.critical {
-            victim_timing.hint_deadline_ms = config
-                .contention
-                .guaranteed_hint_deadline_s
-                .saturating_mul(1000);
-        }
+        let mut victim_timing = self.victim_timing(frame, victim.mode, victim.guaranteed);
         let facts = ladder_facts(input, key, &victim.id);
         let mut unavailable = facts.unavailable.get(key).cloned().unwrap_or_default();
         if pending_pass {
@@ -1418,6 +1680,16 @@ impl<'a> Interval<'a> {
                 .ladder
                 .insert((victim.id.clone(), key.clone()), next.clone());
         }
+    }
+
+    /// A victim's timing on the frame's resource: its own mode's pace, and on memory off the
+    /// critical path the hint deadline of its class (FR-024, FR-063).
+    fn victim_timing(&self, frame: &Frame, mode: ContentionMode, guaranteed: bool) -> LadderTiming {
+        let mut timing = frame.timing_for(self.config, mode);
+        if guaranteed && frame.kind.is_memory() && !frame.critical {
+            timing.hint_deadline_ms = hint_deadline_ms(self.config, frame.kind, guaranteed);
+        }
+        timing
     }
 
     /// Whether a whole-task CPU pause on the frame's resource has reached its bound, so it moves
@@ -2144,6 +2416,17 @@ struct ComputeFrame<'a> {
     cause: YieldCause,
 }
 
+/// The hint deadline off the critical path (FR-037): the Guaranteed hint deadline for
+/// Guaranteed memory, else the resource's (FR-024).
+fn hint_deadline_ms(config: &Config, kind: ResourceKind, guaranteed: bool) -> u64 {
+    if guaranteed && kind.is_memory() {
+        config.contention.guaranteed_hint_deadline_s
+    } else {
+        config.contention.thresholds(kind).hint_deadline_s
+    }
+    .saturating_mul(1000)
+}
+
 /// An unknown or held resource first holds; after this bounded unknown window
 /// the ladder may escalate with cause unknown_measurement (FR-008, R10).
 fn unknown_window(config: &Config, kind: ResourceKind) -> u64 {
@@ -2155,7 +2438,7 @@ fn unknown_window(config: &Config, kind: ResourceKind) -> u64 {
 /// the steps, the hint among them, that it cannot apply. Only a worker that
 /// acknowledged its target file takes a hint (FR-062); recordings without facts
 /// have no target channel. A RAM cap needs a backend that reports it can apply
-/// one.
+/// one, and a Tracked run never takes one: it has no leaf (003 FR-052).
 fn ladder_facts(input: &PolicyInput, key: &ResourceKey, id: &str) -> AllocationFacts {
     let mut facts = input.facts.get(id).cloned().unwrap_or_default();
     // CPU work has no rate cap at either level: it is held back by whole tasks (FR-089).
@@ -2173,7 +2456,7 @@ fn ladder_facts(input: &PolicyInput, key: &ResourceKey, id: &str) -> AllocationF
             .or_default()
             .insert(YieldStep::Hint);
     }
-    if *key == ResourceKey::Ram && !facts.ram_cap {
+    if *key == ResourceKey::Ram && (!facts.ram_cap || facts.tracked) {
         facts
             .unavailable
             .entry(key.clone())
@@ -2334,6 +2617,91 @@ fn core_lever<'a>(input: &'a PolicyInput, id: &str) -> Option<&'a crate::model::
         .cpu_cores
         .as_ref()
         .filter(|lever| !lever.cores.is_empty())
+}
+
+/// How much a lever core is wanted elsewhere, least first (003 FR-056, FR-057).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CoreRank {
+    /// No other user is measured on it and no waiting user may use it.
+    Free,
+    /// Other users use it, or its use is unknown.
+    Contended,
+    /// A waiting user that may use fewer CPUs than the scope's may use it.
+    Waited,
+}
+
+/// The `count` cores, by position, a run keeps (003 FR-057): the least wanted first, among
+/// equals those `held` already, then the lever's order. A core is passed over when taking it
+/// would leave fewer logical CPUs than the lever's first `count` cores have, so own work never
+/// falls below the fair share those cores were counted for.
+fn place_cores(
+    cores: &[Vec<u32>],
+    ranks: &[CoreRank],
+    held: Option<&BTreeSet<usize>>,
+    count: usize,
+) -> BTreeSet<usize> {
+    let mut order: Vec<usize> = (0..cores.len()).collect();
+    order.sort_by_key(|i| (ranks[*i], held.is_none_or(|held| !held.contains(i)), *i));
+    let need: usize = cores.iter().take(count).map(Vec::len).sum();
+    let uniform = cores.windows(2).all(|pair| pair[0].len() == pair[1].len());
+    let mut chosen = BTreeSet::new();
+    let mut have = 0usize;
+    for (at, i) in order.iter().enumerate() {
+        if chosen.len() == count {
+            break;
+        }
+        // The largest cores after this one must still make up what the others need.
+        let fits = uniform || {
+            let mut rest: Vec<usize> = order[at + 1..].iter().map(|j| cores[*j].len()).collect();
+            rest.sort_unstable_by(|a, b| b.cmp(a));
+            let slots = count - chosen.len() - 1;
+            have + cores[*i].len() + rest.iter().take(slots).sum::<usize>() >= need
+        };
+        if fits {
+            chosen.insert(*i);
+            have += cores[*i].len();
+        }
+    }
+    chosen
+}
+
+/// A Neutral run's core count where other users share its CPU cgroup (003 FR-051, research R8):
+/// CPU is split per thread there, so `held` cores may give the run more or less than `part`. At
+/// its measured rate per held CPU it needs `cores_for(part × held CPUs × 1000 / used)` cores.
+/// While it uses more than `part` beyond `tolerance`, the larger of the principal floor and its
+/// measurement band, the count falls to that; while it uses less, it rises to that unless a user
+/// waits for CPUs own work would take (`pinned_wait`); otherwise it holds. Never below `fair`,
+/// the cores `part` needs at full rate, so own work never yields below its fair share, and never
+/// above the lever; no thread count or priority is ever raised.
+fn shared_cgroup_cores(
+    lever: &crate::model::CoreLever,
+    held: &BTreeSet<usize>,
+    part: u64,
+    fair: usize,
+    used: u64,
+    tolerance: u64,
+    pinned_wait: bool,
+) -> usize {
+    let total = lever.cores.len();
+    let before = held.len();
+    let cpus: u64 = held.iter().map(|i| lever.cores[*i].len() as u64).sum();
+    let at_rate = if used == 0 {
+        total
+    } else {
+        cores_for(
+            part.saturating_mul(cpus.saturating_mul(1000))
+                .div_ceil(used),
+            lever,
+        )
+    };
+    let count = if used > part.saturating_add(tolerance) {
+        before.min(at_rate)
+    } else if used.saturating_add(tolerance) < part && !pinned_wait {
+        before.max(at_rate)
+    } else {
+        before
+    };
+    count.clamp(fair, total)
 }
 
 /// The fewest of a lever's cores, in its order, whose logical CPUs reach `part` millicores.

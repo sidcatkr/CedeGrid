@@ -82,6 +82,15 @@ broker's policy so both classify accounts alike (FR-059; user, 2026-11-26).
   floor, each with whether it waits for own work's CPUs (fewer than the scope's and meeting own
   work's grant, or unknown).
 - `[evidence] max_threads_per_interval` (u32, 4096, 64 to 1048576): the run-queue scan's bound.
+- `Snapshot.contended_cpus` (`Option<Vec<u32>>`, 003 FR-057): CPUs whose busy time in
+  `/proc/stat` less own work's per-CPU use reaches CPU `principal_min_percent` of the CPU, CPUs a
+  waiting user may use where it may use fewer than the host's, and every CPU whose reading, own
+  work's use, the principal list or a waiting user's CPUs is unknown; `None` without a per-CPU
+  reading, which counts as every CPU. The engine keeps, per run, since when its granted cores
+  have waited to move off measured use and which of them stayed contended.
+- `AllocationFacts.cpu_cgroup_shared` (bool, default false, 003 FR-047, FR-051): other users
+  share the run's CPU cgroup, from the control level's `contenders_share_cgroup` (`yes` only);
+  a Neutral run with a core lever then corrects its core count from its measured use.
 
 ## ResourceThresholds (`src/config.rs`)
 

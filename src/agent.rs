@@ -910,6 +910,8 @@ impl ChildSlot {
             applied: self.applied.clone(),
             applied_targets: self.applied_targets.clone(),
             ram_cap: false,
+            // The launch's control level is the agent's to report (003 FR-040, FR-052).
+            tracked: false,
             step_codes: self.step_codes.clone(),
             outside_family: self.outside_family,
             outside_reason: self.outside_reason.map(|reason| reason.code().into()),
@@ -919,6 +921,8 @@ impl ChildSlot {
                 descendants: family.descendants.len() as u64,
             }),
             cpu_cores: self.core_lever.clone(),
+            // Filled from the control level's `contenders_share_cgroup` with the lever (FR-051).
+            cpu_cgroup_shared: false,
         }
     }
 }
@@ -1749,6 +1753,7 @@ mod agent_transport_tests {
             managed_cpu_window_lower_millicores: None,
             cedegrid_cpu_lower_millicores: None,
             cedegrid_cpu_window_lower_millicores: None,
+            contended_cpus: None,
             total_ram_mib: 16000,
             available_ram_mib: Some(12000),
             gpu_inventory: CapabilityStatus::Unknown,
@@ -1851,6 +1856,7 @@ mod agent_transport_tests {
             managed_cpu_window_lower_millicores: None,
             cedegrid_cpu_lower_millicores: None,
             cedegrid_cpu_window_lower_millicores: None,
+            contended_cpus: None,
             total_ram_mib: 32_000,
             available_ram_mib: Some(28_000),
             gpu_inventory: crate::model::CapabilityStatus::Unsupported,
@@ -1956,6 +1962,7 @@ mod negotiation_tests {
             managed_cpu_window_lower_millicores: None,
             cedegrid_cpu_lower_millicores: None,
             cedegrid_cpu_window_lower_millicores: None,
+            contended_cpus: None,
             total_ram_mib: 32_000,
             available_ram_mib: Some(30_000),
             gpu_inventory: crate::model::CapabilityStatus::Unsupported,

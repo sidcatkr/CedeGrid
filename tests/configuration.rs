@@ -756,6 +756,7 @@ fn host(total_ram_mib: u64, gpus: &[u64]) -> cedegrid::model::Snapshot {
         managed_cpu_window_lower_millicores: None,
         cedegrid_cpu_lower_millicores: None,
         cedegrid_cpu_window_lower_millicores: None,
+        contended_cpus: None,
         total_ram_mib,
         available_ram_mib: Some(total_ram_mib),
         gpu_inventory: if gpus.is_empty() {
@@ -1398,6 +1399,7 @@ fn a_percentage_floor_near_its_minimum_is_judged_on_the_host() {
         managed_cpu_window_lower_millicores: None,
         cedegrid_cpu_lower_millicores: None,
         cedegrid_cpu_window_lower_millicores: None,
+        contended_cpus: None,
         total_ram_mib,
         available_ram_mib: Some(total_ram_mib),
         gpu_inventory: CapabilityStatus::Unsupported,

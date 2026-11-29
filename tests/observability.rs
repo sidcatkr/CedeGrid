@@ -44,6 +44,7 @@ fn host() -> Snapshot {
         managed_cpu_window_lower_millicores: None,
         cedegrid_cpu_lower_millicores: None,
         cedegrid_cpu_window_lower_millicores: None,
+        contended_cpus: None,
         total_ram_mib: 262_144,
         available_ram_mib: Some(250_000),
         gpu_inventory: CapabilityStatus::Available,

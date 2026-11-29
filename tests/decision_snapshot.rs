@@ -260,6 +260,7 @@ fn sequence(seed: u64) -> usize {
             managed_cpu_window_lower_millicores: None,
             cedegrid_cpu_lower_millicores: None,
             cedegrid_cpu_window_lower_millicores: None,
+            contended_cpus: None,
             total_ram_mib: RAM,
             available_ram_mib: (!rng.chance(5))
                 .then(|| RAM.saturating_sub(own_ram + ext_ram + 2000)),

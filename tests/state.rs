@@ -39,6 +39,7 @@ fn observation() -> (Snapshot, Decision) {
         managed_cpu_window_lower_millicores: None,
         cedegrid_cpu_lower_millicores: None,
         cedegrid_cpu_window_lower_millicores: None,
+        contended_cpus: None,
         total_ram_mib: 8192,
         available_ram_mib: Some(4096),
         gpu_inventory: CapabilityStatus::Available,

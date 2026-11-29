@@ -1,10 +1,110 @@
 //! Run-queue wait by user and the CPUs a waiting user's processes may use (003 FR-050, FR-056),
 //! read only from `/proc`: each thread's `schedstat` run delay, as a rate between two reads, and
 //! a waiting process's `Cpus_allowed_list`. A scan reads a bounded number of threads and rotates
-//! through the rest over later intervals, so its cost stays bounded (research R7).
+//! through the rest over later intervals, so its cost stays bounded (research R7). Each CPU's
+//! busy time from `/proc/stat` gives the contended CPUs own work leaves first (FR-057).
 
+use crate::model::PrincipalUsage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+
+/// Each CPU's busy share between two reads of `/proc/stat`, read only (003 FR-057).
+#[derive(Debug)]
+pub struct CpuBusy {
+    root: PathBuf,
+    last: BTreeMap<u32, crate::kernel::CpuTicks>,
+}
+
+impl CpuBusy {
+    /// A reader of `<root>/stat`; `/proc` on a host.
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            last: BTreeMap::new(),
+        }
+    }
+
+    /// Each listed CPU's busy time since the last read, in millicores, from its own tick counts,
+    /// so no clock is involved. A CPU first listed, or whose counters went back, reads None; the
+    /// whole reading is None when `/proc/stat` cannot be read or parsed.
+    pub fn sample(&mut self) -> Option<BTreeMap<u32, Option<u64>>> {
+        let ticks = std::fs::read_to_string(self.root.join("stat"))
+            .ok()
+            .and_then(|text| crate::kernel::parse_cpu_stat(&text).ok());
+        let Some(ticks) = ticks else {
+            self.last.clear();
+            return None;
+        };
+        let busy = ticks
+            .iter()
+            .map(|(cpu, now)| {
+                let share = self.last.get(cpu).and_then(|last| {
+                    let total = now.total.checked_sub(last.total).filter(|t| *t > 0)?;
+                    let busy = now
+                        .total
+                        .saturating_sub(now.idle)
+                        .checked_sub(last.total.saturating_sub(last.idle))?
+                        .min(total);
+                    // Rounded up: more busy time only makes a CPU contended sooner.
+                    Some(busy.saturating_mul(1000).div_ceil(total))
+                });
+                (*cpu, share)
+            })
+            .collect();
+        self.last = ticks;
+        Some(busy)
+    }
+}
+
+/// The CPUs own work leaves first when it keeps fewer cores (003 FR-057): each CPU that other
+/// principals use, as its busy time (`host_busy`) less own work's (`own`, by the CPU each own
+/// thread last ran on), at `principal_min_percent` of that CPU or more, and every CPU a waiting
+/// user may use where it may use fewer than the host's. A waiting user is one whose run-queue wait
+/// reaches the CPU principal floor, as the policy reads it. Unknown counts as contended
+/// (Principle III): a CPU without a reading, and every CPU while own work's use, the principal
+/// list or a waiting user's CPUs cannot be read. None when no per-CPU reading exists.
+pub fn contended_cpus(
+    host_busy: Option<&BTreeMap<u32, Option<u64>>>,
+    own: Option<&BTreeMap<u32, u64>>,
+    principals: Option<&[PrincipalUsage]>,
+    principal_min_percent: u8,
+) -> Option<Vec<u32>> {
+    let host_busy = host_busy?;
+    let percent = u64::from(principal_min_percent);
+    let level = (1000 * percent / 100).max(1);
+    let capacity = (host_busy.len() as u64).saturating_mul(1000);
+    let floor = (capacity.saturating_mul(percent) / 100).max(1);
+    let mut pinned = BTreeSet::new();
+    let mut every = own.is_none() || principals.is_none();
+    for principal in principals.into_iter().flatten() {
+        if principal.is_owner
+            || principal
+                .cpu_wait_millicores
+                .is_none_or(|wait| wait < floor)
+        {
+            continue;
+        }
+        match &principal.allowed_cpus {
+            None => every = true,
+            Some(cpus) if (cpus.len() as u64).saturating_mul(1000) < capacity => {
+                pinned.extend(cpus.iter().copied());
+            }
+            Some(_) => {}
+        }
+    }
+    Some(
+        host_busy
+            .iter()
+            .filter(|(cpu, busy)| {
+                let others = busy.map(|busy| {
+                    busy.saturating_sub(own.and_then(|own| own.get(cpu)).copied().unwrap_or(0))
+                });
+                every || pinned.contains(cpu) || others.is_none_or(|others| others >= level)
+            })
+            .map(|(cpu, _)| *cpu)
+            .collect(),
+    )
+}
 
 /// A thread's last reading.
 #[derive(Debug, Clone, Copy)]

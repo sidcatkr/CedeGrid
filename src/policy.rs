@@ -388,6 +388,12 @@ pub struct PolicyEngine {
     granted_cores: BTreeMap<String, Vec<u32>>,
     /// When each run's granted core count last changed.
     core_changed_at: BTreeMap<String, u64>,
+    /// Each Tracked run's RAM readings over its last hint deadline, as time and MiB, for the
+    /// lead its hint starts by (003 FR-052).
+    ram_readings: BTreeMap<String, std::collections::VecDeque<(u64, u64)>>,
+    /// Each run whose granted cores wait to move off contended CPUs: since when, and the CPUs
+    /// of its cores that have stayed contended since then (003 FR-057).
+    core_contended: BTreeMap<String, (u64, BTreeSet<u32>)>,
     /// When a resource's measurement became unknown or held (FR-008 window).
     unknown_since: BTreeMap<ResourceKey, u64>,
     /// When an allocation's usage became unknown (R10 window).

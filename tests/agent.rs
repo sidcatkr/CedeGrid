@@ -2354,6 +2354,7 @@ mod operator_limits {
             managed_cpu_window_lower_millicores: None,
             cedegrid_cpu_lower_millicores: None,
             cedegrid_cpu_window_lower_millicores: None,
+            contended_cpus: None,
             total_ram_mib: 32_000,
             available_ram_mib: Some(26_000),
             gpu_inventory: CapabilityStatus::Unsupported,

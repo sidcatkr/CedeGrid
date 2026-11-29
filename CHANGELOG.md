@@ -83,6 +83,13 @@
   A `cedegrid run` that the agent can steer by affinity gives CPU back by whole cores, never by
   a pause: at least one core, every core in Performance and Aggressive. Own work that gets less
   than its fair share says so (`below_fair_share`).
+- **Contended-CPU placement.** When such a run keeps fewer cores, it keeps those no other user is
+  measured on, from each CPU's busy time in `/proc/stat` less own work's, and gives up a waiting
+  user's CPUs first; an unknown reading counts as contended. While its core count holds, its
+  cores move off measured use only after the same cores stay contended for
+  `min_step_dwell_intervals`, so per-CPU noise does not move them every interval. Where other
+  users share the run's CPU cgroup, CPU is split per thread, so a Neutral run's core count follows
+  its measured use toward its fair share, never below it and never above its lever's cores.
 - **Satisfied demand.** Under saturation, a small external demand is probed and a larger one
   is watched for one response window. A user whose usage stays within its demand is recorded
   as satisfied and no longer contends until its usage grows past it. At most 64 records are

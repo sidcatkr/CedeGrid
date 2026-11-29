@@ -43,6 +43,7 @@ pub fn snapshot(cpu_busy_millicores: u64) -> Snapshot {
         managed_cpu_window_lower_millicores: None,
         cedegrid_cpu_lower_millicores: None,
         cedegrid_cpu_window_lower_millicores: None,
+        contended_cpus: None,
         total_ram_mib: 32_000,
         available_ram_mib: Some(26_000),
         gpu_inventory: CapabilityStatus::Unsupported,
@@ -8086,5 +8087,748 @@ mod core_lever {
         let decision = run_beside(ContentionMode::Neutral, 4000, Some(1000), Some(vec![0, 4]));
         assert_eq!(granted(&decision), vec![1, 2, 5, 6]);
         assert!(!paused(&decision));
+    }
+
+    /// Contended-CPU placement (003 FR-057, T100): `intervals` of one run with `lever` beside a
+    /// user of half the CPU, its run-queue wait and CPUs from `waiting(i)`, the contended CPUs
+    /// from `contended(i)` and the host's busy time from `busy(i)`; every decision.
+    fn placed_over(
+        mode: ContentionMode,
+        lever: &CoreLever,
+        intervals: u64,
+        contended: &dyn Fn(u64) -> Option<Vec<u32>>,
+        waiting: &dyn Fn(u64) -> (Option<u64>, Option<Vec<u32>>),
+        busy: &dyn Fn(u64) -> Option<u64>,
+    ) -> Vec<Decision> {
+        let mut config = config();
+        config.cpu.reserve_physical_cores = 0;
+        config.contention.default_mode = mode;
+        config
+            .contention
+            .acknowledge_caution
+            .insert("performance_mode".into());
+        let mut engine = PolicyEngine::new();
+        (0..intervals)
+            .map(|i| {
+                let (wait, cpus) = waiting(i);
+                let mut snap = snapshot(8000);
+                snap.cpu_busy_millicores = busy(i);
+                snap.contended_cpus = contended(i);
+                snap.principals = Some(vec![
+                    PrincipalUsage {
+                        uid: Some(1000),
+                        is_owner: true,
+                        ..PrincipalUsage::default()
+                    },
+                    PrincipalUsage {
+                        uid: Some(2000),
+                        cpu_millicores: 4000,
+                        cpu_wait_millicores: wait,
+                        allowed_cpus: cpus,
+                        ..PrincipalUsage::default()
+                    },
+                ]);
+                let input = PolicyInput {
+                    allocations: vec![allocation(
+                        "run",
+                        AllocationClass::Opportunistic,
+                        1000,
+                        Some(4000),
+                    )],
+                    facts: BTreeMap::from([(
+                        "run".to_string(),
+                        AllocationFacts {
+                            unavailable: BTreeMap::from([(
+                                ResourceKey::Cpu,
+                                [YieldStep::LowerShare, YieldStep::Cap].into(),
+                            )]),
+                            cpu_cores: Some(lever.clone()),
+                            ..AllocationFacts::default()
+                        },
+                    )]),
+                    ..PolicyInput::default()
+                };
+                let decision = engine.evaluate(&config, &snap, &input, i * 500).unwrap();
+                assert!(!paused(&decision), "{i}: {:?}", decision.actions);
+                decision
+            })
+            .collect()
+    }
+
+    /// The last grant of twelve Neutral intervals with the same contended CPUs throughout.
+    fn placed(contended: Option<Vec<u32>>, waiting: (Option<u64>, Option<Vec<u32>>)) -> Vec<u32> {
+        let decisions = placed_over(
+            ContentionMode::Neutral,
+            &lever(),
+            12,
+            &|_| contended.clone(),
+            &|_| waiting.clone(),
+            &|_| Some(8000),
+        );
+        granted(decisions.last().unwrap())
+    }
+
+    /// A run held to two of four cores keeps the two no other user is measured on, still the fair
+    /// share's two, and is never paused for it.
+    #[test]
+    fn contended_cpu_placement_keeps_the_cores_off_contended_cpus() {
+        assert_eq!(placed(Some(vec![0, 4]), (None, None)), vec![1, 2, 5, 6]);
+        assert_eq!(placed(Some(vec![0, 1, 5]), (None, None)), vec![2, 3, 6, 7]);
+        // Contended or unknown everywhere: the lever's order, as without placement.
+        assert_eq!(
+            placed(Some((0..8).collect()), (None, None)),
+            vec![0, 1, 4, 5]
+        );
+        assert_eq!(placed(None, (None, None)), vec![0, 1, 4, 5]);
+    }
+
+    /// The CPUs a waiting user is pinned to come last, after the merely contended ones (FR-056).
+    #[test]
+    fn contended_cpu_placement_ranks_a_waiting_users_cpus_last() {
+        let pinned = (Some(1000), Some(vec![0, 4]));
+        assert_eq!(placed(Some(vec![1, 5]), pinned.clone()), vec![2, 3, 6, 7]);
+        assert_eq!(
+            placed(Some(vec![1, 2, 3, 5, 6, 7]), pinned.clone()),
+            vec![1, 2, 5, 6]
+        );
+        assert_eq!(placed(Some(vec![0, 4]), pinned), vec![1, 2, 5, 6]);
+    }
+
+    /// Placement never takes own work below its fair share: the count stays the fair share's,
+    /// and a core with fewer logical CPUs replaces a contended one only where the CPUs still reach
+    /// what the lever's first cores give.
+    #[test]
+    fn contended_cpu_placement_never_goes_below_the_fair_share() {
+        // Three of four cores contended: two cores still, one of them contended.
+        assert_eq!(
+            placed(Some(vec![0, 1, 2, 4, 5, 6]), (None, None)),
+            vec![0, 3, 4, 7]
+        );
+        // Two SMT cores and two single ones: the fair share's 4000m is two SMT cores' four CPUs,
+        // which the single cores cannot make up, so the contended SMT core stays.
+        let mixed = CoreLever {
+            cores: vec![vec![0, 4], vec![1, 5], vec![2], vec![3]],
+        };
+        let kept = |contended: Vec<u32>| {
+            let decisions = placed_over(
+                ContentionMode::Neutral,
+                &mixed,
+                12,
+                &|_| Some(contended.clone()),
+                &|_| (None, None),
+                &|_| Some(8000),
+            );
+            granted(decisions.last().unwrap())
+        };
+        assert_eq!(kept(vec![0, 4]), vec![0, 1, 4, 5]);
+        // Three cores' four CPUs: a contended single core gives way to a free core.
+        let mixed_last = CoreLever {
+            cores: vec![vec![0, 4], vec![2], vec![3], vec![1, 5]],
+        };
+        let decisions = placed_over(
+            ContentionMode::Neutral,
+            &mixed_last,
+            12,
+            &|_| Some(vec![2]),
+            &|_| (None, None),
+            &|_| Some(8000),
+        );
+        assert_eq!(granted(decisions.last().unwrap()), vec![0, 1, 3, 4, 5]);
+    }
+
+    /// Performance keeps every core whatever is contended (Principle II).
+    #[test]
+    fn contended_cpu_placement_leaves_performance_every_core() {
+        let decisions = placed_over(
+            ContentionMode::Performance,
+            &lever(),
+            12,
+            &|_| Some(vec![0, 1, 2, 4, 5, 6]),
+            &|_| (Some(1000), Some(vec![0, 4])),
+            &|_| Some(8000),
+        );
+        assert!(
+            decisions
+                .iter()
+                .all(|d| granted(d) == vec![0, 1, 2, 3, 4, 5, 6, 7])
+        );
+    }
+
+    /// While the count holds, measured use moves the grant only once the same cores have stayed
+    /// contended for the step dwell, 3 intervals; a waiting user's CPUs move it at once (FR-056),
+    /// and contention that moves between cores every interval never does (001 SC-009).
+    #[test]
+    fn contended_cpu_placement_moves_off_measured_use_after_the_dwell() {
+        let grants = |contended: &dyn Fn(u64) -> Option<Vec<u32>>,
+                      waiting: &dyn Fn(u64) -> (Option<u64>, Option<Vec<u32>>),
+                      busy: &dyn Fn(u64) -> Option<u64>| {
+            placed_over(
+                ContentionMode::Neutral,
+                &lever(),
+                24,
+                contended,
+                waiting,
+                busy,
+            )
+            .iter()
+            .map(granted)
+            .collect::<Vec<_>>()
+        };
+        let held = vec![0, 1, 4, 5];
+        let moved = vec![1, 2, 5, 6];
+        // Core 0 contended from interval 12 on: moved at interval 15, 1.5 s later, and stays.
+        let late = grants(
+            &|i| (i >= 12).then(|| vec![0, 4]),
+            &|_| (None, None),
+            &|_| Some(8000),
+        );
+        assert!(late[..15].iter().all(|g| *g == held), "{late:?}");
+        assert!(late[15..].iter().all(|g| *g == moved), "{late:?}");
+        // An unknown CPU interval on the way keeps the grant and the count.
+        let unknown = grants(
+            &|i| (i >= 12).then(|| vec![0, 4]),
+            &|_| (None, None),
+            &|i| (i != 13).then_some(8000),
+        );
+        assert!(unknown[..15].iter().all(|g| *g == held), "{unknown:?}");
+        assert_eq!(unknown[23], moved, "{unknown:?}");
+        // A user pinned to core 0 starts waiting at interval 12: moved at once.
+        let waited = grants(
+            &|_| None,
+            &|i| {
+                if i >= 12 {
+                    (Some(1000), Some(vec![0, 4]))
+                } else {
+                    (None, None)
+                }
+            },
+            &|_| Some(8000),
+        );
+        assert!(waited[..12].iter().all(|g| *g == held), "{waited:?}");
+        assert!(waited[12..].iter().all(|g| *g == moved), "{waited:?}");
+        // Once it no longer waits, the grant stays where it moved.
+        let left = grants(
+            &|_| None,
+            &|i| {
+                if (12..16).contains(&i) {
+                    (Some(1000), Some(vec![0, 4]))
+                } else {
+                    (None, None)
+                }
+            },
+            &|_| Some(8000),
+        );
+        assert!(left[12..].iter().all(|g| *g == moved), "{left:?}");
+        // From interval 12, noise on held core 0 one interval and held core 1 the next, as when
+        // own threads' time goes to the CPU each last ran on: the grant never moves.
+        let noisy = grants(
+            &|i| (i >= 12).then(|| if i % 2 == 0 { vec![0, 4] } else { vec![1, 5] }),
+            &|_| (None, None),
+            &|_| Some(8000),
+        );
+        assert!(noisy.iter().all(|g| *g == held), "{noisy:?}");
+    }
+
+    /// T101's host: four CPUs, one per core, a run whose lever is every CPU, and another user's
+    /// two threads that each want a whole CPU while `on(i)`, on `pinned` or else on the CPUs with
+    /// the fewest threads. Own work's eight threads spread over the CPUs it is granted, and each
+    /// CPU splits its time equally between the threads on it. The contended CPUs come from
+    /// `contended_cpus` with per-CPU noise: 30m of other use on a CPU that changes every interval,
+    /// and 300m of own time counted on the next own CPU, as when a thread's whole time goes to the
+    /// CPU it last ran on. Each interval's granted CPUs.
+    fn on_off_host(
+        mode: ContentionMode,
+        intervals: u64,
+        on: &dyn Fn(u64) -> bool,
+        pinned: Option<[u32; 2]>,
+    ) -> Vec<Vec<u32>> {
+        let mut config = config();
+        config.cpu.reserve_physical_cores = 0;
+        config.contention.default_mode = mode;
+        config
+            .contention
+            .acknowledge_caution
+            .insert("performance_mode".into());
+        let percent = config
+            .contention
+            .thresholds(cedegrid::contention::ResourceKind::Cpu)
+            .principal_min_percent;
+        let lever = CoreLever {
+            cores: (0..4).map(|cpu| vec![cpu]).collect(),
+        };
+        let mut engine = PolicyEngine::new();
+        let mut granted_now: Vec<u32> = vec![0, 1, 2, 3];
+        let mut out = Vec::new();
+        for i in 0..intervals {
+            let mut own_threads = [0u64; 4];
+            for thread in 0..8 {
+                own_threads[granted_now[thread % granted_now.len()] as usize] += 1;
+            }
+            let mut other_threads = [0u64; 4];
+            if on(i) {
+                match pinned {
+                    Some(cpus) => cpus
+                        .iter()
+                        .for_each(|cpu| other_threads[*cpu as usize] += 1),
+                    None => {
+                        for _ in 0..2 {
+                            let cpu = (0..4)
+                                .min_by_key(|cpu| own_threads[*cpu] + other_threads[*cpu])
+                                .unwrap();
+                            other_threads[cpu] += 1;
+                        }
+                    }
+                }
+            }
+            let (mut own, mut other, mut wait) = (0u64, 0u64, 0u64);
+            let mut busy = BTreeMap::new();
+            let mut own_cpu = BTreeMap::new();
+            for cpu in 0..4usize {
+                let threads = own_threads[cpu] + other_threads[cpu];
+                let share = 1000u64.checked_div(threads).unwrap_or(0);
+                let (mine, theirs) = (share * own_threads[cpu], share * other_threads[cpu]);
+                own += mine;
+                other += theirs;
+                wait += (1000 - share) * other_threads[cpu];
+                let noise = if i % 4 == cpu as u64 { 30 } else { 0 };
+                busy.insert(cpu as u32, Some((mine + theirs + noise).min(1000)));
+                if mine > 0 {
+                    own_cpu.insert(cpu as u32, mine);
+                }
+            }
+            if granted_now.len() > 1 {
+                let at = i as usize % granted_now.len();
+                let (from, to) = (granted_now[at], granted_now[(at + 1) % granted_now.len()]);
+                let moved = own_cpu.get(&from).copied().unwrap_or(0).min(300);
+                *own_cpu.entry(from).or_default() -= moved;
+                *own_cpu.entry(to).or_default() += moved;
+            }
+            let principals = vec![
+                PrincipalUsage {
+                    uid: Some(1000),
+                    is_owner: true,
+                    ..PrincipalUsage::default()
+                },
+                PrincipalUsage {
+                    uid: Some(2000),
+                    cpu_millicores: other,
+                    cpu_wait_millicores: Some(wait),
+                    allowed_cpus: Some(match pinned {
+                        Some(cpus) if wait > 0 => cpus.to_vec(),
+                        None if wait > 0 => vec![0, 1, 2, 3],
+                        _ => vec![],
+                    }),
+                    ..PrincipalUsage::default()
+                },
+            ];
+            let mut snap = snapshot(busy.values().flatten().sum());
+            snap.cpu_capacity_millicores = 4000;
+            snap.physical_cores = Some(4);
+            snap.contended_cpus = cedegrid::telemetry::contended_cpus(
+                Some(&busy),
+                Some(&own_cpu),
+                Some(&principals),
+                percent,
+            );
+            snap.principals = Some(principals);
+            let input = PolicyInput {
+                allocations: vec![allocation(
+                    "run",
+                    AllocationClass::Opportunistic,
+                    1000,
+                    Some(own),
+                )],
+                facts: BTreeMap::from([(
+                    "run".to_string(),
+                    AllocationFacts {
+                        unavailable: BTreeMap::from([(
+                            ResourceKey::Cpu,
+                            [YieldStep::LowerShare, YieldStep::Cap].into(),
+                        )]),
+                        cpu_cores: Some(lever.clone()),
+                        ..AllocationFacts::default()
+                    },
+                )]),
+                ..PolicyInput::default()
+            };
+            let decision = engine
+                .evaluate(&config, &snap, &input, i * config.monitor.interval_ms)
+                .unwrap();
+            assert!(!paused(&decision), "{i}: {:?}", decision.actions);
+            granted_now = granted(&decision);
+            out.push(granted_now.clone());
+        }
+        out
+    }
+
+    /// Per switch of the contender, `half` intervals each, own work's step (the granted core
+    /// count) changes at most once. Its CPUs move only with a step: the host's noise alone never
+    /// moves them. While the contender is on and own work holds fewer cores, none is on `pinned`.
+    fn assert_one_change_per_switch(
+        grants: &[Vec<u32>],
+        half: usize,
+        on: &dyn Fn(u64) -> bool,
+        pinned: Option<[u32; 2]>,
+        label: &str,
+    ) {
+        for (switch, window) in grants.chunks(half).enumerate().skip(1) {
+            let start = switch * half;
+            let changes = |differ: &dyn Fn(&Vec<u32>, &Vec<u32>) -> bool| {
+                (start..start + window.len())
+                    .filter(|i| differ(&grants[*i - 1], &grants[*i]))
+                    .count()
+            };
+            let steps = changes(&|a, b| a.len() != b.len());
+            let moves = changes(&|a, b| a.len() == b.len() && a != b);
+            assert!(
+                steps <= 1 && moves == 0,
+                "{label} switch {switch}: {steps} step changes, {moves} moves: {:?}",
+                &grants[start - 1..start + window.len()]
+            );
+        }
+        for (i, grant) in grants.iter().enumerate() {
+            if on(i as u64)
+                && grant.len() < 4
+                && let Some(cpus) = pinned
+            {
+                assert!(
+                    cpus.iter().all(|cpu| !grant.contains(cpu)),
+                    "{label} {i}: {grant:?}"
+                );
+            }
+        }
+    }
+
+    /// 001 SC-009's shape: the contender switches on and off every 4 intervals. Own work's step
+    /// changes at most once per switch, its CPUs as seldom, despite per-CPU noise (T101).
+    #[test]
+    fn contended_cpu_placement_an_every_4_intervals_contender_changes_the_step_once_per_switch() {
+        let on = |i: u64| i >= 8 && (i / 4).is_multiple_of(2);
+        for mode in [ContentionMode::YieldFirst, ContentionMode::Neutral] {
+            for pinned in [Some([0, 1]), None] {
+                let grants = on_off_host(mode, 240, &on, pinned);
+                let label = format!("{mode:?} {pinned:?}");
+                assert!(grants.iter().any(|g| g.len() < 4), "{label}: {grants:?}");
+                assert_one_change_per_switch(&grants, 4, &on, pinned, &label);
+            }
+        }
+        let performance = on_off_host(ContentionMode::Performance, 240, &on, Some([0, 1]));
+        assert!(performance.iter().all(|g| *g == vec![0, 1, 2, 3]));
+    }
+
+    /// Report 029 run 4's shape: two of four CPUs saturated by another user, 30 s on and 30 s off
+    /// for 300 s at the default monitor interval. Own work's step changes at most once per switch,
+    /// and while it holds fewer cores they are off the contender's CPUs (T101).
+    #[test]
+    fn contended_cpu_placement_report_029_run_4_changes_the_step_once_per_switch() {
+        let interval = config().monitor.interval_ms;
+        let half = (30_000 / interval) as usize;
+        let on = move |i: u64| (i / half as u64) % 2 == 1;
+        for mode in [ContentionMode::YieldFirst, ContentionMode::Neutral] {
+            for pinned in [Some([0, 1]), None] {
+                let grants = on_off_host(mode, 300_000 / interval, &on, pinned);
+                let label = format!("{mode:?} {pinned:?}");
+                assert!(grants.iter().any(|g| g.len() < 4), "{label}: {grants:?}");
+                assert_one_change_per_switch(&grants, half, &on, pinned, &label);
+            }
+        }
+        let performance = on_off_host(ContentionMode::Performance, 300_000 / interval, &on, None);
+        assert!(performance.iter().all(|g| *g == vec![0, 1, 2, 3]));
+    }
+
+    /// FR-051's shared CPU cgroup (T046): `intervals` of one run with the four-core lever on a
+    /// saturated 8000m host, beside a user that takes what own work does not. Own work's measured
+    /// use is `rate(i)` per CPU it was granted plus `noise(i)`, unknown where `unknown(i)`;
+    /// `shared` is the shared-cgroup input, `waiting` the other user's run-queue wait and CPUs.
+    /// Every decision.
+    fn shared_over(
+        mode: ContentionMode,
+        shared: bool,
+        intervals: u64,
+        rate: &dyn Fn(u64) -> u64,
+        noise: &dyn Fn(u64) -> i64,
+        unknown: &dyn Fn(u64) -> bool,
+        waiting: (Option<u64>, Option<Vec<u32>>),
+    ) -> Vec<Decision> {
+        let mut config = config();
+        config.cpu.reserve_physical_cores = 0;
+        config.contention.default_mode = mode;
+        for caution in ["performance_mode", "aggressive_mode"] {
+            config.contention.acknowledge_caution.insert(caution.into());
+        }
+        let mut engine = PolicyEngine::new();
+        let mut cpus = 8u64;
+        let mut out = Vec::new();
+        for i in 0..intervals {
+            let used = (cpus * rate(i)).saturating_add_signed(noise(i));
+            let mut snap = snapshot(8000);
+            snap.principals = Some(vec![
+                PrincipalUsage {
+                    uid: Some(1000),
+                    is_owner: true,
+                    ..PrincipalUsage::default()
+                },
+                PrincipalUsage {
+                    uid: Some(2000),
+                    cpu_millicores: 8000u64.saturating_sub(used),
+                    cpu_wait_millicores: waiting.0,
+                    allowed_cpus: waiting.1.clone(),
+                    ..PrincipalUsage::default()
+                },
+            ]);
+            let mut run = allocation("run", AllocationClass::Opportunistic, 1000, Some(used));
+            if unknown(i) {
+                run.observed = None;
+                run.usage_unknown = Some("fixture".into());
+            }
+            let input = PolicyInput {
+                allocations: vec![run],
+                facts: BTreeMap::from([(
+                    "run".to_string(),
+                    AllocationFacts {
+                        unavailable: BTreeMap::from([(
+                            ResourceKey::Cpu,
+                            [YieldStep::LowerShare, YieldStep::Cap].into(),
+                        )]),
+                        cpu_cores: Some(lever()),
+                        cpu_cgroup_shared: shared,
+                        ..AllocationFacts::default()
+                    },
+                )]),
+                ..PolicyInput::default()
+            };
+            let decision = engine.evaluate(&config, &snap, &input, i * 500).unwrap();
+            assert!(!paused(&decision), "{i}: {:?}", decision.actions);
+            cpus = granted(&decision).len() as u64;
+            out.push(decision);
+        }
+        out
+    }
+
+    /// Each decision's granted core count; each core of `lever()` is two CPUs.
+    fn core_counts(decisions: &[Decision]) -> Vec<usize> {
+        decisions.iter().map(|d| granted(d).len() / 2).collect()
+    }
+
+    fn none(_: u64) -> bool {
+        false
+    }
+
+    fn quiet(_: u64) -> i64 {
+        0
+    }
+
+    /// Up to 60m of measurement noise either way, within the 80m principal floor of the 8000m
+    /// host, changing every interval.
+    fn jitter(i: u64) -> i64 {
+        [0, 60, -60, 30, -30][(i % 5) as usize]
+    }
+
+    /// The other user waits throughout, and may use every CPU.
+    fn unpinned() -> (Option<u64>, Option<Vec<u32>>) {
+        (Some(1000), Some((0..8).collect()))
+    }
+
+    /// The other user's threads take half of each own CPU until interval 40: the Neutral run's
+    /// two cores give it 2000m of its 4000m part, so it rises to the lever's four after the
+    /// scale-up interval and uses 4000m there. Then the other user runs fewer threads and own
+    /// work gets 750m per CPU, 6000m on four cores: it falls at once to the three whose 4500m
+    /// still reach its part, never below it, and holds, noise and all (FR-051).
+    #[test]
+    fn shared_cgroup_a_neutral_run_above_its_fair_share_steps_down_and_holds() {
+        let rate = |i: u64| if i < 40 { 500 } else { 750 };
+        let counts = core_counts(&shared_over(
+            ContentionMode::Neutral,
+            true,
+            80,
+            &rate,
+            &jitter,
+            &none,
+            unpinned(),
+        ));
+        assert!(counts[..20].iter().all(|c| *c == 2), "{counts:?}");
+        assert!(counts[20..40].iter().all(|c| *c == 4), "{counts:?}");
+        assert!(counts[40..].iter().all(|c| *c == 3), "{counts:?}");
+    }
+
+    /// Against a contender whose threads take 60% of each own CPU, the run is below its fair
+    /// share on two cores and on four: it rises once to the lever and no further, and nothing
+    /// raises its threads or priority (FR-049, FR-051). A user waiting for CPUs own work would
+    /// take keeps it at the fair share's cores.
+    #[test]
+    fn shared_cgroup_a_run_below_its_fair_share_steps_up_but_never_past_the_lever() {
+        let decisions = shared_over(
+            ContentionMode::Neutral,
+            true,
+            60,
+            &|_| 400,
+            &jitter,
+            &none,
+            (None, None),
+        );
+        let counts = core_counts(&decisions);
+        assert!(counts[..20].iter().all(|c| *c == 2), "{counts:?}");
+        assert!(counts[20..].iter().all(|c| *c == 4), "{counts:?}");
+        // No decision field could raise a thread count or a priority.
+        fn keys(value: &serde_json::Value, found: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for (key, value) in map {
+                        found.push(key.clone());
+                        keys(value, found);
+                    }
+                }
+                serde_json::Value::Array(items) => items.iter().for_each(|v| keys(v, found)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for decision in &decisions {
+            keys(&serde_json::to_value(decision).unwrap(), &mut found);
+        }
+        assert!(
+            !found
+                .iter()
+                .any(|k| ["thread", "nice", "priority"].iter().any(|w| k.contains(w))),
+            "{found:?}"
+        );
+        let pinned = shared_over(
+            ContentionMode::Neutral,
+            true,
+            60,
+            &|_| 400,
+            &quiet,
+            &none,
+            (Some(1000), Some(vec![0, 4])),
+        );
+        assert!(core_counts(&pinned).iter().all(|c| *c == 2));
+    }
+
+    /// Performance and Aggressive keep every core in a shared CPU cgroup too (Principle II).
+    #[test]
+    fn shared_cgroup_performance_and_aggressive_keep_every_core() {
+        for mode in [ContentionMode::Performance, ContentionMode::Aggressive] {
+            for rate in [400, 1000] {
+                let counts = core_counts(&shared_over(
+                    mode,
+                    true,
+                    40,
+                    &|_| rate,
+                    &jitter,
+                    &none,
+                    (None, None),
+                ));
+                assert!(
+                    counts.iter().all(|c| *c == 4),
+                    "{mode:?} {rate}: {counts:?}"
+                );
+            }
+        }
+    }
+
+    /// Without the shared-cgroup input the count stays the fair share's cores at full rate,
+    /// however little the run measures; Yield First keeps that rule with the input, and at full
+    /// rate the correction agrees with it.
+    #[test]
+    fn shared_cgroup_without_the_input_nothing_changes() {
+        for rate in [400, 500] {
+            let counts = core_counts(&shared_over(
+                ContentionMode::Neutral,
+                false,
+                60,
+                &|_| rate,
+                &jitter,
+                &none,
+                (None, None),
+            ));
+            assert!(counts.iter().all(|c| *c == 2), "{rate}: {counts:?}");
+        }
+        let grants = |mode, shared, rate: u64| {
+            shared_over(mode, shared, 60, &|_| rate, &jitter, &none, (None, None))
+                .iter()
+                .map(granted)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            grants(ContentionMode::YieldFirst, true, 400),
+            grants(ContentionMode::YieldFirst, false, 400)
+        );
+        assert_eq!(
+            grants(ContentionMode::Neutral, true, 1000),
+            grants(ContentionMode::Neutral, false, 1000)
+        );
+    }
+
+    /// An unknown use keeps the count: the fall of the first test waits for the use to be known.
+    #[test]
+    fn shared_cgroup_unknown_use_keeps_the_count() {
+        let rate = |i: u64| if i < 40 { 500 } else { 750 };
+        let counts = core_counts(&shared_over(
+            ContentionMode::Neutral,
+            true,
+            60,
+            &rate,
+            &quiet,
+            &|i| (40..44).contains(&i),
+            unpinned(),
+        ));
+        assert!(counts[20..44].iter().all(|c| *c == 4), "{counts:?}");
+        assert!(counts[44..].iter().all(|c| *c == 3), "{counts:?}");
+    }
+
+    /// 001 SC-009's shape: the other user's threads crowd own CPUs for 4 intervals and thin out
+    /// for 4, with noise on every reading. The count changes at most once per switch, falls only when
+    /// the crowd leaves and rises only after the scale-up interval; with steady use and noise
+    /// alone it never changes (FR-051).
+    #[test]
+    fn shared_cgroup_noisy_use_changes_the_count_once_per_real_change() {
+        let rate = |i: u64| if (i / 4).is_multiple_of(2) { 500 } else { 750 };
+        let counts = core_counts(&shared_over(
+            ContentionMode::Neutral,
+            true,
+            240,
+            &rate,
+            &jitter,
+            &none,
+            unpinned(),
+        ));
+        assert!(counts.contains(&4), "{counts:?}");
+        for (switch, window) in counts.chunks(4).enumerate().skip(1) {
+            let start = switch * 4;
+            let changes = (start..start + window.len())
+                .filter(|i| counts[*i] != counts[*i - 1])
+                .count();
+            assert!(
+                changes <= 1,
+                "switch {switch}: {:?}",
+                &counts[start - 1..start + 4]
+            );
+        }
+        let rises: Vec<usize> = (1..counts.len())
+            .filter(|i| counts[*i] > counts[*i - 1])
+            .collect();
+        assert!(
+            rises.windows(2).all(|pair| pair[1] - pair[0] >= 20),
+            "{rises:?}"
+        );
+        // Steady use, one case exactly at its part on two cores, where noise alone falls on
+        // both sides of the part every few intervals.
+        let at_part = |i: u64| if i == 0 { 500 } else { 1000 };
+        let steady_rates: [&dyn Fn(u64) -> u64; 4] = [&|_| 400, &|_| 500, &|_| 750, &at_part];
+        for (case, rate) in steady_rates.into_iter().enumerate() {
+            let steady = core_counts(&shared_over(
+                ContentionMode::Neutral,
+                true,
+                120,
+                rate,
+                &jitter,
+                &none,
+                unpinned(),
+            ));
+            let changes = (1..steady.len())
+                .filter(|i| steady[*i] != steady[*i - 1])
+                .count();
+            assert!(changes <= 1, "case {case}: {steady:?}");
+        }
     }
 }

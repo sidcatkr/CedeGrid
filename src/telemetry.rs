@@ -21,6 +21,7 @@ mod managed;
 mod processes;
 mod runqueue;
 mod threads;
+pub use runqueue::{CpuBusy, contended_cpus};
 // The System mode broker maps subordinate user IDs with the same parser.
 pub(crate) mod subuid;
 pub(crate) mod topology;
@@ -86,6 +87,12 @@ pub struct Collector {
     max_wait_threads: usize,
     /// The run-queue scan's clock origin.
     wait_origin: Instant,
+    /// Each CPU's busy time from `/proc/stat`, and its last reading, for the contended CPUs
+    /// (003 FR-057).
+    cpu_busy: runqueue::CpuBusy,
+    last_cpu_busy: Option<BTreeMap<u32, Option<u64>>>,
+    /// CPU's `principal_min_percent`, from which other users' use makes a CPU contended.
+    cpu_principal_min_percent: u8,
     /// GPU compute's `principal_min_percent`, below which such a context is idle.
     gpu_principal_min_percent: u8,
     /// Every visible process, for principal aggregation only.
@@ -577,6 +584,12 @@ impl Collector {
             wait_origin: Instant::now(),
             max_wait_threads: crate::config::EvidenceConfig::default().max_threads_per_interval
                 as usize,
+            cpu_busy: runqueue::CpuBusy::new("/proc"),
+            last_cpu_busy: None,
+            cpu_principal_min_percent: crate::contention::ResourceThresholds::defaults(
+                crate::contention::ResourceKind::Cpu,
+            )
+            .principal_min_percent,
             gpu_principal_min_percent: crate::contention::ResourceThresholds::defaults(
                 crate::contention::ResourceKind::GpuCompute,
             )
@@ -732,6 +745,10 @@ impl Collector {
         collector.uid_min = config.contention.uid_min;
         collector.system_accounts = config.contention.system_accounts.clone();
         collector.max_wait_threads = config.evidence.max_threads_per_interval as usize;
+        collector.cpu_principal_min_percent = config
+            .contention
+            .thresholds(crate::contention::ResourceKind::Cpu)
+            .principal_min_percent;
         collector.subuid =
             subuid::SubordinateIds::at(&config.contention.system_accounts.subordinate_uid_file);
         collector.gpu_principal_min_percent = config
@@ -789,6 +806,23 @@ impl Collector {
     /// reads none and NVML costs it nothing (SC-014).
     pub fn read_gpus(&mut self, in_scope: bool) {
         self.gpus_in_scope = in_scope;
+    }
+
+    /// Sets `snapshot.contended_cpus` from this collector's last per-CPU reading, `snapshot`'s
+    /// principals and own work's per-CPU use, by the CPU each own thread last ran on (003
+    /// FR-057). The agent passes the sum of every run's per-CPU reading, or None when any run's
+    /// reading is None; without that use every CPU counts as contended.
+    pub fn fill_contended_cpus(
+        &self,
+        snapshot: &mut Snapshot,
+        own_per_cpu: Option<&BTreeMap<u32, u64>>,
+    ) {
+        snapshot.contended_cpus = contended_cpus(
+            self.last_cpu_busy.as_ref(),
+            own_per_cpu,
+            snapshot.principals.as_deref(),
+            self.cpu_principal_min_percent,
+        );
     }
 
     /// The last sample's own CPU by part, in nanoseconds of this thread's CPU time: host CPU
@@ -864,6 +898,12 @@ impl Collector {
         self.gpu_accounting_known.clear();
         self.external_gpu_memory.clear();
         self.external_gpu_compute.clear();
+        // Per-CPU busy time is a Linux reading; elsewhere the contended CPUs stay unknown.
+        self.last_cpu_busy = if cfg!(target_os = "linux") {
+            self.cpu_busy.sample()
+        } else {
+            None
+        };
         charge(&mut cost, "host");
         let (gpu_inventory, gpus) = self.sample_gpus(&mut capabilities, observed_at_unix_ms);
         charge(&mut cost, "gpus");
@@ -885,7 +925,7 @@ impl Collector {
         let kernel = self.kernel.sample();
         charge(&mut cost, "kernel");
         self.last_cost = cost;
-        Ok(Snapshot {
+        let mut snapshot = Snapshot {
             schema_version: SCHEMA_VERSION,
             node_id: self.node_id.clone(),
             observed_at_unix_ms,
@@ -897,6 +937,7 @@ impl Collector {
             managed_cpu_window_lower_millicores: None,
             cedegrid_cpu_lower_millicores: None,
             cedegrid_cpu_window_lower_millicores: None,
+            contended_cpus: None,
             total_ram_mib: total_ram,
             available_ram_mib: available_ram,
             gpu_inventory,
@@ -905,7 +946,11 @@ impl Collector {
             kernel: Some(kernel),
             principals,
             external_processes,
-        })
+        };
+        // Own work's per-CPU use is not known here: every CPU counts as contended until the
+        // agent loop passes the summed per-run map through `fill_contended_cpus`.
+        self.fill_contended_cpus(&mut snapshot, None);
+        Ok(snapshot)
     }
 
     fn sample_gpus(

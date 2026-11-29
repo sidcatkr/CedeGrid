@@ -253,6 +253,7 @@ ALLOWLIST = (
     'tests/test_validation_tools.py',
     'tests/tls_transport.rs',
     'tests/top.rs',
+    'tests/tracked_ram.rs',
     'tests/upgrade.rs',
     'tools/aggressive_gates.py',
     'tools/anchor_validation.py',
