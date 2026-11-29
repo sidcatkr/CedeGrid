@@ -162,6 +162,7 @@ ALLOWLIST = (
     'src/publication_gc.rs',
     'src/rootless.rs',
     'src/run.rs',
+    'src/run/scope.rs',
     'src/setup.rs',
     'src/setup/interface.rs',
     'src/state.rs',

@@ -8,15 +8,19 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// The run's flags; their names follow the task schema (`crate::task_schema`).
+pub mod scope;
+
+/// The run's flags; their names follow the task schema (`crate::task_schema`). Settings a
+/// per-job entry may store have no clap default: an unset flag leaves the entry's value or the
+/// schema's default to `scope::resolve`.
 #[derive(Debug, clap::Args)]
 pub struct RunArgs {
-    /// CPU to reserve, in thousandths of a core.
-    #[arg(long, default_value_t = 1000)]
-    pub cpu_millicores: u64,
-    /// RAM to reserve, in MiB.
-    #[arg(long, default_value_t = 512)]
-    pub ram_mib: u64,
+    /// CPU to reserve, in thousandths of a core (default 1000).
+    #[arg(long)]
+    pub cpu_millicores: Option<u64>,
+    /// RAM to reserve, in MiB (default 512).
+    #[arg(long)]
+    pub ram_mib: Option<u64>,
     /// GPU memory to reserve on a GPU, as GPU=MiB; repeat for more GPUs.
     #[arg(long = "gpu-vram-mib", value_name = "GPU=MIB")]
     pub gpu_vram_mib: Vec<String>,
@@ -26,9 +30,9 @@ pub struct RunArgs {
     /// Whether the run may start again from the beginning after a loss.
     #[arg(long)]
     pub replay_safe: bool,
-    /// guaranteed or opportunistic.
-    #[arg(long, default_value = "guaranteed")]
-    pub allocation_class: String,
+    /// guaranteed or opportunistic (default guaranteed).
+    #[arg(long)]
+    pub allocation_class: Option<String>,
     /// A control the run needs; it never starts without it.
     #[arg(long = "required-control")]
     pub required_controls: Vec<String>,
@@ -60,6 +64,21 @@ pub struct RunArgs {
     /// launch, unless --env sets them.
     #[arg(long, value_parser = ["auto"])]
     pub threads: Option<String>,
+    /// Use this profile of the script's per-job entry.
+    #[arg(short = 'p', long = "profile", value_name = "NAME")]
+    pub profile: Option<String>,
+    /// Start without the setup a script with no per-job entry would offer.
+    #[arg(long)]
+    pub no_setup: bool,
+    /// Save these flags as the script's per-job entry.
+    #[arg(long)]
+    pub save: bool,
+    /// With --save, store environment values too, not only their names.
+    #[arg(long, requires = "save")]
+    pub save_env: bool,
+    /// Print each effective setting and where it came from; with a command, then run it.
+    #[arg(long)]
+    pub explain: bool,
     /// Return at once instead of waiting for the run to end.
     #[arg(short = 'd', long)]
     pub detach: bool,
@@ -67,7 +86,7 @@ pub struct RunArgs {
     #[arg(long)]
     pub json: bool,
     /// The command and its arguments.
-    #[arg(trailing_var_arg = true, required = true, num_args = 1..)]
+    #[arg(trailing_var_arg = true, required_unless_present = "explain", num_args = 1..)]
     pub command: Vec<String>,
 }
 
@@ -95,15 +114,19 @@ pub fn config_path() -> Result<PathBuf> {
     Ok(base.join("cedegrid").join("cedegrid.toml"))
 }
 
-/// The task this run submits.
-pub fn task(args: &RunArgs, cwd: &Path) -> Result<(LaunchRequest, BTreeMap<String, String>)> {
-    let class = match args.allocation_class.as_str() {
+/// The task this run submits, its environment values and its effective settings.
+pub fn task(
+    args: &RunArgs,
+    cwd: &Path,
+) -> Result<(LaunchRequest, BTreeMap<String, String>, scope::Resolved)> {
+    let resolved = scope::resolve(args, cwd)?;
+    let class = match resolved.allocation_class.as_str() {
         "guaranteed" => AllocationClass::Guaranteed,
         "opportunistic" => AllocationClass::Opportunistic,
         other => bail!("--allocation-class must be guaranteed or opportunistic, not {other}"),
     };
     let mut gpu_memory_mib = BTreeMap::new();
-    for item in &args.gpu_vram_mib {
+    for item in &resolved.gpu_vram_mib {
         let (gpu, mib) = item
             .split_once('=')
             .with_context(|| format!("--gpu-vram-mib takes GPU=MIB, not {item}"))?;
@@ -115,7 +138,7 @@ pub fn task(args: &RunArgs, cwd: &Path) -> Result<(LaunchRequest, BTreeMap<Strin
             env.insert((*name).to_owned(), value.to_string_lossy().into_owned());
         }
     }
-    for item in &args.env {
+    for item in &resolved.env {
         match item.split_once('=') {
             Some((name, value)) => {
                 env.insert(name.to_owned(), value.to_owned());
@@ -139,8 +162,8 @@ pub fn task(args: &RunArgs, cwd: &Path) -> Result<(LaunchRequest, BTreeMap<Strin
         "cwd": cwd,
         "env": {},
         "resources": Resources {
-            cpu_millicores: args.cpu_millicores,
-            ram_mib: args.ram_mib,
+            cpu_millicores: resolved.cpu_millicores,
+            ram_mib: resolved.ram_mib,
             gpu_memory_mib,
         },
         "replay_safe": args.replay_safe,
@@ -151,25 +174,28 @@ pub fn task(args: &RunArgs, cwd: &Path) -> Result<(LaunchRequest, BTreeMap<Strin
         // process (plan: macOS keeps today's rootless limits).
         "single_process": args.single_process || !cfg!(target_os = "linux"),
         "managed_child_limit": args.managed_child_limit,
-        "max_attempts": args.max_attempts,
+        "max_attempts": resolved.max_attempts,
         "required_controls": args.required_controls,
         "allow_fallback": true,
         // Where the agent has the lever, the run gives CPU back by cores, not pauses (FR-043).
         "core_lever": true,
-        "contention": contention(args)?,
-        "threads": args.threads,
+        "contention": contention(&resolved.modes, args)?,
+        "threads": resolved.threads,
     }))?;
-    Ok((task, env))
+    Ok((task, env, resolved))
 }
 
 /// The run's per-job modes and 006 options, as the SDKs send them: each option only with its
 /// confirmation, and the launching agent still checks the host's allowance for unprotected.
-fn contention(args: &RunArgs) -> Result<Option<crate::execution_model::JobContention>> {
+fn contention(
+    modes_flags: &[String],
+    args: &RunArgs,
+) -> Result<Option<crate::execution_model::JobContention>> {
     use crate::contention::{ContentionMode, ResourceKind};
     use crate::execution_model::{JobContention, RunGrant};
     let name = |text: &str| serde_json::Value::from(text.replace('-', "_"));
     let mut modes = BTreeMap::new();
-    for item in &args.modes {
+    for item in modes_flags {
         let (kinds, mode) = match item.split_once('=') {
             Some((kind, mode)) => {
                 let kind: ResourceKind = serde_json::from_value(name(kind)).map_err(|_| {
@@ -325,10 +351,34 @@ pub fn main(args: RunArgs) -> Result<i32> {
         Ok(code)
     };
     let cwd = std::env::current_dir()?;
-    let (task, env) = match task(&args, &cwd) {
+    if args.save {
+        match scope::save(&args, &cwd) {
+            Ok(notice) => eprintln!("cedegrid: {notice}"),
+            Err(error) => return refused(3, error),
+        }
+    }
+    let (task, env, resolved) = match task(&args, &cwd) {
         Ok(built) => built,
         Err(error) => return refused(3, error),
     };
+    if let Some(notice) = &resolved.notice {
+        eprintln!("cedegrid: {notice}");
+    }
+    if args.explain {
+        if args.json && args.command.is_empty() {
+            println!(
+                "{}",
+                serde_json::json!({ "effective": scope::explain_json(&resolved) })
+            );
+        } else if !args.json {
+            eprintln!("{}", scope::explain_text(&resolved));
+        }
+        // `--explain` alone prints and starts nothing.
+        if args.command.is_empty() {
+            return Ok(0);
+        }
+    }
+    let effective = scope::explain_json(&resolved);
     let executable = std::env::current_exe()?;
     let socket = match ensure_agent(&executable) {
         Ok(socket) => socket,
@@ -354,7 +404,7 @@ pub fn main(args: RunArgs) -> Result<i32> {
         if args.json {
             println!(
                 "{}",
-                serde_json::json!({"run_id": run_id, "control_level": level.level, "control_reason": level.reason})
+                serde_json::json!({"run_id": run_id, "control_level": level.level, "control_reason": level.reason, "effective": effective})
             );
         }
         return Ok(0);
@@ -368,7 +418,7 @@ pub fn main(args: RunArgs) -> Result<i32> {
     if args.json {
         println!(
             "{}",
-            serde_json::json!({"run_id": run_id, "state": state, "exit_code": last["exit_code"], "signal": last["signal"], "control_level": level.level, "control_reason": level.reason})
+            serde_json::json!({"run_id": run_id, "state": state, "exit_code": last["exit_code"], "signal": last["signal"], "control_level": level.level, "control_reason": level.reason, "effective": effective})
         );
     } else {
         eprintln!("cedegrid: run {run_id} {}", how(&last));
@@ -616,6 +666,10 @@ mod tests {
         run: RunArgs,
     }
 
+    fn contention_of(args: &RunArgs) -> Result<Option<crate::execution_model::JobContention>> {
+        contention(&args.modes, args)
+    }
+
     fn parse(flags: &[&str]) -> RunArgs {
         Cli::parse_from(["run"].iter().chain(flags).chain(&["--", "true"])).run
     }
@@ -624,8 +678,8 @@ mod tests {
     /// confirmation, as in the SDKs.
     #[test]
     fn modes_and_options_follow_the_sdk_rules() {
-        assert_eq!(contention(&parse(&[])).unwrap(), None);
-        let set = contention(&parse(&["--mode", "neutral", "--mode", "cpu=yield-first"]))
+        assert_eq!(contention_of(&parse(&[])).unwrap(), None);
+        let set = contention_of(&parse(&["--mode", "neutral", "--mode", "cpu=yield-first"]))
             .unwrap()
             .unwrap();
         assert_eq!(set.modes[&ResourceKind::Cpu], ContentionMode::YieldFirst);
@@ -638,16 +692,16 @@ mod tests {
             &["--unprotected"],
             &["--admit-immediately"],
         ] {
-            assert!(contention(&parse(refused)).is_err(), "{refused:?}");
+            assert!(contention_of(&parse(refused)).is_err(), "{refused:?}");
         }
-        let error = contention(&parse(&["--unprotected"]))
+        let error = contention_of(&parse(&["--unprotected"]))
             .unwrap_err()
             .to_string();
         assert!(
             error.starts_with("ERR_CEDEGRID_UNPROTECTED_CONFIRMATION: "),
             "{error}"
         );
-        let unprotected = contention(&parse(&["--unprotected", "--confirm-unprotected"]))
+        let unprotected = contention_of(&parse(&["--unprotected", "--confirm-unprotected"]))
             .unwrap()
             .unwrap();
         assert!(unprotected.unprotected.is_some_and(|grant| grant.confirmed));
