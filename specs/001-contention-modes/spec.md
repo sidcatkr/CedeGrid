@@ -1022,6 +1022,12 @@ gates measure the gain ([006](../006-performance-first/spec.md) SC-004, SC-005).
   mode's target over all own work on the resource, read as a node of that mode reads it, and
   only jobs below Performance are stepped for it; the node's admission stays as it is
   (constitution "Modes are per job"; FR-016, FR-030).
+- Q: And on RAM and GPU memory? → A: The same: it gives memory back for its own mode's target
+  over all own memory there, Yield First's margin included, at the floors and past the unknown
+  window, as far as the jobs below Performance can. A job in Performance or Aggressive, on any
+  node, is hinted, drained or sent TERM only for own memory beyond the operator envelope, never
+  for a mode's margin, another principal or unknown activity (constitution "Modes are per job",
+  "Floors by mode"; FR-016, FR-023, FR-030).
 
 ## Terms
 
@@ -1655,9 +1661,9 @@ node reports with the expected per-resource values at each step.
   or Aggressive is never a victim for another principal, for unknown activity or for a floor
   breach, whatever the governing mode; only the operator envelope steps it (FR-030).
   Where the governing mode is Performance, the node's aggregate takes no compute step for others
-  (FR-022); a job in Yield First or Neutral there yields on CPU and GPU compute for its own mode's
-  target over all own work, as on a node of that mode, and only jobs below Performance are
-  stepped for it (FR-030).
+  (FR-022); a job in Yield First or Neutral there yields on CPU, GPU compute, RAM and GPU memory
+  for its own mode's target over all own work, as on a node of that mode, and only jobs below
+  Performance are stepped for it (FR-030).
   Class rules still win across tiers: every opportunistic allocation is drained before any
   Guaranteed one, in Yield First and Neutral every one that holds any of the resource (FR-024),
   and a Guaranteed allocation keeps its CPU request in every tier.
@@ -2027,10 +2033,10 @@ node reports with the expected per-resource values at each step.
   node's aggregate target and admission do not change, and the node's other jobs give what it
   needs as far as they can, so another workload can get less than the node's mode promises:
   a known limitation, to improve in the next version. In the other direction, a job in Yield
-  First or Neutral on a node in Performance or Aggressive gives CPU and GPU compute back as on a
-  node of its own mode, for that mode's target over all own work there; its steps hold none of
-  the node's admission. On memory it gives way at the floors and above its own mode's target,
-  but Yield First's memory margin is not applied to the aggregate there.
+  First or Neutral on a node in Performance or Aggressive gives CPU, GPU compute, RAM and GPU
+  memory back as on a node of its own mode, for that mode's target over all own work there, on
+  memory Yield First's margin included, as far as the jobs below Performance can; its steps hold
+  none of the node's admission, which the floors still close on memory.
 - **FR-031**: Existing `config_version = 1` files MUST load unchanged.
   - Without mode settings, every resource MUST run in Performance. The migration note and
     `doctor` state once that the default changed from Neutral, as for other changed defaults.

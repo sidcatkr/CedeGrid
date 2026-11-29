@@ -338,12 +338,9 @@ fn synthetic_replay_explains_pressure_without_affecting_live_system() {
     assert_eq!(rows.len(), 9);
     assert_eq!(rows[1]["decision"]["expansion_allowed"], true);
     assert_eq!(rows[2]["decision"]["expansion_allowed"], false);
-    assert!(
-        !rows[2]["decision"]["would_drain"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    // The example node runs Performance, so its Performance job keeps its GPU memory when the
+    // external job appears: admission closes, and no drain is planned (Principle II).
+    assert_eq!(rows[2]["decision"]["would_drain"], serde_json::json!([]));
     // The external job of 31.5 s has exited, so its memory peak no longer holds
     // GPU admission back (FR-060).
     assert_eq!(rows[4]["decision"]["expansion_allowed"], true);
@@ -355,6 +352,33 @@ fn synthetic_replay_explains_pressure_without_affecting_live_system() {
     // Once it exits, admission reopens.
     assert!(gpu_headroom(8).is_some_and(|mib| mib > 0));
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+    // On a Neutral node the same job gives the external job room: the replay plans its drain.
+    let neutral = dir.path().join("neutral.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    assert!(text.contains("default_mode = \"performance\""));
+    fs::write(
+        &neutral,
+        text.replace(
+            "default_mode = \"performance\"",
+            "default_mode = \"neutral\"",
+        ),
+    )
+    .unwrap();
+    let output = run(&neutral, &["replay", trace.to_str().unwrap()]);
+    assert!(output.status.success());
+    let row: Value = serde_json::from_str(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .nth(2)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        row["decision"]["would_drain"],
+        serde_json::json!(["worker-a"])
+    );
 }
 
 /// 003's `run` takes the command to run; without one it refuses before reaching any agent.

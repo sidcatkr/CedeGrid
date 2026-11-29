@@ -385,10 +385,10 @@ for another principal, for unknown activity or at a floor breach, whatever the n
 only the operator's envelope steps it, on memory and GPU memory only. The node's other jobs then give what its target needs as
 far as they can, so another workload can get less than the node's mode promises; this is a known
 limitation of per-job modes. In the other direction, a job in Yield First or Neutral on a node in
-Performance or Aggressive gives CPU and GPU compute back as on a node of its own mode, for that
-mode's target over all own work there, without holding the node's admission; on memory it gives
-way at the floors and above its own mode's target, but Yield First's memory margin is not applied
-to the aggregate. Performance, the default, is held to doing better for own work
+Performance or Aggressive gives CPU, GPU compute, RAM and GPU memory back as on a node of its own
+mode, for that mode's target over all own work there, without holding the node's admission. On
+memory that includes Yield First's margin, the floors and escalation past the unknown window, as
+far as the jobs below Performance can; the floors still close admission. Performance, the default, is held to doing better for own work
 than the same work started on plain Linux: no gate shape may fall behind it (SC-018), and the
 gain gates measure the gain (006 SC-004, SC-005). Performance
 takes no step on running work for another principal, for own usage above its admission target
