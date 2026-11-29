@@ -32,7 +32,10 @@ struct OwnedChild {
 #[derive(Debug, Default)]
 struct ThreadRelease {
     done: usize,
-    unverified: Vec<u32>,
+    /// Called, but the thread or the member failed the check after the call.
+    misdirected: Vec<u32>,
+    /// The kernel refused the call; the thread stays where it is.
+    refused: Vec<u32>,
 }
 
 /// Signal zero through a pidfd: whether the process or thread it holds is alive.
@@ -50,55 +53,163 @@ fn pidfd_alive(fd: i32) -> bool {
     }
 }
 
-/// One thread of an owned leader, its identity fixed before a call that takes only its thread
-/// ID: a thread pidfd where the kernel has them (Linux 6.9 and later), else its start time under
-/// the leader's `/proc/<pid>/task`.
-#[cfg(target_os = "linux")]
+/// Forces the `/proc` start-time path of the thread-ID call on a kernel with thread pidfds, so
+/// both paths can be checked on one host (003 FR-043); for tests and native gates only.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const FORCE_PROC_THREADS: &str = "CEDEGRID_TEST_FORCE_PROC_THREADS";
+
+/// Whether thread pidfds may fix a thread's identity, given the test and gate switch's value.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn thread_pidfds_allowed(switch: Option<&std::ffi::OsStr>) -> bool {
+    switch != Some(std::ffi::OsStr::new("1"))
+}
+
+/// Where the thread-ID call reads a member and its threads: the host's `/proc`, or a fake
+/// root in tests. Without `pidfds`, every thread's identity is its start time.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Debug)]
+struct ThreadSource {
+    proc: PathBuf,
+    pidfds: bool,
+}
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl ThreadSource {
+    /// The host's `/proc`, with thread pidfds unless `CEDEGRID_TEST_FORCE_PROC_THREADS=1`.
+    fn host() -> Self {
+        static PIDFDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        Self {
+            proc: PathBuf::from("/proc"),
+            pidfds: *PIDFDS.get_or_init(|| {
+                thread_pidfds_allowed(std::env::var_os(FORCE_PROC_THREADS).as_deref())
+            }),
+        }
+    }
+    /// The member's start time in clock ticks, or `None` once its entry is gone.
+    fn member_start(&self, pid: u32) -> Option<u64> {
+        let stat = fs::read_to_string(self.proc.join(pid.to_string()).join("stat")).ok()?;
+        crate::kernel::start_time_of(&stat)
+    }
+    /// The thread IDs the member's `task` directory lists.
+    fn tids(&self, pid: u32) -> Result<Vec<u32>> {
+        let mut tids = Vec::new();
+        for entry in fs::read_dir(self.proc.join(pid.to_string()).join("task"))? {
+            if let Some(tid) = entry?
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            {
+                tids.push(tid);
+            }
+        }
+        Ok(tids)
+    }
+    /// A thread's start time in clock ticks, from its entry under the member's `task`.
+    fn thread_start(&self, pid: u32, tid: u32) -> Option<u64> {
+        let entry = self.proc.join(pid.to_string()).join("task");
+        let stat = fs::read_to_string(entry.join(tid.to_string()).join("stat")).ok()?;
+        crate::kernel::start_time_of(&stat)
+    }
+}
+
+/// One thread of a verified member, its identity fixed before a call that takes only its
+/// thread ID: a thread pidfd where the kernel has them (Linux 6.9 and later), else its start
+/// time under the member's `/proc/<pid>/task`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug)]
 enum ThreadIdentity {
+    #[cfg(target_os = "linux")]
     Pidfd(OwnedFd),
     Start(u64),
 }
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl ThreadIdentity {
-    /// The identity of thread `tid` of leader `pid`, or `None` when it is gone or is not this
-    /// leader's.
-    fn fix(pid: u32, tid: u32) -> Option<Self> {
-        // PIDFD_THREAD is O_EXCL; a kernel before 6.9 refuses it, and the start time stands in.
-        // SAFETY: opens a new descriptor or fails; no other state changes.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, tid, libc::O_EXCL as u32) };
-        let identity = if fd >= 0 {
-            // SAFETY: a successful syscall returns a newly owned descriptor.
-            Self::Pidfd(unsafe { OwnedFd::from_raw_fd(fd as i32) })
-        } else {
-            Self::Start(thread_start(pid, tid)?)
-        };
-        // Still listed under this leader once the handle or the start time is held.
-        let listed = thread_start(pid, tid)?;
-        let fixed = match &identity {
-            Self::Pidfd(fd) => pidfd_alive(fd.as_raw_fd()),
-            Self::Start(start) => *start == listed,
-        };
-        fixed.then_some(identity)
+    /// The identity of thread `tid` of member `pid`, or `None` when it is gone or is not this
+    /// member's.
+    fn fix(source: &ThreadSource, pid: u32, tid: u32) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        if source.pidfds {
+            // PIDFD_THREAD is O_EXCL; a kernel before 6.9 refuses it, and the start time
+            // stands in.
+            // SAFETY: opens a new descriptor or fails; no other state changes.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, tid, libc::O_EXCL as u32) };
+            if fd >= 0 {
+                // SAFETY: a successful syscall returns a newly owned descriptor.
+                let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+                // Still listed under this member once the handle is held.
+                source.thread_start(pid, tid)?;
+                return pidfd_alive(fd.as_raw_fd()).then_some(Self::Pidfd(fd));
+            }
+        }
+        let start = source.thread_start(pid, tid)?;
+        // Still listed under this member, with the same start time, once it is held.
+        (source.thread_start(pid, tid)? == start).then_some(Self::Start(start))
     }
-    /// Whether the same thread is still alive under the leader after the call.
-    fn still(&self, pid: u32, tid: u32) -> bool {
+    /// Whether the same thread is still alive under the member after the call.
+    fn still(&self, source: &ThreadSource, pid: u32, tid: u32) -> bool {
         match self {
-            Self::Pidfd(fd) => pidfd_alive(fd.as_raw_fd()) && thread_start(pid, tid).is_some(),
-            Self::Start(start) => thread_start(pid, tid) == Some(*start),
+            #[cfg(target_os = "linux")]
+            Self::Pidfd(fd) => {
+                pidfd_alive(fd.as_raw_fd()) && source.thread_start(pid, tid).is_some()
+            }
+            Self::Start(start) => source.thread_start(pid, tid) == Some(*start),
         }
     }
 }
 
-/// A thread's start time in clock ticks, from its entry under the leader's `/proc/<pid>/task`.
-#[cfg(target_os = "linux")]
-fn thread_start(pid: u32, tid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat")).ok()?;
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
+/// What a caller's step did with one thread whose identity was fixed.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+enum ThreadStep {
+    /// No call was needed: the thread is left as it is.
+    Left,
+    /// The call was made and the kernel took it.
+    Made,
+    /// The call, or a read before it, failed: nothing was changed.
+    Failed(String),
+}
+
+/// One member's threads after a thread-ID call, in the order its `task` directory lists them.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ThreadPass {
+    /// Called, and the same thread and member were there after the call.
+    done: Vec<u32>,
+    /// Called, but a check after the call failed: possibly misdirected.
+    misdirected: Vec<u32>,
+    /// The step failed, with its reason.
+    failed: Vec<(u32, String)>,
+}
+
+/// Principle I's rule for calls that take only a thread ID, for one member. `member` must show
+/// it alive and still the run's before any call. Each thread the member's `task` directory
+/// lists, and `skip` does not hold, has its identity fixed before `step` makes the call; after
+/// a call, the same thread and the member are checked again. An error from `step` ends the
+/// pass, and what it did so far stays in `pass`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn thread_id_call(
+    source: &ThreadSource,
+    pid: u32,
+    member: impl Fn() -> bool,
+    skip: &std::collections::BTreeSet<u32>,
+    pass: &mut ThreadPass,
+    mut step: impl FnMut(u32) -> Result<ThreadStep>,
+) -> Result<()> {
+    ensure!(member(), "the member is gone or is no longer this run's");
+    for tid in source.tids(pid)? {
+        if skip.contains(&tid) {
+            continue;
+        }
+        let Some(thread) = ThreadIdentity::fix(source, pid, tid) else {
+            continue;
+        };
+        match step(tid)? {
+            ThreadStep::Left => {}
+            ThreadStep::Failed(reason) => pass.failed.push((tid, reason)),
+            ThreadStep::Made if thread.still(source, pid, tid) && member() => pass.done.push(tid),
+            ThreadStep::Made => pass.misdirected.push(tid),
+        }
+    }
+    Ok(())
 }
 
 impl OwnedChild {
@@ -188,29 +299,31 @@ impl OwnedChild {
             unsafe { libc::CPU_SET(*id as usize, &mut set) };
         }
         ensure!(!cpus.is_empty(), "empty scope for the placement release");
-        let mut release = ThreadRelease::default();
-        for entry in std::fs::read_dir(format!("/proc/{pid}/task"))? {
-            let Some(tid) = entry?
-                .file_name()
-                .to_str()
-                .and_then(|n| n.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            let Some(thread) = ThreadIdentity::fix(pid, tid) else {
-                continue;
-            };
-            // SAFETY: a valid set for a thread of this leader whose identity was just fixed.
-            let rc = unsafe {
-                libc::sched_setaffinity(tid as libc::pid_t, std::mem::size_of_val(&set), &set)
-            };
-            if rc == 0 && thread.still(pid, tid) {
-                release.done += 1;
-            } else {
-                release.unverified.push(tid);
-            }
-        }
-        Ok(release)
+        let mut pass = ThreadPass::default();
+        // An unreaped leader's PID cannot be reused, so the checks above stand for the member.
+        thread_id_call(
+            &ThreadSource::host(),
+            pid,
+            || true,
+            &std::collections::BTreeSet::new(),
+            &mut pass,
+            |tid| {
+                // SAFETY: a valid set for a thread of this leader whose identity was just fixed.
+                let rc = unsafe {
+                    libc::sched_setaffinity(tid as libc::pid_t, std::mem::size_of_val(&set), &set)
+                };
+                Ok(if rc == 0 {
+                    ThreadStep::Made
+                } else {
+                    ThreadStep::Failed(io::Error::last_os_error().to_string())
+                })
+            },
+        )?;
+        Ok(ThreadRelease {
+            done: pass.done.len(),
+            misdirected: pass.misdirected,
+            refused: pass.failed.into_iter().map(|(tid, _)| tid).collect(),
+        })
     }
     fn signal(&mut self, signal: i32) -> Result<()> {
         ensure!(!self.reaped, "refusing to signal a reaped child");
@@ -1096,7 +1209,8 @@ fn apply_runtime_commands(
                 });
                 match nice.step(value, baseline) {
                     Ok(Some((from, to))) => {
-                        let change = renice_family(&family.identities(), from, to);
+                        let change =
+                            renice_family(&family.identities(), from, to, &mut nice.misdirected);
                         nice.raised = value;
                         report(
                             if value.is_some() {
@@ -1426,17 +1540,19 @@ fn release_placement(owned: &mut OwnedChild, request: &LaunchRequest, assignment
             None => read_cpu_affinity(0),
         };
         match scope.and_then(|cpus| owned.release_threads(&cpus)) {
-            Ok(released) if released.unverified.is_empty() => report(
-                "placement_released",
-                assignment_id,
-                format!("threads back on the whole scope: {}", released.done),
-            ),
+            Ok(released) if released.misdirected.is_empty() && released.refused.is_empty() => {
+                report(
+                    "placement_released",
+                    assignment_id,
+                    format!("threads back on the whole scope: {}", released.done),
+                )
+            }
             Ok(released) => report(
                 "placement_release_unverified",
                 assignment_id,
                 format!(
-                    "threads back on the whole scope: {}; left where they are, as their identity could not be confirmed around the call: {:?}",
-                    released.done, released.unverified
+                    "threads back on the whole scope: {}; possibly misdirected, as their identity could not be confirmed after the call: {:?}; refused by the kernel and left where they are: {:?}",
+                    released.done, released.misdirected, released.refused
                 ),
             ),
             Err(error) => report(
@@ -3020,6 +3136,8 @@ struct NiceRaise {
     raised: Option<i32>,
     /// The launch value, fixed at the first raise.
     baseline: Option<i32>,
+    /// Threads possibly misdirected by an earlier call: never touched again.
+    misdirected: std::collections::BTreeSet<u32>,
 }
 impl NiceRaise {
     /// The threads to move for `value`: from the value they run at to the one they get, or
@@ -3059,7 +3177,7 @@ impl NiceChange {
         }
         if !self.unverified.is_empty() {
             detail.push_str(&format!(
-                "; left as they are, as their identity could not be confirmed around the call: {:?}",
+                "; possibly misdirected, as their identity could not be confirmed after the call, and not touched again: {:?}",
                 self.unverified
             ));
         }
@@ -3202,9 +3320,6 @@ fn hold_member_cores(
     hold: &mut CoreHold,
     change: &mut CoreChange,
 ) -> Result<()> {
-    let pid = member.pid;
-    let same = || crate::kernel::process_start_time(pid) == Some(member.start_time);
-    ensure!(same(), "the member is gone or is no longer this run's");
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
     for id in cpus {
         ensure!(
@@ -3214,53 +3329,75 @@ fn hold_member_cores(
         // SAFETY: the index is within the set's size.
         unsafe { libc::CPU_SET(*id as usize, &mut set) };
     }
-    for entry in std::fs::read_dir(format!("/proc/{pid}/task"))? {
-        let Some(tid) = entry?
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if hold.misdirected.contains(&tid) {
-            continue;
-        }
-        let Some(thread) = ThreadIdentity::fix(pid, tid) else {
-            continue;
-        };
-        let current = match read_cpu_affinity(tid) {
+    hold_member_cores_with(
+        &ThreadSource::host(),
+        member,
+        cpus,
+        hold,
+        change,
+        read_cpu_affinity,
+        |tid| {
+            // SAFETY: a valid set for a thread of a verified member whose identity was just
+            // fixed.
+            let rc = unsafe {
+                libc::sched_setaffinity(tid as libc::pid_t, std::mem::size_of_val(&set), &set)
+            };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        },
+    )
+}
+
+/// The lever's pass over one member through the thread-ID call, with the thread mask's `read`
+/// and `set` given: a thread on one of the lever's masks moves, one on its own mask is reported
+/// once, and one whose check failed around a call is never touched again.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn hold_member_cores_with(
+    source: &ThreadSource,
+    member: &ProcessIdentity,
+    cpus: &[u32],
+    hold: &mut CoreHold,
+    change: &mut CoreChange,
+    read: impl Fn(u32) -> Result<Vec<u32>>,
+    mut set: impl FnMut(u32) -> io::Result<()>,
+) -> Result<()> {
+    let pid = member.pid;
+    let same = || source.member_start(pid) == Some(member.start_time);
+    let (mut pass, mut own) = (ThreadPass::default(), Vec::new());
+    let result = thread_id_call(source, pid, same, &hold.misdirected, &mut pass, |tid| {
+        let current = match read(tid) {
             Ok(current) => current,
-            Err(error) => {
-                change.failed.push(format!("thread {tid}: {error:#}"));
-                continue;
-            }
+            Err(error) => return Ok(ThreadStep::Failed(format!("{error:#}"))),
         };
-        match hold.placement(&current, cpus) {
-            ThreadPlacement::Keep => continue,
+        Ok(match hold.placement(&current, cpus) {
+            ThreadPlacement::Keep => ThreadStep::Left,
             ThreadPlacement::Own => {
-                if hold.reported_own.insert(tid) {
-                    change.own.push(tid);
-                }
-                continue;
+                own.push(tid);
+                ThreadStep::Left
             }
-            ThreadPlacement::Move => {}
-        }
-        // SAFETY: a valid set for a thread of a verified member whose identity was just fixed.
-        let rc = unsafe {
-            libc::sched_setaffinity(tid as libc::pid_t, std::mem::size_of_val(&set), &set)
-        };
-        if rc != 0 {
-            change
-                .failed
-                .push(format!("thread {tid}: {}", io::Error::last_os_error()));
-        } else if thread.still(pid, tid) && same() {
-            change.moved += 1;
-        } else {
-            hold.misdirected.insert(tid);
-            change.unverified.push(tid);
+            ThreadPlacement::Move => match set(tid) {
+                Ok(()) => ThreadStep::Made,
+                Err(error) => ThreadStep::Failed(error.to_string()),
+            },
+        })
+    });
+    for tid in own {
+        if hold.reported_own.insert(tid) {
+            change.own.push(tid);
         }
     }
-    Ok(())
+    change.moved += pass.done.len();
+    change.failed.extend(
+        pass.failed
+            .into_iter()
+            .map(|(tid, reason)| format!("thread {tid}: {reason}")),
+    );
+    hold.misdirected.extend(pass.misdirected.iter().copied());
+    change.unverified.extend(pass.misdirected);
+    result
 }
 
 /// Moves every thread of the verified family members that runs at `from` to `to`. Nice is
@@ -3268,17 +3405,22 @@ fn hold_member_cores(
 /// during a raise carry it and return with the rest. Each call takes only a thread ID, so the
 /// constitution's rule applies: the member's start time is checked before and after, and each
 /// thread's identity is fixed as for the placement release.
-fn renice_family(members: &[ProcessIdentity], from: i32, to: i32) -> NiceChange {
+fn renice_family(
+    members: &[ProcessIdentity],
+    from: i32,
+    to: i32,
+    misdirected: &mut std::collections::BTreeSet<u32>,
+) -> NiceChange {
     let mut change = NiceChange::default();
     #[cfg(target_os = "linux")]
     for member in members {
-        if let Err(error) = renice_member(member, from, to, &mut change) {
+        if let Err(error) = renice_member(member, from, to, misdirected, &mut change) {
             change.failed.push(format!("pid {}: {error:#}", member.pid));
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (members, from, to);
+        let _ = (members, from, to, misdirected);
         change.failed.push("nice per thread is Linux only".into());
     }
     change
@@ -3289,39 +3431,42 @@ fn renice_member(
     member: &ProcessIdentity,
     from: i32,
     to: i32,
+    misdirected: &mut std::collections::BTreeSet<u32>,
     change: &mut NiceChange,
 ) -> Result<()> {
     let pid = member.pid;
-    let same = || crate::kernel::process_start_time(pid) == Some(member.start_time);
-    ensure!(same(), "the member is gone or is no longer this run's");
-    for entry in std::fs::read_dir(format!("/proc/{pid}/task"))? {
-        let Some(tid) = entry?
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let Some(thread) = ThreadIdentity::fix(pid, tid) else {
-            continue;
-        };
-        if thread_nice(tid)? != from {
-            change.kept += 1;
-            continue;
+    let source = ThreadSource::host();
+    let same = || source.member_start(pid) == Some(member.start_time);
+    let (mut pass, mut kept) = (ThreadPass::default(), 0);
+    // A thread whose check failed after a call is never touched again (Principle I).
+    let result = thread_id_call(&source, pid, same, misdirected, &mut pass, |tid| {
+        // A thread that exits before its value is read fails alone; the rest still move.
+        match thread_nice(tid) {
+            Ok(value) if value != from => {
+                kept += 1;
+                return Ok(ThreadStep::Left);
+            }
+            Ok(_) => {}
+            Err(error) => return Ok(ThreadStep::Failed(format!("{error:#}"))),
         }
         // SAFETY: a thread of a verified member whose identity was just fixed.
         let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, to) };
-        if rc != 0 {
-            change
-                .failed
-                .push(format!("thread {tid}: {}", io::Error::last_os_error()));
-        } else if thread.still(pid, tid) && same() {
-            change.changed += 1;
+        Ok(if rc == 0 {
+            ThreadStep::Made
         } else {
-            change.unverified.push(tid);
-        }
-    }
-    Ok(())
+            ThreadStep::Failed(io::Error::last_os_error().to_string())
+        })
+    });
+    change.kept += kept;
+    change.changed += pass.done.len();
+    change.failed.extend(
+        pass.failed
+            .into_iter()
+            .map(|(tid, reason)| format!("thread {tid}: {reason}")),
+    );
+    misdirected.extend(pass.misdirected.iter().copied());
+    change.unverified.extend(pass.misdirected);
+    result
 }
 
 /// The leader's main thread's nice value, while the leader is still this run's.
@@ -3612,6 +3757,7 @@ mod nice_tests {
         let raised = NiceRaise {
             raised: Some(-5),
             baseline: Some(0),
+            misdirected: Default::default(),
         };
         assert_eq!(raised.step(None, 0).unwrap(), Some((-5, 0)));
         assert_eq!(raised.step(Some(-10), 0).unwrap(), Some((-5, -10)));
@@ -3651,6 +3797,516 @@ mod core_tests {
         hold.remember(vec![10]);
         assert_eq!(hold.ours.back(), Some(&vec![10]));
         assert_eq!(hold.ours.iter().filter(|mask| **mask == [10]).count(), 1);
+    }
+}
+
+/// Principle I's rule for calls that take only a thread ID (003 FR-043, T074–T077): against a
+/// fake `/proc` with injected calls on every platform, and against real threads on Linux.
+#[cfg(test)]
+mod thread_id_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const PID: u32 = 4000;
+    const START: u64 = 500;
+    /// The mask the fake run was launched with, which the lever counts as its own.
+    const LAUNCH: [u32; 4] = [0, 1, 2, 3];
+
+    /// A `stat` line whose start time, field 22, is `start`. The command name holds a space and
+    /// a parenthesis, as a real one may.
+    fn stat_line(pid: u32, start: u64) -> String {
+        format!("{pid} (a b) c) S{} {start}\n", " 0".repeat(18))
+    }
+
+    /// A fake `/proc` of members and their threads, each with its start time.
+    struct FakeProc(tempfile::TempDir);
+    impl FakeProc {
+        fn new() -> Self {
+            Self(tempfile::tempdir().unwrap())
+        }
+        /// The start-time path, as thread pidfds unavailable or the test switch leave it.
+        fn source(&self) -> ThreadSource {
+            ThreadSource {
+                proc: self.0.path().to_owned(),
+                pidfds: false,
+            }
+        }
+        fn entry(&self, pid: u32) -> PathBuf {
+            self.0.path().join(pid.to_string())
+        }
+        fn task(&self, pid: u32, tid: u32) -> PathBuf {
+            self.entry(pid).join("task").join(tid.to_string())
+        }
+        /// A member with this start time, or the process that now has its PID.
+        fn member(&self, pid: u32, start: u64) {
+            fs::create_dir_all(self.entry(pid).join("task")).unwrap();
+            fs::write(self.entry(pid).join("stat"), stat_line(pid, start)).unwrap();
+        }
+        /// A thread of `pid`, or a new thread that took the ID.
+        fn thread(&self, pid: u32, tid: u32, start: u64) {
+            fs::create_dir_all(self.task(pid, tid)).unwrap();
+            fs::write(self.task(pid, tid).join("stat"), stat_line(tid, start)).unwrap();
+        }
+        /// The thread exits: its entry goes.
+        fn exit(&self, pid: u32, tid: u32) {
+            fs::remove_dir_all(self.task(pid, tid)).unwrap();
+        }
+    }
+
+    fn member_of(pid: u32, start_time: u64) -> ProcessIdentity {
+        ProcessIdentity {
+            pid,
+            boot_id: "boot".into(),
+            start_time,
+            assignment_id: "a".into(),
+            generation: 1,
+        }
+    }
+
+    /// The run `PID`, started at `START`, with threads `PID`, 4001 and 4002.
+    fn run() -> FakeProc {
+        let proc = FakeProc::new();
+        proc.member(PID, START);
+        for (tid, start) in [(PID, START), (4001, START + 10), (4002, START + 20)] {
+            proc.thread(PID, tid, start);
+        }
+        proc
+    }
+
+    /// A lever that launched the run on `LAUNCH`, and every thread's mask.
+    fn lever() -> (CoreHold, RefCell<BTreeMap<u32, Vec<u32>>>) {
+        let mut hold = CoreHold::default();
+        hold.remember(LAUNCH.to_vec());
+        let masks = [PID, 4001, 4002].map(|tid| (tid, LAUNCH.to_vec()));
+        (hold, RefCell::new(masks.into_iter().collect()))
+    }
+
+    /// One lever pass over the fake run toward `cpus`, with injected mask reads and moves;
+    /// `during` runs inside each move. Returns what the pass did and the threads it moved,
+    /// sorted, as the task directory's order is the filesystem's.
+    fn lever_pass(
+        proc: &FakeProc,
+        hold: &mut CoreHold,
+        masks: &RefCell<BTreeMap<u32, Vec<u32>>>,
+        cpus: &[u32],
+        during: impl Fn(u32),
+    ) -> (CoreChange, Result<()>, Vec<u32>) {
+        let mut change = CoreChange::default();
+        let mut calls = Vec::new();
+        let result = hold_member_cores_with(
+            &proc.source(),
+            &member_of(PID, START),
+            cpus,
+            hold,
+            &mut change,
+            |tid| {
+                masks
+                    .borrow()
+                    .get(&tid)
+                    .cloned()
+                    .context("no mask for this thread")
+            },
+            |tid| {
+                calls.push(tid);
+                masks.borrow_mut().insert(tid, cpus.to_vec());
+                during(tid);
+                Ok(())
+            },
+        );
+        calls.sort_unstable();
+        change.unverified.sort_unstable();
+        (change, result, calls)
+    }
+
+    /// T074: a member whose entry is gone, or whose start time is not the run's (its PID now
+    /// another process's), gets no call, even with its threads still listed, and nothing counts
+    /// as applied: neither in the thread-ID call nor in the lever, which marks no thread.
+    #[test]
+    fn thread_id_call_skips_a_member_that_is_gone_or_no_longer_the_runs() {
+        let stat_gone = run();
+        fs::remove_file(stat_gone.entry(PID).join("stat")).unwrap();
+        let entry_gone = run();
+        fs::remove_dir_all(entry_gone.entry(PID)).unwrap();
+        let reused = run();
+        reused.member(PID, START + 1);
+        for proc in [stat_gone, entry_gone, reused] {
+            let source = proc.source();
+            let (mut pass, mut steps) = (ThreadPass::default(), Vec::new());
+            let result = thread_id_call(
+                &source,
+                PID,
+                || source.member_start(PID) == Some(START),
+                &BTreeSet::new(),
+                &mut pass,
+                |tid| {
+                    steps.push(tid);
+                    Ok(ThreadStep::Made)
+                },
+            );
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("no longer this run's"), "{error}");
+            assert!(steps.is_empty(), "{steps:?}");
+            assert_eq!(pass, ThreadPass::default());
+
+            let (mut hold, masks) = lever();
+            let (change, result, calls) = lever_pass(&proc, &mut hold, &masks, &[0, 1], |_| {});
+            assert!(result.is_err());
+            assert!(calls.is_empty(), "{calls:?}");
+            assert_eq!(change, CoreChange::default());
+            assert!(hold.misdirected.is_empty());
+        }
+    }
+
+    /// T075: a thread that exits during the call, or whose entry then holds another start time
+    /// (its ID taken by a new thread of the member), is reported as possibly misdirected and kept
+    /// in the lever's misdirected set. It is never touched again, even when its ID is listed
+    /// once more, while the member's other threads follow the next grant.
+    #[test]
+    fn thread_id_call_reports_a_thread_that_exits_during_the_call_and_never_touches_it_again() {
+        let proc = run();
+        let (mut hold, masks) = lever();
+        let (change, result, calls) =
+            lever_pass(&proc, &mut hold, &masks, &[0, 1], |tid| match tid {
+                4001 => proc.exit(PID, 4001),
+                4002 => proc.thread(PID, 4002, START + 30),
+                _ => {}
+            });
+        result.unwrap();
+        assert_eq!(calls, [PID, 4001, 4002]);
+        assert_eq!(change.moved, 1);
+        assert_eq!(change.unverified, [4001, 4002]);
+        assert!(change.failed.is_empty() && change.own.is_empty());
+        assert_eq!(hold.misdirected, BTreeSet::from([4001, 4002]));
+        let detail = change.describe(&[0, 1]);
+        assert!(
+            detail.contains("possibly misdirected") && detail.contains("not touched again"),
+            "{detail}"
+        );
+
+        // The supervisor counts the grant as its own mask once it held it.
+        hold.remember(vec![0, 1]);
+        proc.thread(PID, 4001, START + 40);
+        let (change, result, calls) = lever_pass(&proc, &mut hold, &masks, &[2, 3], |_| {});
+        result.unwrap();
+        assert_eq!(calls, [PID]);
+        assert_eq!(change.moved, 1);
+        assert!(change.unverified.is_empty());
+        assert_eq!(hold.misdirected, BTreeSet::from([4001, 4002]));
+    }
+
+    /// T075: the member's entry changing during the call (its PID now another process's) makes
+    /// the call possibly misdirected though the thread's own entry is unchanged.
+    #[test]
+    fn thread_id_call_reports_a_call_after_which_the_member_is_no_longer_the_runs() {
+        let proc = FakeProc::new();
+        proc.member(PID, START);
+        proc.thread(PID, PID, START);
+        let (mut hold, masks) = lever();
+        let (change, result, calls) = lever_pass(&proc, &mut hold, &masks, &[0, 1], |_| {
+            proc.member(PID, START + 1)
+        });
+        result.unwrap();
+        assert_eq!(calls, [PID]);
+        assert_eq!((change.moved, change.unverified), (0, vec![PID]));
+        assert!(hold.misdirected.contains(&PID));
+    }
+
+    /// T075: in the thread-ID call the placement release and the nice raise share, a call the
+    /// kernel refused changed nothing: it is a failure, neither applied nor misdirected. A
+    /// thread that exits during a made call is misdirected; one left alone needs no check.
+    #[test]
+    fn thread_id_call_tells_a_refused_call_from_a_misdirected_one() {
+        let proc = run();
+        let source = proc.source();
+        let mut pass = ThreadPass::default();
+        thread_id_call(
+            &source,
+            PID,
+            || source.member_start(PID) == Some(START),
+            &BTreeSet::new(),
+            &mut pass,
+            |tid| {
+                Ok(match tid {
+                    PID => ThreadStep::Failed("refused".into()),
+                    4001 => {
+                        proc.exit(PID, 4001);
+                        ThreadStep::Made
+                    }
+                    _ => {
+                        proc.exit(PID, tid);
+                        ThreadStep::Left
+                    }
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(pass.done, Vec::<u32>::new());
+        assert_eq!(pass.misdirected, [4001]);
+        assert_eq!(pass.failed, [(PID, "refused".to_owned())]);
+    }
+
+    /// T076: only thread IDs the member's `task` directory lists reach the call: not one listed
+    /// under another process (the thread group the ID now belongs to), not a listed entry whose
+    /// `stat` is gone or unreadable, and not a name that is no thread ID.
+    #[test]
+    fn thread_id_call_never_touches_a_tid_its_task_directory_does_not_list() {
+        let proc = run();
+        proc.member(5000, 900);
+        proc.thread(5000, 5000, 900);
+        proc.thread(5000, 4003, 910);
+        fs::create_dir_all(proc.task(PID, 4004)).unwrap();
+        fs::create_dir_all(proc.task(PID, 4005)).unwrap();
+        fs::write(proc.task(PID, 4005).join("stat"), "4005 (cut").unwrap();
+        fs::create_dir_all(proc.entry(PID).join("task").join("self")).unwrap();
+        let source = proc.source();
+        let (mut pass, mut steps) = (ThreadPass::default(), Vec::new());
+        thread_id_call(
+            &source,
+            PID,
+            || source.member_start(PID) == Some(START),
+            &BTreeSet::new(),
+            &mut pass,
+            |tid| {
+                steps.push(tid);
+                Ok(ThreadStep::Made)
+            },
+        )
+        .unwrap();
+        steps.sort_unstable();
+        pass.done.sort_unstable();
+        assert_eq!(steps, [PID, 4001, 4002]);
+        assert_eq!(pass.done, [PID, 4001, 4002]);
+
+        let (mut hold, masks) = lever();
+        for tid in [4003, 4004, 4005, 5000] {
+            masks.borrow_mut().insert(tid, LAUNCH.to_vec());
+        }
+        let (change, result, calls) = lever_pass(&proc, &mut hold, &masks, &[0, 1], |_| {});
+        result.unwrap();
+        assert_eq!(calls, [PID, 4001, 4002]);
+        assert_eq!(change.moved, 3);
+        assert!(change.unverified.is_empty() && hold.misdirected.is_empty());
+        assert_eq!(masks.borrow()[&4003], LAUNCH);
+    }
+
+    /// T077: on the start-time path a thread's identity is its entry's start time. It is fixed
+    /// only while the member lists the thread, and the same thread is there after the call only
+    /// with that start time.
+    #[test]
+    fn thread_id_call_start_time_path_fixes_and_checks_the_task_entry() {
+        let proc = run();
+        proc.member(5000, 900);
+        proc.thread(5000, 4006, 910);
+        let source = proc.source();
+        let thread = ThreadIdentity::fix(&source, PID, 4001).unwrap();
+        assert!(matches!(thread, ThreadIdentity::Start(start) if start == START + 10));
+        assert!(thread.still(&source, PID, 4001));
+        proc.thread(PID, 4001, START + 11);
+        assert!(!thread.still(&source, PID, 4001));
+        proc.exit(PID, 4001);
+        assert!(!thread.still(&source, PID, 4001));
+        assert!(ThreadIdentity::fix(&source, PID, 4001).is_none());
+        assert!(ThreadIdentity::fix(&source, PID, 4006).is_none());
+        assert!(ThreadIdentity::fix(&source, 5000, 4006).is_some());
+    }
+
+    /// T077: `CEDEGRID_TEST_FORCE_PROC_THREADS=1`, and no other value, turns thread pidfds off.
+    #[test]
+    fn thread_id_call_switch_value_one_alone_forces_the_start_time_path() {
+        use std::ffi::OsStr;
+        assert!(thread_pidfds_allowed(None));
+        assert!(!thread_pidfds_allowed(Some(OsStr::new("1"))));
+        for other in ["", "0", "true", "yes", " 1", "1 "] {
+            assert!(thread_pidfds_allowed(Some(OsStr::new(other))), "{other:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture for thread_id_call_host_source_reads_the_test_switch"]
+    fn thread_id_call_forced_fixture() {
+        assert!(!ThreadSource::host().pidfds);
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture for thread_id_call_host_source_reads_the_test_switch"]
+    fn thread_id_call_default_fixture() {
+        let host = ThreadSource::host();
+        assert!(host.pidfds);
+        assert_eq!(host.proc, PathBuf::from("/proc"));
+    }
+
+    /// T077: the host source reads the switch from the environment under its test and gate
+    /// name, as the supervisor inherits it from the agent.
+    #[test]
+    fn thread_id_call_host_source_reads_the_test_switch() {
+        assert_eq!(FORCE_PROC_THREADS, "CEDEGRID_TEST_FORCE_PROC_THREADS");
+        for (value, fixture) in [
+            (Some("1"), "forced"),
+            (None, "default"),
+            (Some("0"), "default"),
+        ] {
+            let name =
+                format!("supervision::unix::thread_id_tests::thread_id_call_{fixture}_fixture");
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["--ignored", "--exact", name.as_str()]);
+            match value {
+                Some(value) => command.env(FORCE_PROC_THREADS, value),
+                None => command.env_remove(FORCE_PROC_THREADS),
+            };
+            let output = command.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{value:?}: {stdout}"
+            );
+        }
+    }
+
+    /// A thread of this test process that waits until it is told to end.
+    #[cfg(target_os = "linux")]
+    struct Parked {
+        tid: u32,
+        end: std::sync::mpsc::Sender<()>,
+        handle: std::thread::JoinHandle<()>,
+    }
+    #[cfg(target_os = "linux")]
+    impl Parked {
+        fn start() -> Self {
+            let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+            let (end, wait) = std::sync::mpsc::channel::<()>();
+            let handle = std::thread::spawn(move || {
+                // SAFETY: gettid has no preconditions.
+                tid_tx
+                    .send(unsafe { libc::syscall(libc::SYS_gettid) } as u32)
+                    .unwrap();
+                // Runs until the sender is dropped.
+                while wait.recv().is_ok() {}
+            });
+            Self {
+                tid: tid_rx.recv().unwrap(),
+                end,
+                handle,
+            }
+        }
+        /// Ends the thread and waits until its task entry is gone.
+        fn end(self) {
+            drop(self.end);
+            self.handle.join().unwrap();
+            let entry = PathBuf::from(format!("/proc/{}/task/{}", std::process::id(), self.tid));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while entry.exists() {
+                assert!(Instant::now() < deadline, "thread {} did not go", self.tid);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// T075 and T077 on Linux: a real thread that exits between the checks is reported as
+    /// possibly misdirected and kept in the lever's set, by thread pidfd where the kernel has
+    /// them and on the start-time path the test switch forces. The injected calls touch no
+    /// mask: every other thread of this process reads as already on the grant.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn thread_id_call_reports_a_real_thread_that_exits_between_the_checks() {
+        let pid = std::process::id();
+        for pidfds in [true, false] {
+            let source = ThreadSource {
+                proc: PathBuf::from("/proc"),
+                pidfds,
+            };
+            let member = member_of(pid, source.member_start(pid).unwrap());
+            let parked = Parked::start();
+            let target = parked.tid;
+            let fixed = ThreadIdentity::fix(&source, pid, target).unwrap();
+            if pidfds {
+                eprintln!("thread identity on this kernel: {fixed:?}");
+            } else {
+                assert!(matches!(fixed, ThreadIdentity::Start(_)), "{fixed:?}");
+            }
+            drop(fixed);
+            let mut hold = CoreHold::default();
+            hold.remember(vec![0, 1]);
+            let parked = RefCell::new(Some(parked));
+            let (mut change, mut calls) = (CoreChange::default(), Vec::new());
+            hold_member_cores_with(
+                &source,
+                &member,
+                &[0],
+                &mut hold,
+                &mut change,
+                |tid| Ok(if tid == target { vec![0, 1] } else { vec![0] }),
+                |tid| {
+                    calls.push(tid);
+                    if let Some(parked) = parked.borrow_mut().take() {
+                        parked.end();
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(calls, [target], "pidfds {pidfds}");
+            assert_eq!((change.moved, change.unverified), (0, vec![target]));
+            assert!(hold.misdirected.contains(&target));
+        }
+    }
+
+    /// T074 on Linux, through the real callers: a member whose start time is not the run's, or
+    /// that is gone, gets no call, so its mask and nice value stay as they were, and nothing
+    /// counts as applied.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn thread_id_call_makes_no_real_call_on_a_member_that_is_not_the_runs() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let real = identity(pid, "a", 1).unwrap();
+        let other = ProcessIdentity {
+            start_time: real.start_time + 1,
+            ..real.clone()
+        };
+        let mask = read_cpu_affinity(pid).unwrap();
+        let nice = thread_nice(pid).unwrap();
+        let mut hold = CoreHold::default();
+        hold.remember(mask.clone());
+        let refusal = "the member is gone or is no longer this run's";
+        let change = hold_family_cores(std::slice::from_ref(&other), &mask[..1], &mut hold);
+        assert_eq!((change.moved, change.unverified.len()), (0, 0));
+        assert!(change.failed[0].contains(refusal), "{:?}", change.failed);
+        let raise = renice_family(
+            std::slice::from_ref(&other),
+            nice,
+            nice + 1,
+            &mut Default::default(),
+        );
+        assert_eq!((raise.changed, raise.unverified.len()), (0, 0));
+        assert!(raise.failed[0].contains(refusal), "{:?}", raise.failed);
+        assert_eq!(read_cpu_affinity(pid).unwrap(), mask);
+        assert_eq!(thread_nice(pid).unwrap(), nice);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let change = hold_family_cores(&[real], &mask[..1], &mut hold);
+        assert_eq!((change.moved, change.unverified.len()), (0, 0));
+        assert!(change.failed[0].contains(refusal), "{:?}", change.failed);
+        assert!(hold.misdirected.is_empty());
+    }
+
+    /// T074 for the placement release: a live leader's thread goes back on the scope through
+    /// the thread-ID call, and a reaped leader is refused before any thread is read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn thread_id_call_release_moves_a_live_leader_and_refuses_a_reaped_one() {
+        check_reaping_policy().unwrap();
+        let mut owned = OwnedChild::new(Command::new("/bin/sleep").arg("30").spawn().unwrap());
+        owned.acquire_handle().unwrap();
+        let scope = read_cpu_affinity(0).unwrap();
+        let released = owned.release_threads(&scope).unwrap();
+        assert_eq!(
+            (released.done, released.misdirected, released.refused),
+            (1, Vec::new(), Vec::new())
+        );
+        owned.kill_and_confirm(Duration::from_secs(2)).unwrap();
+        let error = owned.release_threads(&scope).unwrap_err().to_string();
+        assert!(error.contains("reaped"), "{error}");
     }
 }
 
