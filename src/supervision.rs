@@ -475,6 +475,11 @@ pub trait SupervisorControl {
     fn initial_remaining_ms(&self) -> Option<u64> {
         None
     }
+    /// The CPUs the run's family starts on, when the agent sent its grant before authorization
+    /// (003 research R5); None starts it on the supervisor's own mask.
+    fn start_cores(&self) -> Option<Vec<u32>> {
+        None
+    }
     /// Recheck each new mediated child before reservation and immediately before
     /// EXEC, and return queued authenticated commands without sampling telemetry
     /// after the final launch check. Local controls have no live GPU admission

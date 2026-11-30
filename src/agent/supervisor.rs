@@ -21,6 +21,9 @@ struct PipeControl {
     agent_lost: bool,
     /// A local run's environment values, from the agent's pipe (003 FR-009).
     env: BTreeMap<String, String>,
+    /// The cores the agent sent before authorization: the run's family starts on them (003
+    /// research R5).
+    start_cores: Option<Vec<u32>>,
 }
 
 /// Whether an observation taken at `observed_at` came after the gate prepared at
@@ -66,13 +69,18 @@ impl SupervisorControl for PipeControl {
                 Control::Observation { snapshot } => {
                     self.observation = Some((*snapshot, Instant::now()));
                 }
+                // The grant the run's family starts on (003 research R5).
+                Control::Cores { mut cpus } => {
+                    cpus.sort_unstable();
+                    cpus.dedup();
+                    self.start_cores = Some(cpus).filter(|cpus| !cpus.is_empty());
+                }
                 // Nothing runs before authorization, so there is nothing to adjust.
                 Control::Adjust { .. }
                 | Control::Query
                 | Control::Allowance { .. }
                 | Control::Oom { .. }
                 | Control::Nice { .. }
-                | Control::Cores { .. }
                 | Control::Env { .. }
                 | Control::SaveProgress => {}
                 Control::Authorize {
@@ -110,6 +118,9 @@ impl SupervisorControl for PipeControl {
     #[cfg(unix)]
     fn wake(&self) -> Option<&supervision::Wake> {
         Some(&self.wake)
+    }
+    fn start_cores(&self) -> Option<Vec<u32>> {
+        self.start_cores.clone()
     }
     fn initial_remaining_ms(&self) -> Option<u64> {
         self.remaining_ms.map(|r| {
@@ -519,6 +530,7 @@ pub fn assignment_supervisor(spec_path: &Path) -> Result<()> {
         remaining_ms: None,
         agent_lost: false,
         env: BTreeMap::new(),
+        start_cores: None,
     };
     if spec.env_on_pipe {
         control.receive_env(Instant::now() + Duration::from_secs(10))?;

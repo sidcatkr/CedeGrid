@@ -301,6 +301,7 @@ fn reattach_supervisor(config: &Config, record: &ExecutionRecord) -> Result<Chil
         family: None,
         core_lever: None,
         lever_checked: false,
+        start_cores: None,
         own_mask_threads: BTreeSet::new(),
         misdirected_threads: BTreeSet::new(),
         threads: None,

@@ -564,6 +564,7 @@ pub(super) async fn start_assignment(
         family: None,
         core_lever: None,
         lever_checked: false,
+        start_cores: None,
         own_mask_threads: BTreeSet::new(),
         misdirected_threads: BTreeSet::new(),
         threads: None,
@@ -591,8 +592,19 @@ fn work_marker(
 
 /// Sets each thread-count variable the run does not set itself to `cpus` (003 FR-061).
 fn set_thread_counts(env: &mut BTreeMap<String, String>, cpus: usize) {
+    let mut set = Vec::new();
     for name in crate::execution_model::THREAD_COUNT_VARIABLES {
-        env.entry(name.into()).or_insert_with(|| cpus.to_string());
+        if !env.contains_key(name) {
+            env.insert(name.into(), cpus.to_string());
+            set.push(name);
+        }
+    }
+    // The gate counts a lever run's starting grant in these instead (003 research R5).
+    if !set.is_empty() {
+        env.insert(
+            crate::execution_model::THREADS_AUTO_MARKER.into(),
+            set.join(","),
+        );
     }
 }
 
