@@ -740,6 +740,7 @@ mod modes {
             unprotected: false,
             unattributed_hold: 0,
             waiting: Default::default(),
+            first_come: false,
         }
     }
 
@@ -947,6 +948,54 @@ mod neutral {
             view.principals = Some(vec![principal(Some(1000), 0), principal(Some(2000), 9000)]);
             assert_eq!(allowance(&view), 1000, "{kind:?}");
         }
+    }
+}
+
+/// The first-come floor on CPU (constitution "First-come floor", FR-092).
+mod first_come_floor {
+    use super::modes::*;
+
+    fn beside(later: &[u64]) -> ModeInput {
+        let mut view = input(
+            ResourceKind::Cpu,
+            ContentionMode::YieldFirst,
+            12_000,
+            later.iter().sum(),
+        );
+        view.saturated = true;
+        let mut principals = vec![principal(Some(1000), 0)];
+        principals.extend(
+            later
+                .iter()
+                .zip(4141u32..)
+                .map(|(usage, uid)| principal(Some(uid), *usage)),
+        );
+        view.principals = Some(principals);
+        view.first_come = true;
+        view
+    }
+
+    /// Half the CPU beside one later account, the fair share beside more, and Yield First's own
+    /// target keeps it; without the arrival order there is none.
+    #[test]
+    fn half_beside_one_later_account_and_the_fair_share_beside_more() {
+        let thresholds = ResourceThresholds::defaults(ResourceKind::Cpu);
+        let one = beside(&[9000]);
+        assert_eq!(first_come_floor(&one, &thresholds), 6000);
+        assert!(allowance(&one) >= 6000);
+        let two = beside(&[5000, 5000]);
+        assert_eq!(first_come_floor(&two, &thresholds), 4000);
+        assert!(allowance(&two) >= 4000);
+        let unknown = ModeInput {
+            first_come: false,
+            ..one.clone()
+        };
+        assert_eq!(first_come_floor(&unknown, &thresholds), 0);
+        assert_eq!(
+            allowance(&unknown),
+            0,
+            "Yield First gives a contender first"
+        );
     }
 }
 
@@ -1974,8 +2023,11 @@ mod scenarios {
         }
     }
 
+    /// An account that arrives after own work and wants half the CPU gets it, to within a task,
+    /// within three intervals; own work keeps the other half, its first-come floor, and nothing
+    /// drains (SC-002, FR-092).
     #[test]
-    fn sc_002_yield_first_restores_its_margin_within_three_intervals_without_draining() {
+    fn sc_002_yield_first_gives_a_later_account_half_within_three_intervals_without_draining() {
         let mut world = World::new(ContentionMode::YieldFirst, (8, 8000));
         let mut now = 0;
         while now < 5000 {
@@ -1985,15 +2037,19 @@ mod scenarios {
         world.external = (4, 4000);
         let appeared = now;
         let mut restored_at = None;
+        let task = CAPACITY / TASKS as u64;
         while now < appeared + 30_000 {
             let (own, external) = world.tick(now);
-            // Within the margin: own and external together leave 25% free.
-            if restored_at.is_none() && own + external <= CAPACITY * 3 / 4 && external >= 4000 {
+            // Whole tasks: each side to within a task of half.
+            if restored_at.is_none() && external + task >= CAPACITY / 2 {
                 restored_at = Some(now);
+            }
+            if restored_at.is_some() {
+                assert!(own + task >= CAPACITY / 2, "own {own} at {now}");
             }
             now += INTERVAL;
         }
-        let restored_at = restored_at.expect("Yield First never restored its margin");
+        let restored_at = restored_at.expect("the later account never got its half");
         assert!(
             restored_at - appeared <= 3 * INTERVAL,
             "after {} ms",
@@ -2029,8 +2085,9 @@ mod scenarios {
                 let (own, external) = world.tick(now);
                 let returned = match mode {
                     ContentionMode::YieldFirst if interval == 1 => external > 1000,
-                    ContentionMode::YieldFirst => own == 0 && external == 5000,
-                    ContentionMode::Neutral => {
+                    // The account came after own work: Yield First keeps the first-come floor,
+                    // half the CPU, as Neutral keeps the fair share (FR-092).
+                    ContentionMode::YieldFirst | ContentionMode::Neutral => {
                         own <= 4000 + task + CAPACITY / 100
                             && external + task + CAPACITY / 100 >= 4000
                     }
@@ -2074,13 +2131,18 @@ mod scenarios {
             }
             now += INTERVAL;
         }
-        // Demand beyond the margin is contention: own work pauses within 2 intervals, all but
-        // a task whose pause, held since the blip, reached its bound and takes its turn (FR-014).
+        // Demand beyond the margin is contention. The account came after own work, so own work
+        // pauses within 2 intervals down to the first-come floor, half the CPU, to within a
+        // task (constitution "First-come floor", FR-092).
         world.external = (5, 4000);
         world.tick(now);
         now += INTERVAL;
-        world.tick(now);
-        assert!(world.paused + 1 >= TASKS, "{:?}", world.steps);
+        let (own, external) = world.tick(now);
+        assert!(
+            own.abs_diff(CAPACITY / 2) <= task,
+            "own {own} external {external} {:?}",
+            world.steps
+        );
         assert!(!world.drained);
     }
 
@@ -2215,6 +2277,7 @@ mod scenarios {
                         unprotected: false,
                         unattributed_hold: 0,
                         waiting: Default::default(),
+                        first_come: false,
                     },
                     &config.contention.thresholds(ResourceKind::GpuMemory),
                 );
@@ -2596,8 +2659,8 @@ mod scenarios {
             a_process_flapping_every_interval_does_not_cycle_steps,
         ),
         (
-            "sc_002_yield_first_restores_its_margin_within_three_intervals_without_draining",
-            sc_002_yield_first_restores_its_margin_within_three_intervals_without_draining,
+            "sc_002_yield_first_gives_a_later_account_half_within_three_intervals_without_draining",
+            sc_002_yield_first_gives_a_later_account_half_within_three_intervals_without_draining,
         ),
         (
             "sc_002_contended_cpu_returns_within_two_intervals_in_every_mode",
@@ -8279,6 +8342,125 @@ mod core_lever {
         assert_eq!(placed(None, (None, None)), vec![0, 1, 4, 5]);
     }
 
+    /// A Yield First lever run on an 8-CPU host beside another account that saturates the CPU
+    /// and waits for more, as on the test host on 2026-11-30. Own work runs from interval
+    /// `own_from`, the other account (`uid`, None where the account list cannot be read) from
+    /// `other_from`; the kernel gives its CPU cgroup half the CPUs, and it waits for 1000
+    /// millicores more. The count of CPUs granted each interval, and whether a decision named
+    /// the first-come floor.
+    fn first_come_counts(own_from: u64, other_from: u64, uid: Option<u32>) -> (Vec<usize>, bool) {
+        first_come_counts_on(ContentionMode::YieldFirst, own_from, other_from, uid)
+    }
+
+    /// The same with the node in `node` mode and the run's own mode Yield First.
+    fn first_come_counts_on(
+        node: ContentionMode,
+        own_from: u64,
+        other_from: u64,
+        uid: Option<u32>,
+    ) -> (Vec<usize>, bool) {
+        let mut config = config();
+        config.cpu.reserve_physical_cores = 0;
+        config.contention.default_mode = node;
+        config
+            .contention
+            .acknowledge_caution
+            .insert("performance_mode".into());
+        let mut engine = PolicyEngine::new();
+        let mut granted_now = 8usize;
+        let (mut out, mut floor) = (Vec::new(), false);
+        for i in 0..120u64 {
+            // The kernel gives the other account's own CPU cgroup its half.
+            let other = if i >= other_from { 4000 } else { 0 };
+            let own = if i >= own_from {
+                (granted_now as u64 * 1000).min(8000 - other)
+            } else {
+                0
+            };
+            let mut snap = snapshot(own + other);
+            let mut principals = vec![PrincipalUsage {
+                uid: Some(1000),
+                is_owner: true,
+                ..PrincipalUsage::default()
+            }];
+            if other > 0 && uid.is_some() {
+                principals.push(PrincipalUsage {
+                    uid,
+                    cpu_millicores: other,
+                    cpu_wait_millicores: Some(1000),
+                    allowed_cpus: Some((0..8).collect()),
+                    ..PrincipalUsage::default()
+                });
+            }
+            snap.principals = uid.map(|_| principals);
+            let allocations = if i >= own_from {
+                let mut run = allocation("run", AllocationClass::Opportunistic, 1000, Some(own));
+                run.modes = cedegrid::contention::ResourceKind::ALL
+                    .into_iter()
+                    .map(|kind| (kind, ContentionMode::YieldFirst))
+                    .collect();
+                vec![run]
+            } else {
+                Vec::new()
+            };
+            let input = PolicyInput {
+                allocations,
+                facts: BTreeMap::from([(
+                    "run".to_string(),
+                    AllocationFacts {
+                        unavailable: BTreeMap::from([(
+                            ResourceKey::Cpu,
+                            [YieldStep::LowerShare, YieldStep::Cap].into(),
+                        )]),
+                        cpu_cores: Some(lever()),
+                        ..AllocationFacts::default()
+                    },
+                )]),
+                ..PolicyInput::default()
+            };
+            let decision = engine.evaluate(&config, &snap, &input, i * 500).unwrap();
+            floor |= decision.resources[&ResourceKey::Cpu]
+                .reasons
+                .iter()
+                .any(|r| r.code == "cpu_first_come_floor");
+            if i >= own_from {
+                granted_now = granted(&decision).len().max(1);
+                out.push(granted(&decision).len());
+            }
+        }
+        (out, floor)
+    }
+
+    /// Own work that came first keeps at least half the CPU in Yield First beside a later account
+    /// that saturates it and waits for more (constitution "First-come floor", FR-092); a run that
+    /// came after the other account gives back first, down to one core.
+    #[test]
+    fn a_yield_first_run_that_came_first_keeps_half_the_cpu() {
+        let (first, floor) = first_come_counts(0, 20, Some(4242));
+        assert!(floor);
+        // From a principal window after the other account arrives, never below half.
+        assert!(first[24..].iter().all(|n| *n >= 4), "{first:?}");
+        let (_, floor) = first_come_counts(20, 0, Some(4242));
+        assert!(!floor, "a run that came later keeps no floor");
+    }
+
+    /// A Yield First job on a node in Performance keeps the floor too (Principle II, FR-092).
+    #[test]
+    fn a_yield_first_job_on_a_performance_node_that_came_first_keeps_half_the_cpu() {
+        let (counts, floor) = first_come_counts_on(ContentionMode::Performance, 0, 20, Some(4242));
+        assert!(floor);
+        assert!(counts[24..].iter().all(|n| *n >= 4), "{counts:?}");
+    }
+
+    /// The floor needs the arrival order: an account list that cannot be read withholds it
+    /// (FR-092, Principle III).
+    #[test]
+    fn the_cpu_first_come_floor_needs_the_accounts_known() {
+        let (unknown, floor) = first_come_counts(0, 20, None);
+        assert!(!floor);
+        assert!(unknown[40..].iter().any(|n| *n < 4), "{unknown:?}");
+    }
+
     /// A prepared run with a lever gets its grant before it starts, so its supervisor can start
     /// it on those cores rather than on every CPU (research R5, gate G6); without a lever it
     /// gets none.
@@ -8732,7 +8914,6 @@ mod core_lever {
                 PrincipalUsage {
                     uid: Some(1000),
                     is_owner: true,
-                    cpu_millicores: own,
                     ..PrincipalUsage::default()
                 },
                 PrincipalUsage {

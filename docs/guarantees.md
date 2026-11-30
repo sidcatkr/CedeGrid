@@ -213,6 +213,14 @@ exactly the verified family; a process that enters afterwards comes under a limi
 and CedeGrid writes nothing for it. A supervisor that is killed lifts nothing: its leaf keeps
 what it wrote.
 
+The same first-come floor holds on CPU (`cpu_first_come_floor`): running own work that was
+running before every account now contending for the CPU keeps, in Yield First and Neutral, at
+least the lesser of its fair share and half the CPU capacity: half beside one later account, the
+fair share beside more. A later account that saturates what own work already uses is the one at
+fault, so own work does not lose more than half to it even in Yield First. Each later account
+still keeps its fair share. Where the account list cannot be read there is no floor, and Yield
+First gives back first as above.
+
 All process snapshots and attributed allocation usage are trusted observations from
 a collector/registry, not arbitrary workload assertions in the execution path.
 Replay accepts synthetic observations purely for testing, and reads them as the live agent
@@ -839,6 +847,7 @@ caution options in `exceptions`, and in the node-wide `reason_codes` beside the 
 | `gpu_time_slice_fair` | Own work holds no more than its fair share of the time-sliced device's busy contexts, so the driver's slices keep it fair without a GPU compute cap. |
 | `gpu_time_slice_unbound` | Own work holds more than its share of the time-sliced device's busy contexts, but no other principal reads slice-bound, so the driver's slices already give each what it asks for without a GPU compute cap. |
 | `gpu_time_slice_hold` | Own tasks on the time-sliced device are paused down to the running ones the time-slice rule allows beside the slice-bound principals. |
+| `cpu_first_come_floor` | Own work was running before every account now contending for the CPU, so it keeps at least the lesser of its fair share and half the CPU. |
 | `gpu_first_come_floor` | Own GPU work was on the device before every other principal listed there, so it keeps at least the share that leaves none of them more than half of the device. |
 | `gpu_time_slice_admission_held` | One more own process on the time-sliced device would take a slice-bound principal below its fair share of the busy contexts, so GPU admission holds. |
 | `below_fair_share` | Own work gets less than its fair share while nothing holds it back: the other users' threads get more of the CPU, and CedeGrid does not raise its own thread count or priority. |

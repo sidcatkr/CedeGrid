@@ -384,6 +384,10 @@ pub const REASON_CODES: &[(&str, &str)] = &[
         "Own tasks on the time-sliced device are paused down to the running ones the time-slice rule allows beside the slice-bound principals.",
     ),
     (
+        "cpu_first_come_floor",
+        "Own work was running before every account now contending for the CPU, so it keeps at least the lesser of its fair share and half the CPU.",
+    ),
+    (
         "gpu_first_come_floor",
         "Own GPU work was on the device before every other principal listed there, so it keeps at least the share that leaves none of them more than half of the device.",
     ),
@@ -1469,6 +1473,9 @@ pub struct ModeInput {
     /// Principals whose run-queue wait is at the contending level, each with whether its
     /// waiting processes may run on own work's CPUs or that is unknown (003 FR-050, FR-056).
     pub waiting: BTreeMap<Option<u32>, bool>,
+    /// Own work was running on the CPU before every account now contending there arrived, with
+    /// every arrival known (FR-092): the first-come floor applies.
+    pub first_come: bool,
 }
 
 /// Work-conserving max-min shares over current demand (research R12). `None`
@@ -1509,6 +1516,28 @@ pub fn max_min_shares(capacity: u64, demands: &[Option<u64>]) -> Vec<u64> {
 /// Memory floors are already outside `capacity`, and memory keeps no margin
 /// beyond them except Yield First's.
 pub fn own_allowance(input: &ModeInput, thresholds: &ResourceThresholds) -> u64 {
+    // Own work that came first keeps the first-come floor in every mode (FR-092).
+    allowance_by_mode(input, thresholds).max(first_come_floor(input, thresholds))
+}
+
+/// The first-come floor on CPU in Yield First and Neutral (constitution "First-come floor",
+/// FR-092): beside contending accounts that all arrived after own work, the lesser of own work's
+/// fair share and half the capacity; otherwise none. Each later account still keeps its fair share, so admission up to
+/// the floor takes none below it.
+pub fn first_come_floor(input: &ModeInput, thresholds: &ResourceThresholds) -> u64 {
+    // Performance and Aggressive keep the fair share or more on their own (FR-022, FR-030).
+    if !input.first_come
+        || input.kind != ResourceKind::Cpu
+        || input.mode >= ContentionMode::Performance
+        || input.unknown_activity
+        || contending_principals(input, thresholds).is_empty()
+    {
+        return 0;
+    }
+    neutral_share(input, thresholds).min(input.capacity / 2)
+}
+
+fn allowance_by_mode(input: &ModeInput, thresholds: &ResourceThresholds) -> u64 {
     let margin = |percent: u8| input.capacity.saturating_mul(u64::from(percent)) / 100;
     let available = input
         .capacity
