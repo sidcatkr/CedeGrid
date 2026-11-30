@@ -721,6 +721,41 @@ fn the_socket_is_private_and_later_runs_reuse_the_agent() {
     assert_eq!(home.runs().len(), 2);
 }
 
+/// T008: a socket directory other users can enter is never used: neither `run` nor the agent
+/// itself listens there, and neither changes its mode.
+#[test]
+fn a_socket_directory_open_to_others_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    let dir = home.socket().parent().unwrap().to_path_buf();
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let python = python();
+    let done = home.cedegrid(&["run", "--", &python, "-c", "print('never')"]);
+    assert_eq!(done.code(), Some(4), "{}", done.stderr);
+    assert!(
+        done.stderr.contains("open to other users"),
+        "{}",
+        done.stderr
+    );
+    assert_eq!(done.stdout, "");
+
+    let config = home.config();
+    let agent =
+        Process::spawn(home.command(&["--config", config.to_str().unwrap(), "agent", "--local"]))
+            .finish(Duration::from_secs(20));
+    assert!(!agent.status.success(), "the agent listened");
+    assert!(
+        agent.stderr.contains("open to other users"),
+        "{}",
+        agent.stderr
+    );
+    assert!(home.agents().is_empty());
+    assert!(!home.socket().exists());
+    let mode = fs::metadata(&dir).unwrap().mode() & 0o777;
+    assert_eq!(mode, 0o755, "the mode was changed to {mode:o}");
+}
+
 /// T008: runs started at once with no agent up share the one agent that wins the namespace
 /// lock; none of them fails because its own agent lost.
 #[test]

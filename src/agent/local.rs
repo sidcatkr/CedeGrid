@@ -963,17 +963,23 @@ pub async fn serve(
         let (stream, _) = listener.accept().await?;
         let local = std::sync::Arc::clone(&local);
         tokio::spawn(async move {
+            // SAFETY: getuid has no preconditions and cannot fail.
+            let me = unsafe { libc::getuid() };
             // A connection that fails affects only its own caller.
-            let _ = serve_connection(stream, &local).await;
+            let _ = serve_connection(stream, &local, me).await;
         });
     }
 }
 
+/// One connection, served for the user `me`: the agent's own user, which tests replace to see
+/// a peer of another user refused.
 #[cfg(unix)]
-async fn serve_connection(stream: tokio::net::UnixStream, local: &LocalCoordinator) -> Result<()> {
+async fn serve_connection(
+    stream: tokio::net::UnixStream,
+    local: &LocalCoordinator,
+    me: libc::uid_t,
+) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let me = unsafe { libc::getuid() };
     let peer = stream.peer_cred()?;
     let (read, mut write) = stream.into_split();
     let reply = if peer.uid() != me {
@@ -1106,6 +1112,48 @@ mod tests {
         )
         .unwrap();
     }
+
+    /// T008: a peer of another user is refused with its request unread, and the agent's own
+    /// user is served. A test cannot connect as another user, so the served user is the one
+    /// replaced.
+    #[test]
+    fn a_peer_of_another_user_is_refused() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = crate::namespace::TestStateDir(
+            tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap(),
+        );
+        let local = LocalCoordinator::open(
+            dir.path(),
+            crate::state::StorageProfile::default(),
+            LOCAL_NODE,
+            4,
+        )
+        .unwrap();
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let me = unsafe { libc::getuid() };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for (served, refused) in [(me.wrapping_add(1), true), (me, false)] {
+                let (client, server) = tokio::net::UnixStream::pair().unwrap();
+                let (read, mut write) = client.into_split();
+                write.write_all(b"{\"op\":\"ps\"}\n").await.unwrap();
+                serve_connection(server, &local, served).await.unwrap();
+                let mut line = String::new();
+                BufReader::new(read).read_line(&mut line).await.unwrap();
+                let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if refused {
+                    assert_eq!(reply["error"]["code"], "ERR_CEDEGRID_LOCAL_PEER", "{reply}");
+                    assert!(reply.get("runs").is_none(), "{reply}");
+                } else {
+                    assert_eq!(reply["runs"], serde_json::json!([]), "{reply}");
+                }
+            }
+        });
+    }
+
     /// The agent says its level on request, and an agent that does not say counts as Tracked,
     /// so `--require-containment` refuses and no run is presented as contained (FR-040).
     #[test]
