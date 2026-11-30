@@ -257,6 +257,7 @@ impl LocalCoordinator {
         let view = self.view(&record);
         Ok(serde_json::json!({
             "run_id": run_id,
+            "log": self.log_dir(record.assignment_id.as_deref()),
             "state": view.state,
             "exit_code": view.exit_code,
             "signal": view.signal,
@@ -374,6 +375,7 @@ impl LocalCoordinator {
         runs.into_iter()
             .map(|run| {
                 let mut value = serde_json::to_value(&run)?;
+                value["log"] = serde_json::to_value(self.log_dir(run.assignment_id.as_deref()))?;
                 value["control_level"] = serde_json::to_value(level.level)?;
                 value["control_reason"] = level.reason.clone().into();
                 if let (false, Some(detail), serde_json::Value::Object(fields)) = (
@@ -386,6 +388,12 @@ impl LocalCoordinator {
                 Ok(value)
             })
             .collect()
+    }
+
+    /// The directory holding a run's latest attempt's `stdout.log` and `stderr.log` and their
+    /// rotated files (R10), or None before its first attempt.
+    fn log_dir(&self, assignment: Option<&str>) -> Option<PathBuf> {
+        assignment.map(|assignment| self.attempts.join(assignment))
     }
 
     /// The run a user names by its ID or a unique prefix of it, with or without `run-`.

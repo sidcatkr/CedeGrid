@@ -837,6 +837,24 @@ fn a_detached_run_keeps_running_and_logs_follow_it() {
     assert_eq!(record["exit_code"], 0, "{record}");
     assert!(record["signal"].is_null(), "{record}");
     assert_eq!(home.cedegrid(&["logs", &id]).ok().stdout, ticks(50));
+    // The run's log directory keeps its output after it ends (R10, data-model Run.log).
+    let log = PathBuf::from(record["log"].as_str().expect("a log directory"));
+    assert_eq!(
+        fs::read_to_string(log.join("stdout.log")).unwrap(),
+        ticks(50)
+    );
+
+    // `run --json` names the same kind of directory when the run ends.
+    let python = python();
+    let done = home
+        .cedegrid(&["run", "--json", "--", &python, "-c", "print('logged')"])
+        .ok();
+    let reply: Value = serde_json::from_str(&done.stdout).unwrap();
+    let log = PathBuf::from(reply["log"].as_str().expect("a log directory"));
+    assert_eq!(
+        fs::read_to_string(log.join("stdout.log")).unwrap(),
+        "logged\n"
+    );
 }
 
 /// T020, FR-015: closing the viewer leaves the run running, and `logs -f` reattaches.

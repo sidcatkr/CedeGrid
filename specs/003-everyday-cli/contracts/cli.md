@@ -42,7 +42,9 @@ error object with code `ERR_CEDEGRID_ROOT`, and exit 3.
 - `--explain`: prints each effective value with its source and exits without starting, unless
   combined with a run (`--explain --` prints, then runs). A command from `--from-json` alone
   does not count: `--explain --from-json job.json` prints and starts nothing.
-- `--json`: `{"run_id", "control_level", "control_reason", "effective": [...], "log"}`.
+- `--json`: `{"run_id", "control_level", "control_reason", "effective": [...], "log"}`; `log` is
+  the run's log directory (data-model Run), null with `-d` when the first attempt has not
+  started yet.
 
 ## `cedegrid ps`
 - Lists own runs: id, state, control level, modes, CPU, RAM, GPU, step and reason, and flags

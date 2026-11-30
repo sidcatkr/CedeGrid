@@ -16,7 +16,7 @@
 | `exit_code`, `signal` | integers or null | How a stopped run ended, from the supervisor's outcome. |
 | `step`, `step_reason` | 001 yield step and reason code | Current step on each resource. |
 | `flags` | set | `starved` (with since), `below_fair_share` (with reason), `bottleneck` (with causes), `possibly_misdirected` (with the thread IDs, FR-043). |
-| `log` | path | Rotating log directory (R10). |
+| `log` | path or null | The latest attempt's directory: `stdout.log` and `stderr.log` with their rotated files (R10); null before the first attempt. |
 
 **Transitions**: `starting → running → draining → stopped`. Also `running → stopped` (normal
 exit), `starting → failed` (refused, for example `--require-containment` at Tracked), and

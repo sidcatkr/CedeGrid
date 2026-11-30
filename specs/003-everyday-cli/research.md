@@ -171,7 +171,11 @@ verify every mechanism on the target kernels. The host check records what each f
 ## R10. Logs and the viewer
 
 - **Decision**: each run writes output to `logs/<run>/output.log`, rotated at
-  `logs.max_bytes` (default 64 MiB) with `logs.keep` (default 3) files. The agent reads the run's
+  `logs.max_bytes` (default 64 MiB) with `logs.keep` (default 3) files.
+  - *As built (2026-11-30):* the supervisor's capture keeps the two streams apart, as
+    `stdout.log` and `stderr.log` in the attempt's directory, each rotated as above, so the
+    viewer and `logs` give the job's stdout to stdout and its stderr to stderr. `log` in `ps`,
+    `logs` and `run --json` names that directory. The agent reads the run's
   pipes on a dedicated task with a bounded ring and never blocks the writer; if the disk is slow,
   the oldest buffered chunk is dropped and counted.
   - The foreground terminal tails the log.

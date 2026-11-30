@@ -672,9 +672,20 @@ pub fn main(args: RunArgs) -> Result<i32> {
     }
     if args.detach {
         if args.json {
+            // The run's log directory, once its first attempt has one; `ps --json` shows it later.
+            let log = ask(&socket, &serde_json::json!({"op": "ps"}))
+                .ok()
+                .and_then(|reply| {
+                    reply["runs"]
+                        .as_array()?
+                        .iter()
+                        .find(|run| run["run_id"] == run_id.as_str())
+                        .map(|run| run["log"].clone())
+                })
+                .unwrap_or_default();
             println!(
                 "{}",
-                serde_json::json!({"run_id": run_id, "control_level": level, "control_reason": reason, "effective": effective})
+                serde_json::json!({"run_id": run_id, "control_level": level, "control_reason": reason, "effective": effective, "log": log})
             );
         }
         return Ok(0);
@@ -688,7 +699,7 @@ pub fn main(args: RunArgs) -> Result<i32> {
     if args.json {
         println!(
             "{}",
-            serde_json::json!({"run_id": run_id, "state": state, "exit_code": last["exit_code"], "signal": last["signal"], "control_level": level, "control_reason": reason, "effective": effective})
+            serde_json::json!({"run_id": run_id, "state": state, "exit_code": last["exit_code"], "signal": last["signal"], "control_level": level, "control_reason": reason, "effective": effective, "log": last["log"]})
         );
     } else {
         eprintln!("cedegrid: run {run_id} {}", how(&last));
