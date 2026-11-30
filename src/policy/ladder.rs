@@ -259,10 +259,12 @@ impl<'a> Interval<'a> {
     /// `shared_cgroup_cores`. Returns the CPU the grants take from the runs' current use.
     fn plan_core_grants(&mut self, frame: &Frame) -> u64 {
         let (config, input, prev, now) = (self.config, self.input, self.prev, self.now);
+        // A prepared run with a lever gets its grant before it starts, so it starts on those
+        // cores (research R5, gate G6).
         let levers: Vec<(&Allocation, &crate::model::CoreLever)> = input
             .allocations
             .iter()
-            .filter(|a| a.phase == AllocationPhase::Running)
+            .filter(|a| matches!(a.phase, AllocationPhase::Running | AllocationPhase::Pending))
             .filter_map(|a| Some((a, core_lever(input, &a.id)?)))
             .collect();
         if levers.is_empty() {

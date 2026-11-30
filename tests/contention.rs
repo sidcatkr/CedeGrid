@@ -8279,6 +8279,51 @@ mod core_lever {
         assert_eq!(placed(None, (None, None)), vec![0, 1, 4, 5]);
     }
 
+    /// A prepared run with a lever gets its grant before it starts, so its supervisor can start
+    /// it on those cores rather than on every CPU (research R5, gate G6); without a lever it
+    /// gets none.
+    #[test]
+    fn a_prepared_lever_run_gets_its_grant_before_it_starts() {
+        let mut config = config();
+        config.cpu.reserve_physical_cores = 0;
+        config.contention.default_mode = ContentionMode::Neutral;
+        let grant = |lever: Option<CoreLever>| {
+            let mut snap = snapshot(8000);
+            snap.principals = Some(vec![
+                PrincipalUsage {
+                    uid: Some(1000),
+                    is_owner: true,
+                    ..PrincipalUsage::default()
+                },
+                PrincipalUsage {
+                    uid: Some(2000),
+                    cpu_millicores: 4000,
+                    ..PrincipalUsage::default()
+                },
+            ]);
+            let mut job = allocation("run", AllocationClass::Opportunistic, 1000, None);
+            job.phase = AllocationPhase::Pending;
+            let input = PolicyInput {
+                allocations: vec![job],
+                facts: BTreeMap::from([(
+                    "run".to_string(),
+                    AllocationFacts {
+                        cpu_cores: lever,
+                        ..AllocationFacts::default()
+                    },
+                )]),
+                ..PolicyInput::default()
+            };
+            let decision = PolicyEngine::new()
+                .evaluate(&config, &snap, &input, 0)
+                .unwrap();
+            granted(&decision)
+        };
+        let cpus = grant(Some(lever()));
+        assert!(!cpus.is_empty() && cpus.len() < 8, "{cpus:?}");
+        assert!(grant(None).is_empty());
+    }
+
     /// A waiting user whose CPUs are unknown moves no core: the lever's order stays, as without
     /// placement, and the count is still the fair share's (FR-056, Principle III).
     #[test]
