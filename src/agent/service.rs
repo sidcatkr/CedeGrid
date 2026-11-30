@@ -1035,10 +1035,18 @@ impl AgentLoop<'_> {
                             slot.core_lever = super::launch::core_lever(&slot.assignment.request);
                         }
                     }
+                    let asked = Instant::now();
                     if let Some(cpus) =
                         expected_start_grant(&self.policy, config, self.last_policy.as_ref(), slot)
                         && send(slot, &Control::Cores { cpus: cpus.clone() }).is_ok()
                     {
+                        // Its cost is the start latency the grant adds.
+                        emit(&serde_json::json!({
+                            "event": "start_cores",
+                            "assignment_id": id,
+                            "cpus": cpus,
+                            "computed_us": asked.elapsed().as_micros() as u64,
+                        }))?;
                         slot.start_cores = Some(cpus);
                     }
                 }

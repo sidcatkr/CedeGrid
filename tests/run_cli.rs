@@ -1561,3 +1561,37 @@ fn ps_shows_the_thread_identity_path() {
         home.stop_agents();
     }
 }
+
+/// 003 research R5 and G6 on Linux, end to end: a lever run starts on the cores the policy
+/// grants it before its authorization, with no wait for an interval: its first mask is the
+/// grant the agent logged, and the log gives the grant's cost, the start latency it adds.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lever_run_starts_on_its_grant() {
+    let home = Home::new();
+    let python = python();
+    let probe = "import os; print(*sorted(os.sched_getaffinity(0)))";
+    for mode in ["yield-first", "performance"] {
+        let done = home.cedegrid(&["run", "--mode", mode, "--", &python, "-c", probe]);
+        assert_eq!(done.code(), Some(0), "{mode}: {}", done.stderr);
+        let first: Vec<u32> = done
+            .stdout
+            .split_whitespace()
+            .map(|cpu| cpu.parse().unwrap())
+            .collect();
+        let log = fs::read_to_string(home.socket().with_file_name("agent.log")).unwrap();
+        let grants: Vec<Value> = log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| event["event"] == "start_cores")
+            .collect();
+        let grant = grants
+            .last()
+            .unwrap_or_else(|| panic!("{mode}: no start_cores in {log}"));
+        eprintln!(
+            "{mode}: started on {first:?}, grant computed in {} us",
+            grant["computed_us"]
+        );
+        assert_eq!(serde_json::json!(first), grant["cpus"], "{mode}: {log}");
+    }
+}
