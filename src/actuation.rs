@@ -231,7 +231,8 @@ pub struct TargetChannel {
     allowance: Option<TargetAmounts>,
     allowance_sequence: u64,
     save_progress_sequence: u64,
-    granted_cpus: Option<Vec<u32>>,
+    /// The core count and CPU IDs last published to the worker.
+    granted: Option<(u32, Vec<u32>)>,
 }
 
 impl TargetChannel {
@@ -294,14 +295,27 @@ impl TargetChannel {
         cpus: Vec<u32>,
         directories: &[std::path::PathBuf],
     ) -> Result<()> {
-        if self.granted_cpus.as_ref() == Some(&cpus) {
+        let count = u32::try_from(cpus.len())?;
+        self.publish_grant(count, cpus, directories)
+    }
+
+    /// Publish how many cores the run may use and their CPUs: the lever's mask, or at the Full
+    /// level the cgroup's CPU limit (worker-events.md); nothing is written when unchanged.
+    pub fn publish_grant(
+        &mut self,
+        count: u32,
+        cpus: Vec<u32>,
+        directories: &[std::path::PathBuf],
+    ) -> Result<()> {
+        let grant = (count, cpus);
+        if self.granted.as_ref() == Some(&grant) {
             return Ok(());
         }
         // A write that failed is tried again with the next grant.
-        let previous = self.granted_cpus.replace(cpus);
+        let previous = self.granted.replace(grant);
         let result = self.write(directories);
         if result.is_err() {
-            self.granted_cpus = previous;
+            self.granted = previous;
         }
         result
     }
@@ -348,11 +362,8 @@ impl TargetChannel {
             allowance: self.allowance.clone(),
             allowance_sequence: self.allowance_sequence,
             save_progress_sequence: self.save_progress_sequence,
-            granted_cores: self
-                .granted_cpus
-                .as_ref()
-                .and_then(|cpus| u32::try_from(cpus.len()).ok()),
-            granted_cpus: self.granted_cpus.clone(),
+            granted_cores: self.granted.as_ref().map(|(count, _)| *count),
+            granted_cpus: self.granted.as_ref().map(|(_, cpus)| cpus.clone()),
         };
         let mut result = Ok(());
         for directory in directories {

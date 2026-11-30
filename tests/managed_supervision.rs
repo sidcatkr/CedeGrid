@@ -3289,3 +3289,58 @@ fn on_the_error_path_a_refused_release_is_retried() {
     // lands.
     assert_eq!(lifts.releases, 4);
 }
+
+/// The rootless backend with a cgroup's core grant, as the Full level's leaf gives one.
+struct GrantBackend(RootlessBackend);
+impl LaunchBackend for GrantBackend {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn prepare(&mut self, request: &LaunchRequest) -> anyhow::Result<GateSetup> {
+        self.0.prepare(request)
+    }
+    fn verify(&mut self, identity: &ProcessIdentity) -> anyhow::Result<Vec<ControlEvidence>> {
+        self.0.verify(identity)
+    }
+    fn confirm_release(&mut self) -> anyhow::Result<()> {
+        self.0.confirm_release()
+    }
+    fn granted_cores(&self) -> Option<(u32, Vec<u32>)> {
+        Some((2, vec![4, 5, 6]))
+    }
+}
+
+/// 003 worker-events.md: without the core lever, a worker in a cgroup leaf learns the cores
+/// the leaf's CPU limit allows, the count apart from the CPU list, through the target file.
+#[test]
+fn a_worker_learns_its_cgroups_core_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = StateStore::open(&dir.path().join("state")).unwrap();
+    let code = r#"
+import json, time
+from pathlib import Path
+from cedegrid import ResourceSignals
+signals = ResourceSignals.from_env()
+end = time.monotonic() + 10
+grant = None
+while grant is None and time.monotonic() < end:
+    grant = signals.granted_cores()
+    time.sleep(0.01)
+Path('grant').write_text(json.dumps(grant))
+"#;
+    let request = request(dir.path(), code);
+    let outcome = supervision::supervise(
+        &request,
+        &request.resources,
+        &options(),
+        &store,
+        &mut GrantBackend(RootlessBackend::new(10)),
+        Path::new(env!("CARGO_BIN_EXE_cedegrid")),
+    )
+    .unwrap();
+    assert_eq!(outcome.exit_code, Some(0));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("grant")).unwrap(),
+        "[2, [4, 5, 6]]"
+    );
+}

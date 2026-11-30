@@ -1323,6 +1323,20 @@ impl LaunchBackend for CgroupBackend {
         }
     }
 
+    fn granted_cores(&self) -> Option<(u32, Vec<u32>)> {
+        #[cfg(target_os = "linux")]
+        {
+            crate::kernel::cgroup_cpu_grant(
+                self.runtime.leaf_path().ok()?,
+                crate::telemetry::topology::own_cpus(),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
     fn oom_kills(&self) -> Option<u64> {
         #[cfg(target_os = "linux")]
         {

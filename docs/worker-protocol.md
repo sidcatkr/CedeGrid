@@ -125,7 +125,8 @@ the breach; a task above the share gets a memory hint instead. It is not a drain
 for no memory back, and a hook registered after a request was handled is not called
 for it. A run started with `cedegrid run` on Linux may get `granted_cores` and
 `granted_cpus`: how many CPUs it may use now and their IDs, while CedeGrid gives CPU back by
-cores instead of pauses. `granted_cores()` returns them, and `on_granted_cores(callback)` calls
+cores instead of pauses. A run in its own cgroup gets them too: the CPUs it may run on, and
+as the count the whole cores its CPU limit allows, which can be fewer. `granted_cores()` returns them, and `on_granted_cores(callback)` calls
 `callback(count, cpu_ids)` at once when a grant stands, then after each change. It is
 advisory, for example for `torch.set_num_threads(count)`; a worker that ignores it keeps
 running. `ResourceSignals.from_env()` needs only the two environment variables, so

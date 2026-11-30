@@ -13,5 +13,8 @@ new channel:
 ## Rules
 - The field lands in Rust, Python and TypeScript together, with the contract fixture
   (Principle VII). Readers ignore it when absent, so older agents stay compatible.
-- At the Full level, the count follows the cgroup's CPU limit rounded down to whole cores; at the
-  Tracked level, it follows the affinity mask.
+- At the Full level, the count follows the cgroup's CPU limit rounded down to whole cores, at
+  least one: the smallest `cpu.max` of the run's leaf and its ancestors, and the CPUs are the
+  leaf's `cpuset.cpus.effective`, else the supervisor's own. The count may then be below the
+  number of CPUs; it is never above it, and readers ignore a grant whose count is. At the
+  Tracked level, it follows the affinity mask, and the count is the number of CPUs.

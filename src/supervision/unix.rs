@@ -1975,6 +1975,9 @@ pub(super) fn supervise(
     // The most processes found outside the verified family, and when they were last counted.
     let mut outside_family = 0u64;
     let mut outside_checked_at: Option<Instant> = None;
+    // When the cgroup's core grant was last read, and whether publishing it failed already.
+    let mut grant_checked_at: Option<Instant> = None;
+    let mut grant_failed = false;
     let duty_period = Duration::from_millis(options.duty_period_ms.max(1));
     let mut contention = crate::contention::AllocationContention::default();
     // The RAM cap code last reported to the agent.
@@ -2541,6 +2544,27 @@ pub(super) fn supervise(
                         hint_ready: readiness.0,
                         observes_drain: true,
                     });
+                }
+                // Without the core lever, a worker in a cgroup leaf learns the cores the leaf's
+                // CPU limit allows, once per duty period when it changes (worker-events.md).
+                if cores.target.is_none()
+                    && grant_checked_at.is_none_or(|at: Instant| at.elapsed() >= duty_period)
+                {
+                    grant_checked_at = Some(Instant::now());
+                    if let Some((count, cpus)) = backend.granted_cores() {
+                        match targets.publish_grant(count, cpus, &directories) {
+                            Ok(()) => grant_failed = false,
+                            Err(error) if !grant_failed => {
+                                grant_failed = true;
+                                report(
+                                    "granted_cores_unavailable",
+                                    &request.assignment_id,
+                                    format!("granted cores unavailable to the worker: {error:#}"),
+                                );
+                            }
+                            Err(_) => {}
+                        }
+                    }
                 }
                 let mut family = OwnedFamily {
                     leader: &mut *owned,

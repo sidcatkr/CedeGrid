@@ -549,6 +549,34 @@ impl CpuMax {
     }
 }
 
+/// The cores a cgroup's processes may use, as the worker's granted-core event gives them at the
+/// Full level (003 contracts/worker-events.md): the CPUs in the leaf's `cpuset.cpus.effective`,
+/// else `own`, and how many whole cores the smallest `cpu.max` of the leaf and its ancestors
+/// allows, rounded down and never below one. Read-only; None when no CPU list can be read.
+pub fn cgroup_cpu_grant(leaf: &std::path::Path, own: Option<Vec<u32>>) -> Option<(u32, Vec<u32>)> {
+    let cpus = std::fs::read_to_string(leaf.join("cpuset.cpus.effective"))
+        .ok()
+        .and_then(|text| parse_cpu_list(&text).ok())
+        .filter(|cpus| !cpus.is_empty())
+        .or(own)
+        .filter(|cpus| !cpus.is_empty())?;
+    let mut count = u64::try_from(cpus.len()).ok()?;
+    // Up through the cgroup v2 tree: each level has `cgroup.controllers`; the root has no
+    // `cpu.max`.
+    let mut dir = Some(leaf);
+    while let Some(level) = dir.filter(|level| level.join("cgroup.controllers").exists()) {
+        if let Some(cores) = std::fs::read_to_string(level.join("cpu.max"))
+            .ok()
+            .and_then(|text| parse_cpu_max(&text).ok())
+            .and_then(|max| Some(max.quota_us? / max.period_us))
+        {
+            count = count.min(cores);
+        }
+        dir = level.parent();
+    }
+    Some((u32::try_from(count.max(1)).ok()?, cpus))
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PressureResource {
@@ -1834,6 +1862,44 @@ fn inspect_cpu(roots: &ProbeRoots, hierarchy: Option<&CgroupHierarchy>) -> CpuTo
         .unwrap_or_default();
     CpuTopology { allowed_cpu_ids, effective_cgroup_cpu_ids, effective_cpu_ids, cores, effective_cpu_capacity_millicores, busy_millicores: None, busy_lower_millicores: None, busy_status: CpuUsageStatus::Unknown, busy_interval_ms: None, busy_window_millicores: None, busy_window_lower_millicores: None, busy_window_ms: None, visible_cpu_ceiling_millicores: ceiling,
         detail: "Observer task affinity intersected with the observed cgroup effective set; minimum visible ancestor cpu.max. This is a ceiling only: no guaranteed share or headroom. Namespace-hidden ancestors and future workload affinity may differ. Never subtract whole-host CPU usage from this restricted budget.".into() }
+}
+
+#[cfg(test)]
+mod cpu_grant_tests {
+    use super::*;
+
+    /// The smallest whole-core `cpu.max` on the way up limits the count, a quota under one core
+    /// still grants one, and the leaf's effective cpuset names the CPUs.
+    #[test]
+    fn the_tightest_cpu_max_up_the_tree_sets_the_count() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("user.slice");
+        let leaf = parent.join("jobs/run");
+        std::fs::create_dir_all(&leaf).unwrap();
+        for dir in [
+            root.path(),
+            parent.as_path(),
+            leaf.parent().unwrap(),
+            leaf.as_path(),
+        ] {
+            std::fs::write(dir.join("cgroup.controllers"), "cpu cpuset memory\n").unwrap();
+        }
+        std::fs::write(leaf.join("cpuset.cpus.effective"), "0-7\n").unwrap();
+        std::fs::write(leaf.join("cpu.max"), "max 100000\n").unwrap();
+        assert_eq!(cgroup_cpu_grant(&leaf, None), Some((8, (0..8).collect())));
+        std::fs::write(parent.join("cpu.max"), "350000 100000\n").unwrap();
+        assert_eq!(cgroup_cpu_grant(&leaf, None).map(|grant| grant.0), Some(3));
+        std::fs::write(leaf.join("cpu.max"), "50000 100000\n").unwrap();
+        assert_eq!(cgroup_cpu_grant(&leaf, None).map(|grant| grant.0), Some(1));
+        // Without a cpuset, the caller's own CPUs count; with neither, nothing is known.
+        std::fs::remove_file(leaf.join("cpuset.cpus.effective")).unwrap();
+        std::fs::write(leaf.join("cpu.max"), "max 100000\n").unwrap();
+        assert_eq!(
+            cgroup_cpu_grant(&leaf, Some(vec![2, 3, 4, 5])),
+            Some((3, vec![2, 3, 4, 5]))
+        );
+        assert_eq!(cgroup_cpu_grant(&leaf, None), None);
+    }
 }
 
 #[cfg(test)]

@@ -988,7 +988,7 @@
     },
     {
       "id": "TF-10",
-      "description": "A core grant whose count does not match its CPU IDs is ignored without losing the target.",
+      "description": "A core grant whose count exceeds its CPU IDs is ignored without losing the target.",
       "file": {
         "version": 1,
         "sequence": 5,
@@ -1009,6 +1009,23 @@
       "allowance": null,
       "save_progress": 0,
       "granted": null
+    },
+    {
+      "id": "TF-11",
+      "description": "A cgroup's grant at the Full level: its CPU limit allows fewer whole cores than its CPUs (003 worker-events.md).",
+      "file": {
+        "version": 1,
+        "sequence": 0,
+        "deadline_unix_ms": 0,
+        "step": "none",
+        "targets": {},
+        "granted_cores": 2,
+        "granted_cpus": [0, 1, 2, 3]
+      },
+      "targets": null,
+      "allowance": null,
+      "save_progress": 0,
+      "granted": {"count": 2, "cpus": [0, 1, 2, 3]}
     }
   ],
   "worker_context_cases": [

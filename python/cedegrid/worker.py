@@ -118,11 +118,12 @@ def _amounts(value):
 
 def _granted(value):
     """The core grant of a target file as (count, CPU IDs), or None when absent or invalid:
-    the count must be the number of distinct CPU IDs (003 FR-043)."""
+    the CPU IDs are distinct and the count is at most their number, fewer where a cgroup's CPU
+    limit allows fewer whole cores than its CPUs (003 FR-043, worker-events.md)."""
     count, cpus = value.get("granted_cores"), value.get("granted_cpus")
     if type(count) is not int or count < 1 or not isinstance(cpus, list):
         return None
-    if not all(type(c) is int and c >= 0 for c in cpus) or len(set(cpus)) != len(cpus) or len(cpus) != count:
+    if not all(type(c) is int and c >= 0 for c in cpus) or len(set(cpus)) != len(cpus) or len(cpus) < count:
         return None
     return count, tuple(cpus)
 

@@ -380,6 +380,11 @@ pub trait LaunchBackend {
     fn oom_kills(&self) -> Option<u64> {
         None
     }
+    /// The cores the allocation's cgroup lets it use, as a count and the CPU IDs, where the
+    /// backend has a leaf (003 worker-events.md, the Full level). Read-only.
+    fn granted_cores(&self) -> Option<(u32, Vec<u32>)> {
+        None
+    }
 }
 
 /// The argument prefix of the marker on each task supervisor's command line (006 FR-001).

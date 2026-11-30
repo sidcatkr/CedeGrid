@@ -210,13 +210,14 @@ export interface GrantedCores {
 type Signals = [ResourceTargets | null, ResourceAllowance | null, bigint, GrantedCores | null];
 /** What a missing, unreadable or invalid file carries: no target, allowance, request or grant. */
 const nothing = (): Signals => [null, null, 0n, null];
-/** The core grant of a target file, or null when absent or invalid: the count must be the
- * number of distinct CPU IDs. */
+/** The core grant of a target file, or null when absent or invalid: the CPU IDs are distinct
+ * and the count is at most their number, fewer where a cgroup's CPU limit allows fewer whole
+ * cores than its CPUs. */
 function granted(value: any): GrantedCores | null {
     const { granted_cores: count, granted_cpus: cpus } = value;
     if (!amount(count) || count < 1n || !Array.isArray(cpus) || !cpus.every(amount))
         return null;
-    if (new Set(cpus.map(String)).size !== cpus.length || BigInt(cpus.length) !== count)
+    if (new Set(cpus.map(String)).size !== cpus.length || BigInt(cpus.length) < count)
         return null;
     return { count: Number(count), cpus: cpus.map(Number) };
 }

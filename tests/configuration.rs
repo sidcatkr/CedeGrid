@@ -1621,7 +1621,15 @@ fn the_supervisor_writes_the_target_files_the_sdks_read() {
         .publish_granted(vec![0, 4], &[granted.path().to_owned()])
         .unwrap();
     assert!(!granted.path().join(TARGET_FILE).exists());
-    for id in ["TF-01", "TF-02", "TF-03", "TF-06", "TF-09"] {
+    // A cgroup's grant at the Full level, fewer cores than CPUs, writes exactly TF-11.
+    let full = StateDir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
+    TargetChannel::new(5000)
+        .publish_grant(2, vec![0, 1, 2, 3], &[full.path().to_owned()])
+        .unwrap();
+    let written: Value =
+        serde_json::from_slice(&fs::read(full.path().join(TARGET_FILE)).unwrap()).unwrap();
+    assert_eq!(written, case("TF-11")["file"]);
+    for id in ["TF-01", "TF-02", "TF-03", "TF-06", "TF-09", "TF-11"] {
         let file = case(id)["file"].clone();
         let target: ResourceTarget = serde_json::from_value(file.clone()).unwrap();
         assert_eq!(serde_json::to_value(&target).unwrap(), file, "{id}");
