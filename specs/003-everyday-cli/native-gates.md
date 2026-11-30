@@ -421,7 +421,28 @@ contender's own rate over the pool's run (median units/s each second, `load.py 8
   shows the old dip: own work fell to 124 rounds/s, and the contender took the room.
 
 Start-at-grant stays the default: it is 30% faster without contention, within 3% with it, and
-never gains by taking CPU from a contender through extra threads (FR-049).
+never gains by taking CPU from a contender through extra threads (FR-049). Beside another
+account in its own CPU cgroup, where a wide start costs the contender nothing, `57158a8` starts
+wide.
+
+At `57158a8`, `start_cores` logs each launch's choice:
+
+| Case | Start | Own rounds/s (each round) | Contender units/s (each round) |
+|---|---|---|---|
+| no contender | `grant` (17 of 20 CPUs, Yield First's margin) | | |
+| same session, `a4594e4` | grant | 309.3, 271.8, 270.7 | 163,405, 141,239, 143,342 |
+| same session, `57158a8` | `grant` | 268.9, 272.3, 268.7 | 142,494, 142,409, 140,064 |
+| second account, `b316b5d` | wide | 123.7, 124.0, 123.7 | 167,526, 167,736, 167,663 |
+| second account, `57158a8` | `wide` | 283.1, 275.0, 123.1 | 140,990, 141,275, 167,787 |
+
+- Each case takes the start the rule intends.
+- Beside the same session, rates match `a4594e4`'s start on the grant.
+- Beside the second account, `57158a8`'s wide rounds match `b316b5d`'s earlier wide rounds (281.8,
+  281.4), and the contender keeps the rate it has beside a start on the grant (about 141,500).
+- The rounds near 123 are not the start dip. Own work held about 285 for 11 to 16 s and then
+  gave the second account more CPU, which it used: the contender rose to about 167,700 at the same
+  moment. This happened in `b316b5d`'s rounds as in one of `57158a8`'s; the agent's log of those
+  rounds was not kept, so the step's reason is not recorded.
 
 G7, on a torch benchmark (`tools/pressure_probe.py` refuses to run with under 16 GiB of disk
 free; the host had 13 GB): 1024 by 1024 matrix products, each waited for. Median products per
