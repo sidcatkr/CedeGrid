@@ -8279,6 +8279,13 @@ mod core_lever {
         assert_eq!(placed(None, (None, None)), vec![0, 1, 4, 5]);
     }
 
+    /// A waiting user whose CPUs are unknown moves no core: the lever's order stays, as without
+    /// placement, and the count is still the fair share's (FR-056, Principle III).
+    #[test]
+    fn a_waiting_user_with_unknown_cpus_moves_no_core() {
+        assert_eq!(placed(None, (Some(1000), None)), vec![0, 1, 4, 5]);
+    }
+
     /// The CPUs a waiting user is pinned to come last, after the merely contended ones (FR-056).
     #[test]
     fn contended_cpu_placement_ranks_a_waiting_users_cpus_last() {

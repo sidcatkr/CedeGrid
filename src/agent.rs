@@ -926,10 +926,19 @@ impl ChildSlot {
                 descendants: family.descendants.len() as u64,
             }),
             cpu_cores: self.core_lever.clone(),
-            // Filled from the control level's `contenders_share_cgroup` with the lever (FR-051).
-            cpu_cgroup_shared: false,
+            // Only a run the lever holds can share; the level is read only for one.
+            cpu_cgroup_shared: self.core_lever.is_some()
+                && shares_cpu_cgroup(&crate::control_level::agent_level()),
         }
     }
+}
+
+/// Whether other users' work shares a lever run's CPU cgroup, where the kernel splits CPU per
+/// thread, so a Neutral run's cores follow its measured use (003 FR-047, FR-051): at the Tracked
+/// level beside users without CPU cgroups of their own. Full and System runs have their own.
+fn shares_cpu_cgroup(level: &crate::control_level::Detected) -> bool {
+    level.level == crate::control_level::ControlLevel::Tracked
+        && level.contenders_share_cgroup == crate::control_level::Sharing::Yes
 }
 impl Drop for ChildSlot {
     fn drop(&mut self) {
@@ -2221,6 +2230,41 @@ mod await_work_tests {
 #[cfg(all(test, unix))]
 mod drain_tests {
     use super::*;
+
+    /// FR-051's shared-cgroup correction applies only to a Tracked run that the lever holds,
+    /// beside users who share its CPU cgroup; Full and System runs and runs without a lever
+    /// never take it.
+    #[test]
+    fn only_a_tracked_lever_run_beside_sharing_users_shares_its_cpu_cgroup() {
+        use crate::control_level::{ControlLevel, Detected, Sharing};
+        let level = |level, contenders_share_cgroup| Detected {
+            level,
+            reason: "test".into(),
+            contenders_share_cgroup,
+        };
+        assert!(shares_cpu_cgroup(&level(
+            ControlLevel::Tracked,
+            Sharing::Yes
+        )));
+        for sharing in [Sharing::No, Sharing::Unknown] {
+            assert!(!shares_cpu_cgroup(&level(ControlLevel::Tracked, sharing)));
+        }
+        for contained in [ControlLevel::Full, ControlLevel::System] {
+            for sharing in [Sharing::Yes, Sharing::No, Sharing::Unknown] {
+                assert!(!shares_cpu_cgroup(&level(contained, sharing)));
+            }
+        }
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("cat >/dev/null")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let slot = slot_with(child, input);
+        assert!(slot.core_lever.is_none());
+        assert!(!slot.facts().cpu_cgroup_shared);
+    }
 
     /// The RAM cap step applies only to work in a delegated cgroup leaf with
     /// `memory.high` authorized; rootless work never takes it.

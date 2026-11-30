@@ -355,6 +355,30 @@ mod tests {
         assert_eq!(third[&1500].0, Some(0));
     }
 
+    /// A waiting process whose `Cpus_allowed_list` cannot be read leaves its user's CPUs
+    /// unknown, not empty, so no core moves for it (003 FR-056, Principle III).
+    #[test]
+    fn an_unreadable_cpu_list_leaves_the_users_cpus_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        thread(root, 10, 10, 0);
+        thread(root, 20, 20, 0);
+        allowed(root, 10, "0-1");
+        let processes = [(10, 1, 1500), (20, 7, 1500)];
+        let mut queue = RunQueue::new(root);
+        queue.sample(&processes, 100, 1_000_000_000);
+        thread(root, 10, 10, 500_000_000);
+        thread(root, 20, 20, 500_000_000);
+        let waiting = queue.sample(&processes, 100, 2_000_000_000);
+        assert_eq!(waiting[&1500], (Some(1000), None));
+        // Readable again: the user's CPUs are the union of its waiting processes'.
+        allowed(root, 20, "4");
+        thread(root, 10, 10, 1_000_000_000);
+        thread(root, 20, 20, 1_000_000_000);
+        let known = queue.sample(&processes, 100, 3_000_000_000);
+        assert_eq!(known[&1500], (Some(1000), Some(BTreeSet::from([0, 1, 4]))));
+    }
+
     /// The scan reads at most the bound and rotates, so every process is read over later
     /// intervals; a process whose threads cannot be listed leaves its user's wait unknown.
     #[test]

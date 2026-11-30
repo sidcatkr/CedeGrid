@@ -130,6 +130,38 @@ release files built from `f181efc` with `45119ad`'s strip fix, served on loopbac
 
 SC-012 is met.
 
+## Levels and contenders (G1 to G3, SC-004, T051 to T053)
+
+Own work runs in Yield First at one level, with a fresh `HOME` so the run starts its own agent:
+at Full on a host whose user manager delegates cpu and memory, then again with Tracked forced.
+40 s after it starts, a contender of eight CPU-bound processes runs for 90 s. `load.py` is the
+script under "Pinned contender".
+
+```sh
+# First account; add CEDEGRID_TEST_FORCE_TRACKED=1 for the Tracked arm.
+cedegrid run -d --mode yield_first --cpu-millicores 1000 -- python3 load.py 20 150 own.jsonl
+# 40 s later. G1 and G3: as the second account (its own cgroup). G2: as the first account,
+# from the run's own session (the run's CPU cgroup at Tracked, a sibling subtree at Full).
+python3 load.py 8 90 contender.jsonl
+```
+
+Twice a second the harness sums `utime` and `stime` from `/proc/<pid>/stat` over own work's
+processes, and once a second it records `cedegrid ps --json` and the processes' `/proc/<pid>/cgroup`.
+From own work's cores in use:
+
+- before: the median over the 20 s before the contender starts;
+- settled: the median from 30 s to 85 s after it starts;
+- given back: before minus settled;
+- response: from the contender's start until own use stays at or below before minus 90% of
+  the amount given back for 3 s.
+
+Pass (SC-004), for each contender:
+
+- Tracked's response is at most Full's plus one monitor interval (500 ms by default);
+- Tracked gives back at least 90% of Full's amount;
+- at Full, own processes sit in a leaf under the agent's scope, and the run's journal records
+  Authorized before its first output (the launch barrier holds with the transient scope).
+
 ## Overhead (G5, SC-003, SC-005, T070)
 
 A CPU benchmark and a GPU benchmark, each run bare and under `cedegrid run` five times, the two
@@ -202,6 +234,76 @@ Pass (SC-009): the evidence scan's share of one core rises by less than 5% with 
 Fail. The bound did not matter because the run-queue scan bounded the processes it visited, not
 the threads within one: the 10,000 threads sat in one process and were all read every 500 ms.
 `44bfbe8` bounds threads within a process too; the gate runs again on that build.
+
+## Thread pools and the idle class (G6, G7, T055)
+
+**G6, launch strategies (research R5).** A runtime that sizes its pool once at start, as OpenMP
+does, runs a fixed workload with a barrier after each round, in two ways, three times each,
+alternating: started on every CPU of the scope and moved to the grant 5 s in, as the Tracked
+lever does (`wide`), and started on the grant (`narrow`). Below the grant is CPUs 12 to 19.
+
+```c
+/* A thread pool sized once at start, as OpenMP runtimes do: rounds of equal work split over
+ * every thread, with a barrier after each round. Prints rounds per second, once a second, as
+ * JSON lines, for SECONDS seconds. Usage: omp_bench SECONDS OUT */
+#include <omp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+static double now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+int main(int argc, char **argv) {
+    double seconds = atof(argv[1]);
+    FILE *out = fopen(argv[2], "w");
+    int threads = omp_get_max_threads();
+    double start = now(), mark = start;
+    long rounds = 0, last = 0;
+    volatile double sink = 0;
+    fprintf(out, "{\"threads\": %d}\n", threads);
+    while (now() - start < seconds) {
+        #pragma omp parallel for schedule(static) reduction(+:sink)
+        for (int i = 0; i < 4096; i++) {
+            double x = i;
+            for (int k = 0; k < 2000; k++) x = x * 1.0000001 + 0.5;
+            sink += x;
+        }
+        rounds++;
+        double t = now();
+        if (t - mark >= 1.0) {
+            fprintf(out, "{\"t\": %.3f, \"rounds_per_s\": %.2f}\n", t - start, (rounds - last) / (t - mark));
+            fflush(out);
+            last = rounds;
+            mark = t;
+        }
+    }
+    fclose(out);
+    return sink == 42.0;
+}
+```
+
+```sh
+gcc -O2 -fopenmp -o omp_bench omp_bench.c
+./omp_bench 40 wide.jsonl & sleep 5; taskset -a -p -c 12-19 $!; wait
+taskset -c 12-19 ./omp_bench 40 narrow.jsonl
+```
+
+Each run's rate is the median of its per-second rounds after the first 10 s. Decision: the
+default becomes start-at-grant when `narrow`'s median is at least 5% above `wide`'s; otherwise
+runs keep starting on the agent's mask.
+
+**G7, GPU work in the idle class (research R6).** The GPU probe
+(`tools/pressure_probe.py --mode gpu --seconds 60 --cpu 2`, one device by UUID) runs alone and
+beside 20 CPU-bound processes of the same account started from the same session, the one place
+SCHED_IDLE yields, three times each at the default priority and under `chrt -i 0`, alternating.
+`nvidia-smi --query-gpu=utilization.gpu --format=csv -lms 500` records GPU use.
+
+Decision: SCHED_IDLE stays off for GPU runs (FR-046) unless, beside the contender, the idle
+class keeps the probe's GPU rate within 10% of the default priority's.
 
 ## Pinned contender (T083, T084)
 
