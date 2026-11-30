@@ -202,10 +202,10 @@ struct ThreadPass {
 }
 
 /// Principle I's rule for calls that take only a thread ID, for one member. `member` must show
-/// it alive and still the run's before any call. Each thread the member's `task` directory
+/// it alive and still the run's before each call. Each thread the member's `task` directory
 /// lists, and `skip` does not hold, has its identity fixed before `step` makes the call; after
-/// a call, the same thread and the member are checked again. An error from `step` ends the
-/// pass, and what it did so far stays in `pass`.
+/// a call, the same thread and the member are checked again. An error from `step`, or a member
+/// that is no longer the run's, ends the pass, and what it did so far stays in `pass`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn thread_id_call(
     source: &ThreadSource,
@@ -223,6 +223,7 @@ fn thread_id_call(
         let Some(thread) = ThreadIdentity::fix(source, pid, tid) else {
             continue;
         };
+        ensure!(member(), "the member is gone or is no longer this run's");
         match step(tid)? {
             ThreadStep::Left => {}
             ThreadStep::Failed(reason) => pass.failed.push((tid, reason)),
@@ -4380,6 +4381,35 @@ mod thread_id_tests {
             assert_eq!(change, CoreChange::default());
             assert!(hold.misdirected.is_empty());
         }
+    }
+
+    /// T078: the member is checked before each call, not only before the pass: once its entry
+    /// holds another start time, no further thread of it gets a call, and the thread called just
+    /// before counts as possibly misdirected.
+    #[test]
+    fn thread_id_call_checks_the_member_before_each_call() {
+        let proc = run();
+        let source = proc.source();
+        let (mut pass, mut steps) = (ThreadPass::default(), Vec::new());
+        let result = thread_id_call(
+            &source,
+            PID,
+            || source.member_start(PID) == Some(START),
+            &BTreeSet::new(),
+            &mut pass,
+            |tid| {
+                steps.push(tid);
+                // The member's process ID is reused during the first call.
+                proc.member(PID, START + 1);
+                Ok(ThreadStep::Made)
+            },
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("no longer this run's"), "{error}");
+        // Whichever thread the directory lists first.
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert_eq!(pass.misdirected, steps);
+        assert!(pass.done.is_empty());
     }
 
     /// T075: a thread that exits during the call, or whose entry then holds another start time
