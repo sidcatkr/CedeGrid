@@ -8324,6 +8324,80 @@ mod core_lever {
         assert!(grant(None).is_empty());
     }
 
+    /// A run that started on its grant keeps it while its own use is still unknown: the agent
+    /// records the start grant in its policy, so the first intervals after the start hold it
+    /// instead of planning the run from nothing (research R5, gate G6, where an unseeded run
+    /// fell to one core three seconds in).
+    #[test]
+    fn a_started_runs_grant_holds_while_its_use_is_unknown() {
+        let mut config = config();
+        config.cpu.reserve_physical_cores = 0;
+        config.contention.default_mode = ContentionMode::Neutral;
+        let mut snap = snapshot(8000);
+        snap.principals = Some(vec![
+            PrincipalUsage {
+                uid: Some(1000),
+                is_owner: true,
+                ..PrincipalUsage::default()
+            },
+            PrincipalUsage {
+                uid: Some(2000),
+                cpu_millicores: 4000,
+                ..PrincipalUsage::default()
+            },
+        ]);
+        let input = |phase: AllocationPhase| {
+            let mut job = allocation("run", AllocationClass::Opportunistic, 1000, None);
+            job.phase = phase;
+            if phase == AllocationPhase::Running {
+                job.usage_unknown = Some("no CPU window yet".into());
+            }
+            PolicyInput {
+                allocations: vec![job],
+                facts: BTreeMap::from([(
+                    "run".to_string(),
+                    AllocationFacts {
+                        cpu_cores: Some(lever()),
+                        ..AllocationFacts::default()
+                    },
+                )]),
+                ..PolicyInput::default()
+            }
+        };
+        // The grant the agent sends before authorization, from a copy of its policy.
+        let start = granted(
+            &PolicyEngine::new()
+                .evaluate(&config, &snap, &input(AllocationPhase::Pending), 0)
+                .unwrap(),
+        );
+        assert!(!start.is_empty(), "{start:?}");
+        // A policy that never saw that grant plans the started run from its request instead,
+        // the drop the gate saw.
+        let unseeded = granted(
+            &PolicyEngine::new()
+                .evaluate(&config, &snap, &input(AllocationPhase::Running), 500)
+                .unwrap(),
+        );
+        assert!(unseeded.len() < start.len(), "{unseeded:?} {start:?}");
+        // Its own policy, told of that grant, keeps it at the run's first unknown intervals.
+        let mut seeded = PolicyEngine::new();
+        seeded.seed_granted_cores("run", start.clone(), 0);
+        for now in [500, 1000, 1500] {
+            let decision = seeded
+                .evaluate(&config, &snap, &input(AllocationPhase::Running), now)
+                .unwrap();
+            assert_eq!(granted(&decision), start, "at {now} ms");
+        }
+        // A seed never replaces a grant the run already has.
+        let mut held = PolicyEngine::new();
+        held.seed_granted_cores("run", vec![0, 4], 0);
+        held.seed_granted_cores("run", vec![1, 5], 0);
+        let decision = held
+            .evaluate(&config, &snap, &input(AllocationPhase::Running), 500)
+            .unwrap();
+        assert_eq!(granted(&decision), vec![0, 4]);
+    }
+
     /// A waiting user whose CPUs are unknown moves no core: the lever's order stays, as without
     /// placement, and the count is still the fair share's (FR-056, Principle III).
     #[test]

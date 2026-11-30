@@ -1047,6 +1047,12 @@ impl AgentLoop<'_> {
                             "cpus": cpus,
                             "computed_us": asked.elapsed().as_micros() as u64,
                         }))?;
+                        // The agent's own policy keeps it as the run's grant from here.
+                        self.policy.seed_granted_cores(
+                            id,
+                            cpus.clone(),
+                            self.start.elapsed().as_millis() as u64,
+                        );
                         slot.start_cores = Some(cpus);
                     }
                 }

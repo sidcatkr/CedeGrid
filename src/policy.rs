@@ -462,6 +462,24 @@ impl PolicyEngine {
 
     /// Re-establish a step a supervisor already applied, after an agent restart
     /// (research R2). The step then holds, escalates or reverses as usual.
+    /// Records the cores a lever run started on as its last grant, as the agent sent them
+    /// before its authorization, so the next interval holds them while the run's use is still
+    /// unknown instead of planning it from nothing (003 research R5). A run with a grant keeps
+    /// it.
+    pub fn seed_granted_cores(
+        &mut self,
+        allocation_id: &str,
+        cpus: Vec<u32>,
+        now_monotonic_ms: u64,
+    ) {
+        if self.granted_cores.contains_key(allocation_id) || cpus.is_empty() {
+            return;
+        }
+        self.granted_cores.insert(allocation_id.to_owned(), cpus);
+        self.core_changed_at
+            .insert(allocation_id.to_owned(), now_monotonic_ms);
+    }
+
     pub fn seed(
         &mut self,
         allocation_id: &str,
