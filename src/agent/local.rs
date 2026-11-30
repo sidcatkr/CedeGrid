@@ -390,6 +390,8 @@ impl LocalCoordinator {
             .map(|run| {
                 let mut value = serde_json::to_value(&run)?;
                 value["log"] = serde_json::to_value(self.log_dir(run.assignment_id.as_deref()))?;
+                // How thread-ID calls fix a thread here; the supervisors read the same switch.
+                value["thread_identity"] = crate::supervision::thread_identity().into();
                 value["control_level"] = serde_json::to_value(level.level)?;
                 value["control_reason"] = level.reason.clone().into();
                 if let (false, Some(detail), serde_json::Value::Object(fields)) = (

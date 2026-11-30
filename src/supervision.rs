@@ -438,6 +438,20 @@ pub fn install_stop_handlers() -> Result<()> {
     }
 }
 
+/// How the thread-ID call fixes a thread's identity on this host, as a run's `thread_identity`
+/// shows it (003 data-model, FR-043): `thread_pidfd` where the kernel opens thread pidfds and
+/// the test switch is off, else `proc_start_time`; None where no such call is made.
+pub fn thread_identity() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(unix::thread_identity())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Entry point for the exact hidden `__worker-gate` command, before Tokio or
 /// other threads initialize. The protocol is private; user stdout is /dev/null,
 /// stderr is inherited, and user stdin is /dev/null. EOF before EXEC exits.

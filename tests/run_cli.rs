@@ -1529,3 +1529,35 @@ fn an_agent_serves_a_socket_it_was_handed_and_leaves_it() {
     assert_eq!(reply["runs"].as_array().map(Vec::len), Some(1), "{reply}");
     agent.finish(LIMIT);
 }
+
+/// T077 (data-model Run.thread_identity): `ps --json` names how thread-ID calls fix a thread:
+/// `proc_start_time` with `CEDEGRID_TEST_FORCE_PROC_THREADS=1`, else the kernel's thread pidfd
+/// where it has one; elsewhere no such call is made.
+#[test]
+fn ps_shows_the_thread_identity_path() {
+    for forced in [false, true] {
+        let home = Home::new();
+        let python = python();
+        let mut command = home.command(&["run", "-d", "--json", "--", &python, "-c", "pass"]);
+        if forced {
+            command.env("CEDEGRID_TEST_FORCE_PROC_THREADS", "1");
+        }
+        let started = Process::spawn(command).finish(LIMIT).ok();
+        let id: Value = serde_json::from_str(&started.stdout).unwrap();
+        let record = home.record(id["run_id"].as_str().unwrap());
+        let path = &record["thread_identity"];
+        if cfg!(target_os = "linux") {
+            if forced {
+                assert_eq!(path, "proc_start_time", "{record}");
+            } else {
+                assert!(
+                    path == "thread_pidfd" || path == "proc_start_time",
+                    "{record}"
+                );
+            }
+        } else {
+            assert!(path.is_null(), "{record}");
+        }
+        home.stop_agents();
+    }
+}

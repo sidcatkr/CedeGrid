@@ -156,6 +156,27 @@ impl ThreadIdentity {
     }
 }
 
+/// The path [`ThreadIdentity::fix`] takes on this host, probed once with this thread's own
+/// thread pidfd: a kernel before 6.9 refuses `PIDFD_THREAD`.
+#[cfg(target_os = "linux")]
+pub(super) fn thread_identity() -> &'static str {
+    static PATH: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        if !ThreadSource::host().pidfds {
+            return "proc_start_time";
+        }
+        // SAFETY: gettid has no preconditions; pidfd_open opens a new descriptor or fails.
+        let fd =
+            unsafe { libc::syscall(libc::SYS_pidfd_open, libc::gettid(), libc::O_EXCL as u32) };
+        if fd < 0 {
+            return "proc_start_time";
+        }
+        // SAFETY: a successful syscall returns a newly owned descriptor, closed here.
+        drop(unsafe { OwnedFd::from_raw_fd(fd as i32) });
+        "thread_pidfd"
+    })
+}
+
 /// What a caller's step did with one thread whose identity was fixed.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
