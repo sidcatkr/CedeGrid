@@ -102,6 +102,14 @@ verify every mechanism on the target kernels. The host check records what each f
     thread-count variables `threads = "auto"` set count its CPUs. The grant costs about 0.5 ms
     per launch in a debug build (`start_cores` in the agent's log). Without a grant, or with a
     placement for a plain principal, the run starts on the agent's mask as before.
+  - *Contended (G6 on `a4594e4`):* beside this account's own processes, a wide start gained own
+    work 0.7% and cost the contender 2.8%, so the run starts on its grant there. Beside another
+    account in its own CPU cgroup, a wide start was about 3% faster with the contender's rate
+    unchanged, as plain Linux starts. So a run starts on the whole mask when another account
+    uses CPU at the contention floor, the host's contenders do not share the run's CPU cgroup,
+    and the grant's CPUs are contended or unknown (`starts_wide`); the lever then moves it to
+    its grant. The agent records the grant in its policy either way, which holds it while the
+    run's use is unknown.
 - **Rationale**: most runtimes size pools from the visible core count once, at start.
 - **Alternatives**: hiding cores through a fake `/proc/cpuinfo` (a runtime layer; violates
   FR-006).

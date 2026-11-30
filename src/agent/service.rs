@@ -227,6 +227,41 @@ pub(super) fn wants_authorization(slot: &ChildSlot) -> bool {
     slot.prepared.is_some() && slot.sequence == 0 && !slot.exited && slot.drain_sent_at.is_none()
 }
 
+/// Whether a lever run starts on the agent's whole mask instead of its grant (003 research R5,
+/// G6 contended): another account in a CPU cgroup of its own already uses CPU at the contention
+/// floor, and the grant's CPUs are contended or unknown. There a pool sized to the whole mask
+/// keeps own work at plain Linux's pace and the other account's cgroup keeps its share. Beside
+/// this account's own processes, or where it is unknown whether contenders share the run's CPU
+/// cgroup, the extra threads would take CPU from them, so the run starts on its grant.
+pub(super) fn starts_wide(
+    snapshot: &crate::model::Snapshot,
+    config: &Config,
+    grant: &[u32],
+    sharing: crate::control_level::Sharing,
+) -> bool {
+    if sharing != crate::control_level::Sharing::No {
+        return false;
+    }
+    let floor = (snapshot.cpu_capacity_millicores.saturating_mul(u64::from(
+        config
+            .contention
+            .thresholds(crate::contention::ResourceKind::Cpu)
+            .principal_min_percent,
+    )) / 100)
+        .max(1);
+    let other_busy = snapshot
+        .principals
+        .iter()
+        .flatten()
+        .any(|p| !p.is_owner && p.uid.is_some() && p.cpu_millicores >= floor);
+    // Unknown per-CPU use counts as contended (Principle III).
+    let grant_contended = snapshot
+        .contended_cpus
+        .as_ref()
+        .is_none_or(|cpus| grant.iter().any(|cpu| cpus.contains(cpu)));
+    other_busy && grant_contended
+}
+
 /// The last interval's policy input, as the policy saw it, and the time it was evaluated at.
 pub(super) struct LastPolicy {
     snapshot: crate::model::Snapshot,
@@ -1038,22 +1073,34 @@ impl AgentLoop<'_> {
                     let asked = Instant::now();
                     if let Some(cpus) =
                         expected_start_grant(&self.policy, config, self.last_policy.as_ref(), slot)
-                        && send(slot, &Control::Cores { cpus: cpus.clone() }).is_ok()
                     {
-                        // Its cost is the start latency the grant adds.
-                        emit(&serde_json::json!({
-                            "event": "start_cores",
-                            "assignment_id": id,
-                            "cpus": cpus,
-                            "computed_us": asked.elapsed().as_micros() as u64,
-                        }))?;
-                        // The agent's own policy keeps it as the run's grant from here.
-                        self.policy.seed_granted_cores(
-                            id,
-                            cpus.clone(),
-                            self.start.elapsed().as_millis() as u64,
-                        );
-                        slot.start_cores = Some(cpus);
+                        let wide = self.last_policy.as_ref().is_some_and(|last| {
+                            starts_wide(
+                                &last.snapshot,
+                                config,
+                                &cpus,
+                                crate::control_level::agent_level().contenders_share_cgroup,
+                            )
+                        });
+                        // A wide start sends nothing: the family starts on the whole mask, and
+                        // the lever moves it to the grant at the next interval.
+                        if wide || send(slot, &Control::Cores { cpus: cpus.clone() }).is_ok() {
+                            // Its cost is the start latency the grant adds.
+                            emit(&serde_json::json!({
+                                "event": "start_cores",
+                                "assignment_id": id,
+                                "cpus": cpus,
+                                "start": if wide { "wide" } else { "grant" },
+                                "computed_us": asked.elapsed().as_micros() as u64,
+                            }))?;
+                            // The agent's own policy keeps it as the run's grant from here.
+                            self.policy.seed_granted_cores(
+                                id,
+                                cpus.clone(),
+                                self.start.elapsed().as_millis() as u64,
+                            );
+                            slot.start_cores = Some(cpus);
+                        }
                     }
                 }
                 waiting.push((slot.started_at, id.clone()));
@@ -4167,5 +4214,84 @@ mod beside_plain_tests {
             assert_eq!(envelope.cpu_millicores, cpu, "{mode:?}");
             assert_eq!(envelope.ram_mib, 8192);
         }
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+    use crate::control_level::Sharing;
+    use crate::model::PrincipalUsage;
+
+    fn snapshot(
+        principals: Vec<PrincipalUsage>,
+        contended: Option<Vec<u32>>,
+    ) -> crate::model::Snapshot {
+        crate::model::Snapshot {
+            schema_version: crate::model::SCHEMA_VERSION,
+            node_id: Config::default().node_id,
+            observed_at_unix_ms: 1,
+            cpu_capacity_millicores: 8000,
+            physical_cores: Some(4),
+            cpu_busy_millicores: Some(4000),
+            cpu_busy_lower_millicores: None,
+            managed_cpu_lower_millicores: None,
+            managed_cpu_window_lower_millicores: None,
+            cedegrid_cpu_lower_millicores: None,
+            cedegrid_cpu_window_lower_millicores: None,
+            contended_cpus: contended,
+            total_ram_mib: 32_000,
+            available_ram_mib: Some(28_000),
+            gpu_inventory: crate::model::CapabilityStatus::Unsupported,
+            gpus: vec![],
+            capabilities: Default::default(),
+            kernel: None,
+            principals: Some(principals),
+            external_processes: None,
+        }
+    }
+
+    fn principal(uid: u32, is_owner: bool, cpu_millicores: u64) -> PrincipalUsage {
+        PrincipalUsage {
+            uid: Some(uid),
+            is_owner,
+            cpu_millicores,
+            ..PrincipalUsage::default()
+        }
+    }
+
+    /// 003 research R5, G6 contended: a run starts on the whole mask only beside another account
+    /// in its own CPU cgroup that already uses CPU on the grant's CPUs, or where their use is
+    /// unknown; beside this account's own processes, below the floor, off the grant, or where
+    /// sharing is unknown, it starts on its grant.
+    #[test]
+    fn a_run_starts_wide_only_beside_another_cgroups_work_on_its_grant() {
+        let config = Config::default();
+        let grant = [0, 4];
+        let other = || vec![principal(1000, true, 0), principal(2000, false, 4000)];
+        let wide = |snapshot: &crate::model::Snapshot, sharing| {
+            starts_wide(snapshot, &config, &grant, sharing)
+        };
+        // Another account, in its own cgroup, busy on the grant's CPUs or where they are unknown.
+        assert!(wide(&snapshot(other(), Some(vec![0, 1])), Sharing::No));
+        assert!(wide(&snapshot(other(), None), Sharing::No));
+        // Its CPUs are known to be elsewhere.
+        assert!(!wide(&snapshot(other(), Some(vec![2, 3])), Sharing::No));
+        // It shares the run's CPU cgroup, or that is unknown: the extra threads would take
+        // its CPU.
+        assert!(!wide(&snapshot(other(), Some(vec![0])), Sharing::Yes));
+        assert!(!wide(&snapshot(other(), Some(vec![0])), Sharing::Unknown));
+        // Only this account's own processes, or another account below the contention floor.
+        let own = vec![principal(1000, true, 6000)];
+        assert!(!wide(&snapshot(own, Some(vec![0])), Sharing::No));
+        let idle = vec![principal(1000, true, 0), principal(2000, false, 10)];
+        assert!(!wide(&snapshot(idle, Some(vec![0])), Sharing::No));
+        // Processes whose owner cannot be read are no account's.
+        let unread = vec![PrincipalUsage {
+            uid: None,
+            cpu_millicores: 4000,
+            ..PrincipalUsage::default()
+        }];
+        assert!(!wide(&snapshot(unread, Some(vec![0])), Sharing::No));
     }
 }
