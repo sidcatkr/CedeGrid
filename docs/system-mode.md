@@ -51,6 +51,14 @@ cedegrid system stop
 Without the package the command reports `{"system":false,...}` and exits 0. With
 `--require-system` it fails instead.
 
+The ordinary unit runs the member's cluster agent when `~/.config/cedegrid` holds both
+`cedegrid.toml` and `deployment.toml`. Otherwise it holds its cgroups, and when the member runs
+`cedegrid run`, `ps`, `logs`, `stop` or `top`, it starts the member's local agent inside the
+unit, with `cedegrid.toml` if there is one: the runs go to the unit's jobs cgroup at the System
+mode level, and `run` says so in its first line. That agent exits after `local.idle_exit_s` with
+no runs, and the unit holds again. Beside a cluster agent, `run` starts a rootless local agent
+outside the unit.
+
 ## Policy
 
 `/etc/cedegrid/policy.toml` is optional. The file and its directory must be owned by root and

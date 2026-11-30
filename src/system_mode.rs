@@ -1069,11 +1069,105 @@ pub fn run_system_agent() -> anyhow::Result<()> {
         None => {
             let _ = writeln!(
                 std::io::stderr().lock(),
-                "cedegrid: no agent configuration in ~/.config/cedegrid (cedegrid.toml and deployment.toml); the unit holds its cgroups"
+                "cedegrid: no agent configuration in ~/.config/cedegrid (cedegrid.toml and deployment.toml); the unit holds its cgroups and starts this account's local agent when `cedegrid run` connects"
             );
+            if let Some(dir) = dir
+                && let Err(error) = serve_on_demand(&dir.join("cedegrid.toml"))
+            {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "cedegrid: the unit cannot serve `cedegrid run` ({error:#}); it holds its cgroups"
+                );
+            }
             loop {
                 std::thread::park();
             }
+        }
+    }
+}
+
+/// Serves `cedegrid run` from a unit that holds (003 Q1): binds this account's home state
+/// socket, which `run` looks at after the runtime one, and each time a client waits on it, runs
+/// the local agent in the unit with the listening socket handed down, so its runs go to the
+/// unit's jobs cgroup. The agent exits when idle and the unit holds again. Returns only when
+/// the socket cannot be served.
+#[cfg(target_os = "linux")]
+fn serve_on_demand(config: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    // The home one, whatever the unit's session sets: a login session's `run` finds it too.
+    let socket = crate::agent::local::socket_candidates()?
+        .pop()
+        .context("this account has no local socket path")?;
+    crate::agent::local::private_socket_dir(
+        socket
+            .parent()
+            .context("the socket path has no directory")?,
+    )?;
+    let listener = loop {
+        if socket.exists() {
+            // Another agent of this user serves the socket; look again later.
+            if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                continue;
+            }
+            std::fs::remove_file(&socket).with_context(|| {
+                format!("the stale socket {} could not be removed", socket.display())
+            })?;
+        }
+        break std::os::unix::net::UnixListener::bind(&socket)
+            .with_context(|| format!("{} could not be bound", socket.display()))?;
+    };
+    let fd = listener.as_raw_fd();
+    let executable = std::env::current_exe()?;
+    loop {
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd, waited on without a timeout.
+        if unsafe { libc::poll(&mut poll, 1, -1) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error).context("cannot wait on the local socket");
+        }
+        let started = std::time::Instant::now();
+        let mut command = std::process::Command::new(&executable);
+        command
+            .arg("--config")
+            .arg(config)
+            .args(["agent", "--local", "--listen-fd", "3"]);
+        // SAFETY: dup2 and fcntl are async-signal-safe and touch only descriptor 3.
+        unsafe {
+            command.pre_exec(move || {
+                let moved = if fd == 3 {
+                    libc::fcntl(3, libc::F_SETFD, 0)
+                } else {
+                    libc::dup2(fd, 3)
+                };
+                if moved < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let status = command.status().context("cannot start the local agent")?;
+        if !status.success() && started.elapsed() < std::time::Duration::from_secs(10) {
+            // An agent that cannot start answers nobody: the waiting clients are closed, so
+            // `run` says the agent is unavailable, and the unit waits before it tries again.
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "cedegrid: the local agent ended at start ({status}); trying again in 10 s"
+            );
+            listener.set_nonblocking(true)?;
+            while listener.accept().is_ok() {}
+            listener.set_nonblocking(false)?;
+            std::thread::sleep(std::time::Duration::from_secs(10));
         }
     }
 }

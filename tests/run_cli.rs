@@ -1466,3 +1466,66 @@ time.sleep(60)\n",
     assert_eq!(events, 1, "{log}");
     home.cedegrid(&["stop", "--force", &id]).ok();
 }
+
+/// 003 Q1: an agent handed a listening socket, as a holding System mode unit hands it, serves
+/// `run` on it, and leaves the socket file to the one that bound it when it idles out; the next
+/// connection waits in the socket for the next agent.
+#[test]
+fn an_agent_serves_a_socket_it_was_handed_and_leaves_it() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let home = Home::new();
+    home.write_config("\n[local]\nidle_exit_s = 3\n");
+    let socket = home.socket();
+    let dir = socket.parent().unwrap();
+    fs::create_dir_all(dir).unwrap();
+    fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let fd = listener.as_raw_fd();
+    let start = || {
+        let config = home.config();
+        let mut command = home.command(&[
+            "--config",
+            config.to_str().unwrap(),
+            "agent",
+            "--local",
+            "--listen-fd",
+            "3",
+        ]);
+        // SAFETY: dup2 and fcntl are async-signal-safe and touch only descriptor 3. A socket
+        // already at 3 only loses its close-on-exec flag.
+        unsafe {
+            command.pre_exec(move || {
+                let moved = if fd == 3 {
+                    libc::fcntl(3, libc::F_SETFD, 0)
+                } else {
+                    libc::dup2(fd, 3)
+                };
+                if moved < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Process::spawn(command)
+    };
+    let agent = start();
+    let python = python();
+    let done = home.cedegrid(&["run", "--", &python, "-c", "print('served')"]);
+    assert_eq!(done.code(), Some(0), "{}", done.stderr);
+    assert_eq!(done.stdout, "served\n");
+    let ended = agent.finish(LIMIT);
+    assert!(ended.status.success(), "{}", ended.stderr);
+    assert!(
+        socket.exists(),
+        "the agent removed a socket it did not bind"
+    );
+    // A client now waits in the socket until another agent takes it.
+    let listed = Process::spawn(home.command(&["ps", "--json"]));
+    std::thread::sleep(Duration::from_millis(300));
+    let agent = start();
+    let listed = listed.finish(LIMIT).ok();
+    let reply: Value = serde_json::from_str(&listed.stdout).unwrap();
+    assert_eq!(reply["runs"].as_array().map(Vec::len), Some(1), "{reply}");
+    agent.finish(LIMIT);
+}

@@ -97,6 +97,10 @@ enum Command {
         /// (003).
         #[arg(long)]
         local: bool,
+        /// The listening socket a System mode unit hands its local agent, as an open
+        /// descriptor; the unit keeps the socket file.
+        #[arg(long, hide = true, requires = "local")]
+        listen_fd: Option<i32>,
     },
     /// Send a version-one authenticated JSON RPC request.
     Rpc {
@@ -756,11 +760,20 @@ async fn async_main(cli: Cli) -> Result<()> {
         | Command::Stop { .. }
         | Command::Top(..) => unreachable!(),
         #[cfg(unix)]
-        Command::Agent { local: true, .. } => {
+        Command::Agent {
+            local: true,
+            listen_fd,
+            ..
+        } => {
             // A local agent exists to run the user's own runs (003).
             config.execution.enabled = true;
-            cedegrid::agent::local::run_local(&config, Some(&cli.config), &std::env::current_exe()?)
-                .await
+            cedegrid::agent::local::run_local(
+                &config,
+                Some(&cli.config),
+                &std::env::current_exe()?,
+                listen_fd,
+            )
+            .await
         }
         Command::Agent { deployment, .. } => {
             let deployment = deployment.context("--deployment is required without --local")?;

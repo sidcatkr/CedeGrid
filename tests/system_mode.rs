@@ -5040,6 +5040,69 @@ c.submit('{job}', 'pool', [t])
         stop_units(MEMBER);
     }
 
+    /// 003 Q1: a unit with no agent configuration holds its cgroups, and when the member's
+    /// `run` connects it starts the member's local agent in the unit: the run goes to the
+    /// unit's jobs cgroup at the System mode level. Once that agent idles out the unit holds
+    /// again, and the next `run` starts it once more.
+    #[test]
+    #[ignore = "not tested: requires the system-mode container (CEDEGRID_TEST_SYSTEM_CONTAINER)"]
+    fn a_holding_unit_serves_the_members_run() {
+        assert!(enabled(), "{GATE}");
+        install();
+        stop_units(MEMBER);
+        let configs = format!("/home/{MEMBER}/.config/cedegrid");
+        let _ = std::fs::remove_file(format!("{configs}/deployment.toml"));
+        std::fs::create_dir_all(&configs).unwrap();
+        // A small RAM floor for a small container, and a short idle time.
+        std::fs::write(
+            format!("{configs}/cedegrid.toml"),
+            "config_version = 1\n[ram]\nreserve_mib = 256\nreserve_percent = 0\n[local]\nidle_exit_s = 3\n",
+        )
+        .unwrap();
+        ok(
+            "chown",
+            &[
+                "-R",
+                &format!("{MEMBER}:{MEMBER}"),
+                &format!("/home/{MEMBER}/.config"),
+            ],
+        );
+        assert!(cedegrid_as(MEMBER, &["system", "start"]).status.success());
+        let unit = ordinary(MEMBER_UID);
+        assert!(wait_until(Duration::from_secs(10), || {
+            ok("journalctl", &["-u", &unit, "--no-pager", "-o", "cat"])
+                .contains("no agent configuration")
+        }));
+        let group = show(&unit, "ControlGroup")["ControlGroup"].clone();
+        for round in 0..2 {
+            let done = cedegrid_as(MEMBER, &["run", "--", "cat", "/proc/self/cgroup"]);
+            assert!(done.status.success(), "round {round}: {}", stderr(&done));
+            assert!(
+                stderr(&done).contains("through this account's System mode agent"),
+                "round {round}: {}",
+                stderr(&done)
+            );
+            assert!(
+                stdout(&done).contains(&format!("{group}/jobs/")),
+                "round {round}: {} not under {group}/jobs",
+                stdout(&done)
+            );
+            // The agent idles out; the unit holds again.
+            assert!(
+                wait_until(Duration::from_secs(20), || {
+                    ok("journalctl", &["-u", &unit, "--no-pager", "-o", "cat"])
+                        .matches("\"event\":\"idle_exit\"")
+                        .count()
+                        > round
+                }),
+                "round {round}: the agent did not idle out"
+            );
+            assert_eq!(show(&unit, "ActiveState")["ActiveState"], "active");
+        }
+        stop_units(MEMBER);
+        let _ = std::fs::remove_file(format!("{configs}/cedegrid.toml"));
+    }
+
     #[test]
     #[ignore = "not tested: requires the system-mode container (CEDEGRID_TEST_SYSTEM_CONTAINER)"]
     fn the_confined_broker_moves_a_members_job() {

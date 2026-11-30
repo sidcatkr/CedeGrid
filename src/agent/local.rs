@@ -599,6 +599,7 @@ pub async fn run_local(
     config: &crate::config::Config,
     config_path: Option<&Path>,
     executable: &Path,
+    listen_fd: Option<i32>,
 ) -> Result<()> {
     let host = crate::telemetry::Collector::for_config(config)?.sample()?;
     let max_workers = std::thread::available_parallelism()
@@ -643,21 +644,48 @@ pub async fn run_local(
     )?;
     local.interval_ms = config.monitor.interval_ms;
     let local = std::sync::Arc::new(local);
-    // A socket left by an agent that ended answers no connection; a live one means another
-    // agent of this user already serves, and the state lock below would refuse this one.
-    if socket.exists() && std::os::unix::net::UnixStream::connect(&socket).is_err() {
-        std::fs::remove_file(&socket).with_context(|| {
-            format!("the stale socket {} could not be removed", socket.display())
-        })?;
-    }
-    let listener = tokio::net::UnixListener::bind(&socket)
-        .with_context(|| format!("{} could not be bound", socket.display()))?;
+    let listener = match listen_fd {
+        // A System mode unit bound the socket and keeps its file (003 Q1).
+        Some(fd) => inherited_listener(fd)?,
+        None => {
+            // A socket left by an agent that ended answers no connection; a live one means
+            // another agent of this user already serves, and the state lock below would refuse
+            // this one.
+            if socket.exists() && std::os::unix::net::UnixStream::connect(&socket).is_err() {
+                std::fs::remove_file(&socket).with_context(|| {
+                    format!("the stale socket {} could not be removed", socket.display())
+                })?;
+            }
+            tokio::net::UnixListener::bind(&socket)
+                .with_context(|| format!("{} could not be bound", socket.display()))?
+        }
+    };
     let server = tokio::spawn(serve(listener, std::sync::Arc::clone(&local)));
     let result = super::run(config, config_path, &agent, executable, Some(local)).await;
     server.abort();
-    // The socket is ours; an error removing it leaves only a stale file the next agent clears.
-    let _ = std::fs::remove_file(&socket);
+    if listen_fd.is_none() {
+        // The socket is ours; an error removing it leaves only a stale file the next agent
+        // clears.
+        let _ = std::fs::remove_file(&socket);
+    }
     result
+}
+
+/// The listening socket handed down as descriptor `fd`, refused unless it is a socket.
+#[cfg(unix)]
+fn inherited_listener(fd: i32) -> Result<tokio::net::UnixListener> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: fstat only writes into the zeroed buffer it is given.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat reads a descriptor number and writes the buffer above.
+    ensure!(
+        unsafe { libc::fstat(fd, &mut stat) } == 0 && stat.st_mode & libc::S_IFMT == libc::S_IFSOCK,
+        "descriptor {fd} is not the unit's listening socket"
+    );
+    // SAFETY: the descriptor is an open socket this process now owns alone.
+    let listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(fd) };
+    listener.set_nonblocking(true)?;
+    Ok(tokio::net::UnixListener::from_std(listener)?)
 }
 
 /// The configuration a local agent runs with when the user has none: every default, with its

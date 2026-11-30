@@ -9,12 +9,17 @@
 ## Lifecycle
 1. `run` connects. If nothing listens and the lock is free, it starts `cedegrid agent --local`
    in a new session and waits up to 3 s for the socket.
-2. In System mode the account's unit runs only a configured cluster agent, which does not serve
-   the socket in 0.3.0, and holds its cgroups otherwise (005 T022): `run` starts a rootless local
-   agent beside it, with its own state. An agent without a runtime directory binds the home
-   state socket; `run`, `ps`, `logs` and `stop` look there after the runtime one.
-3. A local agent exits after `local.idle_exit_s` (default 600) with no runs. A cluster agent
-   never idles out.
+2. In System mode the account's unit runs a configured cluster agent, which does not serve the
+   socket in 0.3.0; `run` then starts a rootless local agent beside it, with its own state.
+   Without a cluster configuration the unit holds its cgroups (005 T022) and binds the home state
+   socket; when a client waits on it, the unit starts the local agent inside itself with the
+   listening socket handed down (`agent --local --listen-fd 3`), so its runs get the unit's jobs
+   cgroup and the System mode level (Q1). That agent leaves the socket file to the unit when it
+   idles out, and the unit starts it again for the next client. An agent that ends at start
+   gets the waiting clients closed, and the unit tries again after 10 s. `run`, `ps`, `logs` and
+   `stop` look at the runtime socket, then the home state one.
+3. A local agent exits after `local.idle_exit_s` (default 600) with no runs, in a unit too. A
+   cluster agent never idles out.
 4. Where the host gives the Full level, a local agent first runs itself in a new delegated scope
    of the user's service manager, and its runs' cgroups go under that scope (research R2). Its
    level stays the same for its life.
