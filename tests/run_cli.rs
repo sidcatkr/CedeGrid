@@ -1140,13 +1140,21 @@ fn a_one_thread_run_on_many_cores_is_flagged_as_a_bottleneck() {
         "-c".to_owned(),
         "import time\nend = time.monotonic() + 40\nwhile time.monotonic() < end: pass\n".to_owned(),
     ];
-    let id = home.detach(&job);
-    let flag = poll(Duration::from_secs(30), "the bottleneck flag", || {
-        home.record(&id)["flags"]
+    let viewer = Process::spawn(home.command(&with_job(&["run", "--"], &job)));
+    let id = poll(Duration::from_secs(10), "the run in ps", || {
+        home.runs()
+            .first()
+            .and_then(|run| run["run_id"].as_str().map(str::to_owned))
+    });
+    let bottleneck = |record: &Value| {
+        record["flags"]
             .as_array()?
             .iter()
             .find(|flag| flag["kind"] == "bottleneck")
             .cloned()
+    };
+    let flag = poll(Duration::from_secs(30), "the bottleneck flag", || {
+        bottleneck(&home.record(&id))
     });
     assert!(
         flag["causes"]
@@ -1155,6 +1163,16 @@ fn a_one_thread_run_on_many_cores_is_flagged_as_a_bottleneck() {
         "{flag}"
     );
     home.cedegrid(&["stop", "--force", &id]).ok();
+    // The end-of-run summary says it, and the ended run keeps the flag (FR-060).
+    let done = viewer.finish(LIMIT);
+    assert!(
+        done.stderr
+            .contains(&format!("run {id} had a single-core bottleneck")),
+        "{}",
+        done.stderr
+    );
+    let (record, _) = home.wait_ended(&id, LIMIT);
+    assert_eq!(bottleneck(&record), Some(flag), "{record}");
 }
 
 /// T022: a script that uses the SDK under `run` gets the same worker context as an SDK task:

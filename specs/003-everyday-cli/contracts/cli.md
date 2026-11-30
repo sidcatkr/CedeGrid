@@ -32,7 +32,9 @@ error object with code `ERR_CEDEGRID_ROOT`, and exit 3.
   - one line saying whether the run went to this account's System mode agent or a local
     rootless one (FR-040);
   - the one-line Tracked notice when the run is Tracked;
-  - the output tail.
+  - the output tail;
+  - once the run ends in the foreground, the summary: how it ended, and when it had a
+    single-core bottleneck, that bottleneck's message (FR-060).
 - Exit codes: the job's exit code once it ends in the foreground, or 128 plus the signal that
   ended it; 0 after `-d`; 3 when refused (`--require-containment`, invalid flags); 4 when the
   agent cannot start; 130 when the user leaves the viewer.
@@ -42,7 +44,8 @@ error object with code `ERR_CEDEGRID_ROOT`, and exit 3.
 - `--explain`: prints each effective value with its source and exits without starting, unless
   combined with a run (`--explain --` prints, then runs). A command from `--from-json` alone
   does not count: `--explain --from-json job.json` prints and starts nothing.
-- `--json`: `{"run_id", "control_level", "control_reason", "effective": [...], "log"}`; `log` is
+- `--json`: `{"run_id", "control_level", "control_reason", "effective": [...], "log"}`, and in
+  the foreground also `state`, `exit_code`, `signal` and `bottleneck` (the flag, or null); `log` is
   the run's log directory (data-model Run), null with `-d` when the first attempt has not
   started yet.
 

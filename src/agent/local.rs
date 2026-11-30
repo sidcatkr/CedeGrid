@@ -45,6 +45,9 @@ pub struct LocalCoordinator {
     ttys: Mutex<std::collections::BTreeSet<String>>,
     /// What the agent last saw and decided, for `ps` and `top`.
     seen: Mutex<Seen>,
+    /// The last bottleneck flag of each run that had one, by assignment ID, kept after the run
+    /// ends for its end-of-run summary (FR-060).
+    bottlenecks: Mutex<BTreeMap<String, serde_json::Value>>,
     /// The control level, detected once: detection asks the user's service manager.
     level: std::sync::OnceLock<crate::control_level::Detected>,
     /// The agent's monitor interval, which `top --follow` asks again at.
@@ -135,6 +138,7 @@ impl LocalCoordinator {
             forced: Mutex::default(),
             ttys: Mutex::default(),
             seen: Mutex::default(),
+            bottlenecks: Mutex::default(),
             level: std::sync::OnceLock::new(),
             interval_ms: crate::config::MonitorConfig::default().interval_ms,
         })
@@ -258,6 +262,7 @@ impl LocalCoordinator {
         Ok(serde_json::json!({
             "run_id": run_id,
             "log": self.log_dir(record.assignment_id.as_deref()),
+            "bottleneck": self.bottleneck(record.assignment_id.as_deref()),
             "state": view.state,
             "exit_code": view.exit_code,
             "signal": view.signal,
@@ -325,6 +330,15 @@ impl LocalCoordinator {
                     "granted_cores": decision.granted_cores.get(&allocation.id),
                     "flags": flags.get(&allocation.id).cloned().unwrap_or_default(),
                 });
+                if let Some(flag) = flags
+                    .get(&allocation.id)
+                    .and_then(|flags| flags.iter().find(|flag| flag["kind"] == "bottleneck"))
+                {
+                    self.bottlenecks
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(allocation.id.clone(), flag.clone());
+                }
                 let serde_json::Value::Object(detail) = detail else {
                     unreachable!("json! of an object")
                 };
@@ -385,9 +399,24 @@ impl LocalCoordinator {
                 ) {
                     fields.extend(detail.clone());
                 }
+                // An ended run keeps the bottleneck it had (FR-060).
+                if run.ended()
+                    && let Some(flag) = self.bottleneck(run.assignment_id.as_deref())
+                {
+                    value["flags"] = serde_json::json!([flag]);
+                }
                 Ok(value)
             })
             .collect()
+    }
+
+    /// The last bottleneck flag the run had, if any.
+    fn bottleneck(&self, assignment: Option<&str>) -> Option<serde_json::Value> {
+        self.bottlenecks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(assignment?)
+            .cloned()
     }
 
     /// The directory holding a run's latest attempt's `stdout.log` and `stderr.log` and their

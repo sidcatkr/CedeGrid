@@ -699,10 +699,19 @@ pub fn main(args: RunArgs) -> Result<i32> {
     if args.json {
         println!(
             "{}",
-            serde_json::json!({"run_id": run_id, "state": state, "exit_code": last["exit_code"], "signal": last["signal"], "control_level": level, "control_reason": reason, "effective": effective, "log": last["log"]})
+            serde_json::json!({"run_id": run_id, "state": state, "exit_code": last["exit_code"], "signal": last["signal"], "control_level": level, "control_reason": reason, "effective": effective, "log": last["log"], "bottleneck": last["bottleneck"]})
         );
     } else {
         eprintln!("cedegrid: run {run_id} {}", how(&last));
+        // The end-of-run summary names a bottleneck the run had (FR-060).
+        if let Ok(bottleneck) =
+            serde_json::from_value::<crate::bottleneck::Bottleneck>(last["bottleneck"].clone())
+        {
+            eprintln!(
+                "cedegrid: run {run_id} had a single-core bottleneck. {}",
+                crate::bottleneck::message(&bottleneck)
+            );
+        }
     }
     Ok(code)
 }
