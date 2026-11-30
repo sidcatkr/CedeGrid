@@ -221,6 +221,7 @@ Native gates and docs:
 - [ ] T053 [US6] Gate G3: a cross-cgroup contender under a second account. Creating an account is a host change that needs the user's approval. Pass criteria as T051 (SC-004).
 - [X] T054 [US6] Gate G4: descendants (fork, daemonize, setuid program, work outside the tree).
 - [ ] T055 [US6] Gates G6 and G7: measure both thread-pool launch strategies and set the default; measure GPU utilization under CPU contention with and without SCHED_IDLE before changing the GPU default.
+  - *In part (2026-11-30, `b316b5d`):* G6 measured: an OpenMP pool started on the grant does 30% more than one started wide and moved (557 against 426 rounds/s), so the default becomes start-at-grant; the policy grants a prepared lever run (`ddaf44d`) and 002 makes the supervisor start on it, then G6 runs again. G7 measured: the idle class kept the GPU rate at or above the default beside same-cgroup CPU load on kernel 7.0, but the default stays off for GPU runs until it is measured on a 5.15 kernel.
 - [X] T056 [US6] Update docs/guarantees.md with the generic description:
   - Full and Tracked; Tracked is not containment;
   - the one-core limit across cgroups;
@@ -290,10 +291,12 @@ Native gates and docs:
 
 ## Phase 10: Polish and cross-cutting
 
-- [ ] T070 Gate G5: overhead, median of five bare and five `run` passes for CPU and GPU benchmarks (SC-003), and Tracked against Full (SC-005).
+- [X] T070 Gate G5: overhead, median of five bare and five `run` passes for CPU and GPU benchmarks (SC-003), and Tracked against Full (SC-005).
   - *In part (001 thread, 2026-11-29):* SC-003 passes at `64a8aa5` (CPU 1.0012, GPU 0.9957 of bare); SC-005, Tracked against Full, is still to run.
-- [ ] T071 Gate G8: the evidence scan cost with 10,000 threads (SC-009).
+  - *Done (2026-11-30, `b316b5d`, on the HDD):* SC-003 and SC-005 pass on both benchmarks, CPU (Full 1.0082 and Tracked 1.0115 of bare, Tracked 1.0032 of Full) and GPU (1.0000, 1.0051, 1.0051; a torch benchmark, since the probe in `tools/` refuses to run with under 16 GiB of disk free).
+- [X] T071 Gate G8: the evidence scan cost with 10,000 threads (SC-009).
   - *In part (001 thread, 2026-11-29):* failed at +7.4% of a core; the cause, a scan that read every thread of each process it visited, is fixed in `44bfbe8`; to run again.
+  - *Done (2026-11-30, `b316b5d`):* passes: process sampling rises 2.96% of a core with 10,000 threads (bound 5%).
 - [X] T072 [P] Add every new file to the ALLOWLIST in tools/pack_source_review.py, update the CLAUDE.md layout map and docs/validation.md rows, and run the export check.
   - *Done (2026-11-29):* `tests/own_share.rs` and `python/tests/test_own_cost.py` added to the ALLOWLIST; the CLAUDE.md layout map names every module under `src/`; the public-candidate export check passes (287 files, round trip verified).
 - [ ] T073 Full verification: fmt, clippy, the 1.88 check, the serial suite, Python, npm and the Docker Linux check.
@@ -326,8 +329,10 @@ per-core contention. Tests first; T039 and T040 build on T074–T078.
   - *In part (2026-11-29):* the supervisor reports new own-mask and possibly misdirected thread IDs (`SupervisorReport::Cores`); the agent records each once as an `own_affinity` or `possibly_misdirected` event in its log and shows them in each run's `flags` (`{"kind", "thread_ids"}`) in `ps --json` and `top`. *2026-11-30:* the `ps` table shows each flag with its thread IDs; `a_thread_on_its_own_mask_is_left_there_and_shown_once` (tests/run_cli.rs, Linux) runs the lever end to end: granted cores in `ps --json`, an own-mask thread left in place, in the flags and the table, and logged once. A possibly misdirected thread takes the same path; a thread that exits within one call is forced only at the unit level (`thread_id_call_reports_a_real_thread_that_exits_between_the_checks`, passing on Linux).
 - [X] T083 [US6] Add the "Pinned contender" and "Thread-ID calls" gates to specs/003-everyday-cli/native-gates.md with exact commands and pass criteria (plan: native gates). Per FR-056, FR-043 (missing)
   - *Done (2026-11-29):* "Pinned contender" now has its exact commands and `load.py`, and "Thread-ID calls" its runs and pass criteria.
-- [ ] T084 [US6] Gate, at the Tracked level: a contender pinned with `taskset` to two of own work's cores reaches its demand after own work moves off them and is never recorded as satisfied while it waits; record the evidence in native-gates.md. Per FR-056, SC-006 (missing)
-- [ ] T085 [US6] Gate: on a kernel with thread pidfds and again with `CEDEGRID_TEST_FORCE_PROC_THREADS=1`, a Tracked run's affinity changes reach only verified threads, and no change is reported as possibly misdirected in a normal run; record the evidence in native-gates.md. Per FR-043, SC-006 (missing)
+- [X] T084 [US6] Gate, at the Tracked level: a contender pinned with `taskset` to two of own work's cores reaches its demand after own work moves off them and is never recorded as satisfied while it waits; record the evidence in native-gates.md. Per FR-056, SC-006 (missing)
+  - *Done (2026-11-30, `b316b5d`):* passes: the contender holds its demand (about 2,000 millicores, run-queue wait 0 to 6) and is never recorded satisfied in 329 decisions; its CPUs stay in the grant because, in a CPU cgroup of its own, it never waits; no affinity change reaches anything outside the run.
+- [X] T085 [US6] Gate: on a kernel with thread pidfds and again with `CEDEGRID_TEST_FORCE_PROC_THREADS=1`, a Tracked run's affinity changes reach only verified threads, and no change is reported as possibly misdirected in a normal run; record the evidence in native-gates.md. Per FR-043, SC-006 (missing)
+  - *Done (2026-11-30, `b316b5d`, kernel 7.0):* passes on both paths (`thread_pidfd`, and `proc_start_time` with the switch): no thread off the grant after the 2 s a change takes to land, nothing possibly misdirected, the bystander unchanged.
 
 ## Phase 12: Item 048 (root refusal, install channel and contended-CPU placement)
 
