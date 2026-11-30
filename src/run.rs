@@ -95,8 +95,16 @@ pub struct RunArgs {
     /// Print the result as JSON.
     #[arg(long)]
     pub json: bool,
+    /// Run the task in this job JSON, the SDK's task or a job with one task; flags override
+    /// its fields, and a command given here replaces its command.
+    #[arg(long, value_name = "FILE")]
+    pub from_json: Option<PathBuf>,
     /// The command and its arguments.
-    #[arg(trailing_var_arg = true, required_unless_present = "explain", num_args = 1..)]
+    #[arg(
+        trailing_var_arg = true,
+        required_unless_present_any = ["explain", "from_json"],
+        num_args = 1..
+    )]
     pub command: Vec<String>,
 }
 
@@ -140,6 +148,39 @@ pub fn config_path() -> Result<PathBuf> {
 /// reserve on it.
 pub type GpuChoice = Option<(String, u64)>;
 
+/// The task in `--from-json`'s file (FR-005): a task as the SDKs build it, or a job holding
+/// exactly one.
+pub fn read_job(path: &Path) -> Result<LaunchRequest> {
+    let at = path.display();
+    let text = std::fs::read(path).with_context(|| format!("--from-json {at}"))?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&text).with_context(|| format!("{at} is not JSON"))?;
+    let task = if value.get("tasks").is_some() {
+        let job: crate::protocol::JobSpec =
+            serde_json::from_value(value).with_context(|| format!("{at} is not a job"))?;
+        let count = job.tasks.len();
+        ensure!(
+            count == 1,
+            "{at} holds {count} tasks; run takes one, and `cedegrid submit` takes a job"
+        );
+        job.tasks
+            .into_iter()
+            .next()
+            .context("the job has no task")?
+    } else {
+        serde_json::from_value(value).with_context(|| format!("{at} is not a task"))?
+    };
+    ensure!(
+        task.input_artifacts.is_empty(),
+        "{at}: a local run cannot fetch input artifacts; submit the job to a coordinator"
+    );
+    ensure!(
+        task.cwd.is_absolute(),
+        "{at}: cwd must be an absolute directory"
+    );
+    Ok(task)
+}
+
 /// The task this run submits, its environment values, its effective settings and any `--gpu`
 /// choice still to resolve.
 pub fn task(
@@ -151,7 +192,31 @@ pub fn task(
     scope::Resolved,
     GpuChoice,
 )> {
-    let resolved = scope::resolve(args, cwd)?;
+    let job = match &args.from_json {
+        Some(path) => Some(read_job(path)?),
+        None => None,
+    };
+    let job_json = match (&args.from_json, &job) {
+        (Some(path), Some(task)) => Some(scope::JobJson::of(path, task)?),
+        _ => None,
+    };
+    // The job's command runs in the job's directory; a command typed here runs in this one.
+    let cwd = match &job {
+        Some(job) if args.command.is_empty() => {
+            ensure!(
+                job.cwd.is_dir(),
+                "the job's cwd {} is not a directory",
+                job.cwd.display()
+            );
+            job.cwd.as_path()
+        }
+        _ => cwd,
+    };
+    let resolved = scope::resolve(args, cwd, job_json)?;
+    let command = match &job {
+        Some(job) if args.command.is_empty() => job.argv.clone(),
+        _ => args.command.clone(),
+    };
     let class = match resolved.allocation_class.as_str() {
         "guaranteed" => AllocationClass::Guaranteed,
         "opportunistic" => AllocationClass::Opportunistic,
@@ -204,10 +269,20 @@ pub fn task(
             .all(|name| !name.is_empty() && !name.contains('=')),
         "an environment name is empty or holds '='"
     );
+    // A flag overrides the job's field; a true flag adds to a false one (FR-005).
+    let required_controls = match &job {
+        Some(job) if args.required_controls.is_empty() => job.required_controls.clone(),
+        _ => args.required_controls.clone(),
+    };
+    let managed_child_limit = match &job {
+        Some(job) if args.managed_child_limit == 0 => job.managed_child_limit,
+        _ => args.managed_child_limit,
+    };
+    let from_job = |field: fn(&LaunchRequest) -> bool| job.as_ref().is_some_and(field);
     let task: LaunchRequest = serde_json::from_value(serde_json::json!({
         "task_id": "",
         "assignment_id": "",
-        "argv": args.command,
+        "argv": command,
         "cwd": cwd,
         "env": {},
         "resources": Resources {
@@ -215,21 +290,29 @@ pub fn task(
             ram_mib: resolved.ram_mib,
             gpu_memory_mib,
         },
-        "replay_safe": args.replay_safe,
+        "replay_safe": args.replay_safe || from_job(|job| job.replay_safe),
         "class": class,
         // A run's processes stay in its tree; work started outside it is not tracked (FR-054).
         "no_escape": true,
         // Linux tracks a run's whole tree through its subreaper; elsewhere a rootless run is one
         // process (plan: macOS keeps today's rootless limits).
-        "single_process": args.single_process || !cfg!(target_os = "linux"),
-        "managed_child_limit": args.managed_child_limit,
+        "single_process": args.single_process
+            || from_job(|job| job.single_process)
+            || !cfg!(target_os = "linux"),
+        "managed_child_limit": managed_child_limit,
         "max_attempts": resolved.max_attempts,
-        "required_controls": args.required_controls,
-        // A run that must be contained never falls back to a rootless launch (FR-040).
-        "allow_fallback": !args.require_containment,
+        "required_controls": required_controls,
+        // A run that must be contained never falls back to a rootless launch (FR-040), nor
+        // does a job that refuses one.
+        "allow_fallback": !args.require_containment
+            && job.as_ref().is_none_or(|job| job.allow_fallback),
         // Where the agent has the lever, the run gives CPU back by cores, not pauses (FR-043).
         "core_lever": true,
-        "contention": contention(&resolved.modes, args)?,
+        "contention": contention(
+            &resolved.modes,
+            args,
+            job.as_ref().and_then(|job| job.contention.as_ref()),
+        )?,
         "threads": resolved.threads,
     }))?;
     Ok((task, env, resolved, choice))
@@ -273,6 +356,7 @@ pub fn pick_gpu(choice: &str, gpus: &[serde_json::Value]) -> Result<String> {
 fn contention(
     modes_flags: &[String],
     args: &RunArgs,
+    job: Option<&crate::execution_model::JobContention>,
 ) -> Result<Option<crate::execution_model::JobContention>> {
     use crate::contention::{ContentionMode, ResourceKind};
     use crate::execution_model::{JobContention, RunGrant};
@@ -311,18 +395,27 @@ fn contention(
                 requested_unix_ms: now,
             }))
         };
+    // A job's opt-in was confirmed when the SDK built it; this run requests it now.
+    let asked = |grant: Option<RunGrant>| {
+        grant.filter(|grant| grant.confirmed).map(|_| RunGrant {
+            confirmed: true,
+            requested_unix_ms: now,
+        })
+    };
     let admit_immediately = grant(
         args.admit_immediately,
         args.confirm_admit_immediately,
         "ERR_CEDEGRID_ADMIT_CONFIRMATION",
         "confirm-admit-immediately",
-    )?;
+    )?
+    .or_else(|| asked(job.and_then(|job| job.admit_immediately)));
     let unprotected = grant(
         args.unprotected,
         args.confirm_unprotected,
         "ERR_CEDEGRID_UNPROTECTED_CONFIRMATION",
         "confirm-unprotected",
-    )?;
+    )?
+    .or_else(|| asked(job.and_then(|job| job.unprotected)));
     if modes.is_empty() && admit_immediately.is_none() && unprotected.is_none() {
         return Ok(None);
     }
@@ -473,6 +566,12 @@ pub fn main(args: RunArgs) -> Result<i32> {
         Ok(code)
     };
     let cwd = std::env::current_dir()?;
+    if args.save && args.from_json.is_some() {
+        return refused(
+            3,
+            anyhow::anyhow!("--save stores flags as a per-job entry, not --from-json's job"),
+        );
+    }
     if args.save {
         match scope::save(&args, &cwd) {
             Ok(notice) => eprintln!("cedegrid: {notice}"),
@@ -1093,7 +1192,7 @@ mod tests {
     }
 
     fn contention_of(args: &RunArgs) -> Result<Option<crate::execution_model::JobContention>> {
-        contention(&args.modes, args)
+        contention(&args.modes, args, None)
     }
 
     fn parse(flags: &[&str]) -> RunArgs {

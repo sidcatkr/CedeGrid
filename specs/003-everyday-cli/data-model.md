@@ -83,8 +83,8 @@ contention_modes = { cpu = "performance" }
 |---|---|---|
 | `field` | schema field | Every field shown by `--explain`. |
 | `value` | JSON | The value the run uses. |
-| `source` | `flag` \| `per_job` (with file and key) \| `global_setup` \| `default` \| `threads_auto` | Precedence in that order (FR-025); `threads_auto` only for the thread variables. |
-| `file`, `key` | path, table name | `file` for `per_job` and `global_setup`; `key` for `per_job`, such as `run."train.py".profiles.fast`. |
+| `source` | `flag` \| `job_json` (with file) \| `per_job` (with file and key) \| `global_setup` \| `default` \| `threads_auto` | Precedence in that order (FR-005, FR-025); `job_json` is `--from-json`'s file; `threads_auto` only for the thread variables. |
+| `file`, `key` | path, table name | `file` for `job_json`, `per_job` and `global_setup`; `key` for `per_job`, such as `run."train.py".profiles.fast`. |
 | `requested` | mode | Only when the node cap lowered the mode asked for. |
 
 Each resource's mode is its own row (`contention_modes.cpu`), and `env` has one row per variable

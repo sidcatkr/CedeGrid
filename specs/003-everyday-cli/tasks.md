@@ -92,6 +92,7 @@ the run appears in `ps` within 5 s and finishes like a bare run.
   - `run --help` lists a flag for every schema field;
   - `--from-json` uses the job JSON, and flags override its fields;
   - `--json` prints `{"run_id", "control_level", "control_reason", "effective", "log"}`.
+  - *In part (2026-11-30):* `--from-json` in src/run.rs and src/run/scope.rs: an SDK task or a job with one task; flags, then the job, then the per-job entry, with `job_json` as the source `--explain` names (`a_job_json_runs_with_its_fields_and_flags_override_them` in tests/run_cli.rs, `a_job_json_sits_between_the_flags_and_the_entry` in tests/per_job.rs). The help flags test is `run_has_a_flag_for_every_schema_field_with_one`; `log` waits for R10's single file.
 - [x] T016 [P] [US1] Test first in tests/run_cli.rs: the working directory, PATH, the venv or conda variables and `CUDA_VISIBLE_DEVICES` reach the job. No environment value appears in state, logs, reports or `ps --json` (FR-009).
   - *Done (2026-11-29):* `the_job_gets_the_callers_directory_and_environment` and `no_environment_value_is_written_to_state_logs_or_ps`; `CUDA_VISIBLE_DEVICES` stays the agent's: empty for a run with no GPU, the chosen device with `--gpu`.
 - [x] T017 [US1] Implement src/run.rs and src/run/client.rs:

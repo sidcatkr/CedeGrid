@@ -14,9 +14,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use toml_edit::{DocumentMut, Item};
 
-/// `run`'s arguments as [`Flags`]: an unset flag is `None` or empty, so an entry or a default
-/// fills it.
-fn flags(args: &RunArgs) -> Flags {
+/// `run`'s arguments as [`Flags`]: an unset flag is `None` or empty, so `--from-json`'s job, an
+/// entry or a default fills it. With no command given, the job's command runs.
+fn flags(args: &RunArgs, job: Option<JobJson>) -> Flags {
+    let command = match &job {
+        Some(job) if args.command.is_empty() => job.argv.clone(),
+        _ => args.command.clone(),
+    };
     Flags {
         cpu_millicores: args.cpu_millicores,
         ram_mib: args.ram_mib,
@@ -33,8 +37,9 @@ fn flags(args: &RunArgs) -> Flags {
         confirm_unprotected: args.confirm_unprotected,
         admit_immediately: args.admit_immediately,
         confirm_admit_immediately: args.confirm_admit_immediately,
-        command: args.command.clone(),
+        command,
         gpu: args.gpu.clone(),
+        job,
     }
 }
 
@@ -139,6 +144,73 @@ pub struct Flags {
     pub confirm_admit_immediately: bool,
     /// The command and its arguments.
     pub command: Vec<String>,
+    /// `--from-json`'s job: its fields count after the flags, before any per-job entry (FR-005).
+    pub job: Option<JobJson>,
+}
+
+/// The settings `--from-json`'s job sets, and its command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobJson {
+    pub file: PathBuf,
+    pub settings: Settings,
+    pub argv: Vec<String>,
+}
+
+impl JobJson {
+    /// The settings of the job `task`, read from `file`. Its resources and class always count;
+    /// its optional fields count only where the job sets them.
+    pub fn of(file: &Path, task: &crate::execution_model::LaunchRequest) -> Result<Self> {
+        let at = file.display();
+        ensure!(
+            task.resources.cpu_millicores >= 1 && task.resources.ram_mib >= 1,
+            "{at}: cpu_millicores and ram_mib must be at least 1"
+        );
+        ensure!(
+            task.max_attempts != Some(0),
+            "{at}: max_attempts must be at least 1"
+        );
+        ensure!(!task.argv.is_empty(), "{at}: argv is empty");
+        for name in task.env.keys() {
+            ensure!(
+                valid_env_name(name),
+                "{at}: env holds an invalid name {name:?}"
+            );
+        }
+        let class = match task.class {
+            crate::execution_model::AllocationClass::Guaranteed => "guaranteed",
+            crate::execution_model::AllocationClass::Opportunistic => "opportunistic",
+        };
+        Ok(Self {
+            file: file.to_path_buf(),
+            settings: Settings {
+                contention_modes: task
+                    .contention
+                    .as_ref()
+                    .map(|contention| contention.modes.clone())
+                    .unwrap_or_default(),
+                cpu_millicores: Some(task.resources.cpu_millicores),
+                ram_mib: Some(task.resources.ram_mib),
+                gpu_vram_mib: Some(task.resources.gpu_memory_mib.clone()),
+                allocation_class: Some(class.to_owned()),
+                max_attempts: task.max_attempts,
+                threads: task.threads.map(|_| THREADS_AUTO.to_owned()),
+                env: Vec::new(),
+                env_values: task.env.clone(),
+            },
+            argv: task.argv.clone(),
+        })
+    }
+
+    fn get<T>(&self, pick: impl Fn(&Settings) -> Option<T>) -> Option<(T, Origin)> {
+        pick(&self.settings).map(|value| {
+            (
+                value,
+                Origin::JobJson {
+                    file: self.file.clone(),
+                },
+            )
+        })
+    }
 }
 
 /// Where a run looks for its settings.
@@ -173,9 +245,9 @@ pub struct Source {
     pub field: &'static str,
     /// The value as people read it.
     pub value: String,
-    /// `flag`, `per_job`, `global_setup`, `default` or `threads_auto`.
+    /// `flag`, `job_json`, `per_job`, `global_setup`, `default` or `threads_auto`.
     pub from: String,
-    /// The file, for `per_job` and `global_setup`.
+    /// The file, for `job_json`, `per_job` and `global_setup`.
     pub file: Option<PathBuf>,
     /// The table, for `per_job`: `run."train.py"` or `run."train.py".profiles.NAME`.
     pub key: Option<String>,
@@ -212,6 +284,7 @@ pub struct Resolved {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Origin {
     Flag,
+    JobJson { file: PathBuf },
     PerJob { file: PathBuf, key: String },
     GlobalSetup { file: PathBuf },
     Default,
@@ -221,6 +294,7 @@ impl Origin {
     fn row(&self, field: &'static str, value: String, value_json: Json) -> Source {
         let (from, file, key) = match self {
             Origin::Flag => ("flag", None, None),
+            Origin::JobJson { file } => ("job_json", Some(file.clone()), None),
             Origin::PerJob { file, key } => ("per_job", Some(file.clone()), Some(key.clone())),
             Origin::GlobalSetup { file } => ("global_setup", Some(file.clone()), None),
             Origin::Default => ("default", None, None),
@@ -1036,7 +1110,18 @@ fn matched(flags: &Flags, file: Option<JobFile>, cwd: &Path) -> Result<Option<Ma
     }))
 }
 
-/// The first of flag, per-job entry, global setup and default that has a value (FR-025).
+/// `--from-json`'s value when its job sets one, else the per-job entry's (FR-005, FR-025).
+fn saved<T>(
+    job: Option<&JobJson>,
+    matched: Option<&Matched>,
+    pick: impl Fn(&Settings) -> Option<T>,
+) -> Option<(T, Origin)> {
+    job.and_then(|job| job.get(&pick))
+        .or_else(|| matched.and_then(|entry| entry.get(&pick)))
+}
+
+/// The first of flag, `--from-json`'s job or the per-job entry, global setup and default that
+/// has a value (FR-005, FR-025).
 fn layer<T>(
     flag: Option<T>,
     per_job: Option<(T, Origin)>,
@@ -1071,8 +1156,9 @@ pub fn resolve_flags(flags: &Flags, place: &Place) -> Result<Resolved> {
         find(place)?
     };
     let matched = matched(flags, lookup.file, &cwd)?;
+    let job = flags.job.as_ref();
     let per_job = |pick: &dyn Fn(&Settings) -> Option<u64>| -> Option<(u64, Origin)> {
-        matched.as_ref().and_then(|entry| entry.get(pick))
+        saved(job, matched.as_ref(), pick)
     };
     let mut sources = Vec::new();
 
@@ -1098,9 +1184,7 @@ pub fn resolve_flags(flags: &Flags, place: &Place) -> Result<Resolved> {
     default_none("gpu_vram_mib")?;
     let (gpus, origin) = layer(
         given.gpu_vram_mib.clone(),
-        matched
-            .as_ref()
-            .and_then(|entry| entry.get(|s| s.gpu_vram_mib.clone())),
+        saved(job, matched.as_ref(), |s| s.gpu_vram_mib.clone()),
         None,
         BTreeMap::new(),
     );
@@ -1136,6 +1220,19 @@ pub fn resolve_flags(flags: &Flags, place: &Place) -> Result<Resolved> {
             }
         }
     }
+    if let Some(job) = job {
+        for (name, value) in &job.settings.env_values {
+            env.insert(
+                name.clone(),
+                (
+                    Some(value.clone()),
+                    Origin::JobJson {
+                        file: job.file.clone(),
+                    },
+                ),
+            );
+        }
+    }
     for (name, value) in &given.env {
         env.insert(name.clone(), (value.clone(), Origin::Flag));
     }
@@ -1153,9 +1250,7 @@ pub fn resolve_flags(flags: &Flags, place: &Place) -> Result<Resolved> {
 
     let (allocation_class, origin) = layer(
         flags.allocation_class.clone(),
-        matched
-            .as_ref()
-            .and_then(|entry| entry.get(|s| s.allocation_class.clone())),
+        saved(job, matched.as_ref(), |s| s.allocation_class.clone()),
         None,
         default_class()?,
     );
@@ -1166,9 +1261,7 @@ pub fn resolve_flags(flags: &Flags, place: &Place) -> Result<Resolved> {
     ));
     let (max_attempts, origin) = layer(
         flags.max_attempts.map(Some),
-        matched
-            .as_ref()
-            .and_then(|entry| entry.get(|s| s.max_attempts.map(Some))),
+        saved(job, matched.as_ref(), |s| s.max_attempts.map(Some)),
         None,
         default_attempts()?,
     );
@@ -1179,9 +1272,7 @@ pub fn resolve_flags(flags: &Flags, place: &Place) -> Result<Resolved> {
     ));
     let (threads, origin) = layer(
         flags.threads.clone().map(Some),
-        matched
-            .as_ref()
-            .and_then(|entry| entry.get(|s| s.threads.clone().map(Some))),
+        saved(job, matched.as_ref(), |s| s.threads.clone().map(Some)),
         None,
         default_threads()?,
     );
@@ -1205,15 +1296,18 @@ pub fn resolve_flags(flags: &Flags, place: &Place) -> Result<Resolved> {
         });
         let (mode, origin) = layer(
             given.modes.get(&kind).copied(),
-            matched
-                .as_ref()
-                .and_then(|entry| entry.get(|s| s.contention_modes.get(&kind).copied())),
+            saved(job, matched.as_ref(), |s| {
+                s.contention_modes.get(&kind).copied()
+            }),
             from_global,
             default_mode(kind)?,
         );
         let runs = mode.min(cap);
         let mut row = origin.row(mode_field(kind), runs.name().to_owned(), json!(runs.name()));
-        let requested = matches!(origin, Origin::Flag | Origin::PerJob { .. });
+        let requested = matches!(
+            origin,
+            Origin::Flag | Origin::JobJson { .. } | Origin::PerJob { .. }
+        );
         if mode > cap {
             row.requested = Some(mode.name().to_owned());
             if requested {
@@ -1283,9 +1377,9 @@ pub fn resolve_flags(flags: &Flags, place: &Place) -> Result<Resolved> {
     })
 }
 
-/// `run`'s values for this working directory.
-pub fn resolve(args: &RunArgs, cwd: &Path) -> Result<Resolved> {
-    resolve_flags(&flags(args), &Place::current(cwd)?)
+/// `run`'s values for this working directory, with `--from-json`'s job when given.
+pub fn resolve(args: &RunArgs, cwd: &Path, job: Option<JobJson>) -> Result<Resolved> {
+    resolve_flags(&flags(args, job), &Place::current(cwd)?)
 }
 
 // Explain.
@@ -1296,6 +1390,7 @@ fn source_text(source: &Source, cwd: &Path) -> String {
             format!("per-job [{key}] in {}", display(file, cwd))
         }
         ("global_setup", Some(file), _) => format!("global setup {}", display(file, cwd)),
+        ("job_json", Some(file), _) => format!("job JSON {}", display(file, cwd)),
         (from, _, _) => from.replace('_', " "),
     }
 }
@@ -1837,7 +1932,7 @@ pub fn save_flags(flags: &Flags, place: &Place) -> Result<String> {
 
 /// `--save` for `run`'s arguments; returns the notice line.
 pub fn save(args: &RunArgs, cwd: &Path) -> Result<String> {
-    save_flags(&flags(args), &Place::current(cwd)?)
+    save_flags(&flags(args, None), &Place::current(cwd)?)
 }
 
 #[cfg(test)]

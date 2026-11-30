@@ -727,3 +727,66 @@ fn a_file_others_can_write_is_passed_over() {
     ));
     assert!(message.contains("so it is not edited"), "{message}");
 }
+
+/// FR-005: `--from-json`'s job counts after the flags and before the per-job entry; a field the
+/// job leaves out falls to the entry, and each row names its source.
+#[test]
+fn a_job_json_sits_between_the_flags_and_the_entry() {
+    let tree = tree();
+    write(
+        &tree.project().join("cedegrid.toml"),
+        concat!(
+            "[run.\"train.py\"]\n",
+            "cpu_millicores = 2000\n",
+            "max_attempts = 5\n",
+            "threads = \"auto\"\n",
+            "contention_modes = { ram = \"yield_first\" }\n",
+        ),
+    );
+    let file = tree.project().join("job.json");
+    let task: cedegrid::execution_model::LaunchRequest =
+        serde_json::from_value(serde_json::json!({
+            "task_id": "t",
+            "assignment_id": "",
+            "argv": ["python3", "train.py"],
+            "cwd": tree.project(),
+            "env": {"JOB_NOTE": "secret"},
+            "resources": {"cpu_millicores": 3000, "ram_mib": 2048, "gpu_memory_mib": {}},
+            "class": "guaranteed",
+            "contention": {"modes": {"cpu": "neutral"}},
+        }))
+        .unwrap();
+    let flags = Flags {
+        ram_mib: Some(4096),
+        job: Some(scope::JobJson::of(&file, &task).unwrap()),
+        // `run` takes the job's command when none is typed.
+        ..command("python3 train.py")
+    };
+    let resolved = resolve(&flags, &tree.place(&tree.project()));
+    let from = |field: &str| row(&resolved, field).from.clone();
+    assert_eq!((resolved.ram_mib, from("ram_mib")), (4096, "flag".into()));
+    assert_eq!(
+        (resolved.cpu_millicores, from("cpu_millicores")),
+        (3000, "job_json".into())
+    );
+    assert_eq!(
+        row(&resolved, "cpu_millicores").file.as_deref(),
+        Some(file.as_path())
+    );
+    assert_eq!(
+        (resolved.max_attempts, from("max_attempts")),
+        (Some(5), "per_job".into())
+    );
+    assert_eq!(from("threads"), "per_job");
+    assert_eq!(from("contention_modes.cpu"), "job_json");
+    assert_eq!(from("contention_modes.ram"), "per_job");
+    assert_eq!(resolved.env, vec!["JOB_NOTE=secret".to_owned()]);
+    let env = row(&resolved, "env");
+    assert_eq!(
+        (env.from.as_str(), env.value.as_str()),
+        ("job_json", "JOB_NOTE (value set)")
+    );
+    let text = scope::explain_text_in(&resolved, &tree.project());
+    assert!(text.contains("job JSON ./job.json"), "{text}");
+    assert!(!text.contains("secret"), "{text}");
+}

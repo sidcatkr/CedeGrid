@@ -14,7 +14,11 @@ error object with code `ERR_CEDEGRID_ROOT`, and exit 3.
 
 ## `cedegrid run [options] <script> [args...]` and `cedegrid run [options] -- <command...>`
 - Options: one flag per task-schema field ([task-schema.md](task-schema.md)), plus:
-  - `--from-json <file>`: the existing job JSON; flags override its fields;
+  - `--from-json <file>`: the existing job JSON, a task as the SDKs build it or a job with
+    exactly one task; flags override its fields, and its fields override a per-job entry. A
+    command given on the line replaces the job's and runs in the current directory; otherwise
+    the job's command runs in the job's `cwd`. `task_id` and `assignment_id` are the agent's.
+    A job with more than one task or with input artifacts, and `--save` beside it, exit 3;
   - `-p NAME`, `--no-setup`, `--save`, `--save-env`, `--explain`;
   - `--gpu N|auto`, `--threads auto`, `--tty`, `-d`, `--require-containment`. `--gpu N` takes
     device N in NVML order, `--gpu auto` the device with the most free memory whose use is
@@ -36,7 +40,8 @@ error object with code `ERR_CEDEGRID_ROOT`, and exit 3.
   ends it at once as `stop --force` does, and the third leaves the viewer while the agent
   finishes the stop.
 - `--explain`: prints each effective value with its source and exits without starting, unless
-  combined with a run (`--explain --` prints, then runs).
+  combined with a run (`--explain --` prints, then runs). A command from `--from-json` alone
+  does not count: `--explain --from-json job.json` prints and starts nothing.
 - `--json`: `{"run_id", "control_level", "control_reason", "effective": [...], "log"}`.
 
 ## `cedegrid ps`

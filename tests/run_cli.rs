@@ -1197,3 +1197,141 @@ fn threads_auto_sets_the_thread_counts_the_run_does_not() {
     let done = home.cedegrid(&["run", "--", &python, "-c", probe]);
     assert_eq!(done.stdout, "None None None\n");
 }
+
+/// T015 (FR-005): `--from-json` runs the task in a job JSON as the SDKs build it, or a job with
+/// one task. Its fields count after the flags and before any per-job entry, and `--explain`
+/// names the file as their source. The job's command runs in the job's directory.
+#[test]
+fn a_job_json_runs_with_its_fields_and_flags_override_them() {
+    let home = Home::new();
+    let python = python();
+    let work = home.path().join("job dir");
+    fs::create_dir(&work).unwrap();
+    let probe = "import json, os\n\
+print(json.dumps({'cwd': os.getcwd(), 'note': os.environ.get('JOB_NOTE'), \
+'other': os.environ.get('JOB_OTHER')}))\n";
+    let task = serde_json::json!({
+        "task_id": "from-the-sdk",
+        "assignment_id": "",
+        "argv": [python, "-c", probe],
+        "cwd": work,
+        "env": {"JOB_NOTE": "from the job", "JOB_OTHER": "kept"},
+        "resources": {"cpu_millicores": 500, "ram_mib": 300, "gpu_memory_mib": {}},
+        "replay_safe": false,
+        "class": "opportunistic",
+        "no_escape": false,
+        "single_process": false,
+        "required_controls": [],
+        "allow_fallback": true,
+        "max_attempts": 2,
+        "contention": {"modes": {"cpu": "neutral"}},
+    });
+    let file = home.path().join("job.json");
+    fs::write(&file, task.to_string()).unwrap();
+    let file_text = file.to_str().unwrap();
+
+    // `--explain` with no command typed shows the values and starts nothing.
+    let shown = home
+        .cedegrid(&[
+            "run",
+            "--explain",
+            "--json",
+            "--from-json",
+            file_text,
+            "--ram-mib",
+            "256",
+        ])
+        .ok();
+    let effective: Value = serde_json::from_str(&shown.stdout).unwrap();
+    let row = |field: &str| -> Value {
+        effective["effective"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["field"] == field)
+            .unwrap_or_else(|| panic!("no {field} in {effective}"))
+            .clone()
+    };
+    for (field, value, source) in [
+        ("cpu_millicores", serde_json::json!(500), "job_json"),
+        ("ram_mib", serde_json::json!(256), "flag"),
+        (
+            "allocation_class",
+            serde_json::json!("opportunistic"),
+            "job_json",
+        ),
+        ("max_attempts", serde_json::json!(2), "job_json"),
+        (
+            "contention_modes.cpu",
+            serde_json::json!("neutral"),
+            "job_json",
+        ),
+    ] {
+        let row = row(field);
+        assert_eq!(row["value"], value, "{row}");
+        assert_eq!(row["source"], source, "{row}");
+        if source == "job_json" {
+            assert_eq!(row["file"], file_text, "{row}");
+        }
+    }
+    // Environment values are named, never shown.
+    assert!(!shown.stdout.contains("from the job"), "{}", shown.stdout);
+    assert!(
+        home.agents().is_empty(),
+        "--explain alone started the agent"
+    );
+
+    // The job runs from its own directory, and a flag replaces one of its values.
+    let done = home
+        .cedegrid(&[
+            "run",
+            "--from-json",
+            file_text,
+            "--env",
+            "JOB_NOTE=from a flag",
+        ])
+        .ok();
+    let seen: Value = serde_json::from_str(&done.stdout).unwrap();
+    assert_eq!(
+        fs::canonicalize(seen["cwd"].as_str().unwrap()).unwrap(),
+        work.canonicalize().unwrap()
+    );
+    assert_eq!(seen["note"], "from a flag");
+    assert_eq!(seen["other"], "kept");
+
+    // A job with one task runs the same way; a command typed here replaces the job's.
+    let job = serde_json::json!({"job_id": "one", "pool_id": "local", "tasks": [task]});
+    fs::write(&file, job.to_string()).unwrap();
+    let done = home
+        .cedegrid(&[
+            "run",
+            "--from-json",
+            file_text,
+            "--",
+            &python,
+            "-c",
+            "import os; print(os.environ['JOB_OTHER'])",
+        ])
+        .ok();
+    assert_eq!(done.stdout, "kept\n");
+
+    // A job with two tasks, input artifacts or `--save` beside it is refused with exit 3.
+    let two = serde_json::json!({"job_id": "two", "pool_id": "local", "tasks": [task, task]});
+    let mut fetching = task.clone();
+    fetching["input_artifacts"] =
+        serde_json::json!([{"name": "data", "sha256": "0".repeat(64), "size": 1}]);
+    for (job, flags, needle) in [
+        (two, vec![], "holds 2 tasks"),
+        (fetching, vec![], "input artifacts"),
+        (task.clone(), vec!["--save"], "--save"),
+    ] {
+        fs::write(&file, job.to_string()).unwrap();
+        let args: Vec<&str> = ["run", "--from-json", file_text]
+            .into_iter()
+            .chain(flags)
+            .collect();
+        let done = home.cedegrid(&args);
+        assert_eq!(done.code(), Some(3), "{needle}: {}", done.stderr);
+        assert!(done.stderr.contains(needle), "{needle}: {}", done.stderr);
+    }
+}
