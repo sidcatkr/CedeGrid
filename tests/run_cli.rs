@@ -1406,3 +1406,63 @@ print(json.dumps({'cwd': os.getcwd(), 'note': os.environ.get('JOB_NOTE'), \
         assert!(done.stderr.contains(needle), "{needle}: {}", done.stderr);
     }
 }
+
+/// T082 (FR-043) on Linux, end to end: a run gets the core lever, its granted cores show in
+/// `ps --json`, and a thread that sets its own mask is left there, shown in the run's flags with
+/// its thread ID and the `ps` table, and recorded once in the agent's log. A possibly
+/// misdirected thread takes the same path; its detection needs a thread that exits within one
+/// call, which `thread_id_call_reports_a_real_thread_that_exits_between_the_checks` forces.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_thread_on_its_own_mask_is_left_there_and_shown_once() {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if cpus < 2 {
+        eprintln!("skipped: a mask of its own needs at least two CPUs");
+        return;
+    }
+    let home = Home::new();
+    let pid_file = home.path().join("job.pid");
+    let script = format!(
+        "import os, time\n\
+os.sched_setaffinity(0, {{min(os.sched_getaffinity(0))}})\n\
+open({:?}, 'w').write(str(os.getpid()))\n\
+time.sleep(60)\n",
+        pid_file.to_str().unwrap()
+    );
+    let id = home.detach(&[python(), "-c".to_owned(), script]);
+    let pid: u64 = poll(Duration::from_secs(20), "the job's PID", || {
+        fs::read_to_string(&pid_file).ok()?.trim().parse().ok()
+    });
+    let record = poll(Duration::from_secs(30), "the own_affinity flag", || {
+        let record = home.record(&id);
+        record["flags"]
+            .as_array()?
+            .iter()
+            .any(|flag| flag["kind"] == "own_affinity")
+            .then_some(record)
+    });
+    assert!(
+        record["granted_cores"]
+            .as_array()
+            .is_some_and(|cores| !cores.is_empty()),
+        "{record}"
+    );
+    let flag = record["flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|flag| flag["kind"] == "own_affinity")
+        .unwrap();
+    assert_eq!(flag["thread_ids"], serde_json::json!([pid]), "{record}");
+    let table = home.cedegrid(&["ps"]).ok().stdout;
+    assert!(table.contains(&format!("own affinity ({pid})")), "{table}");
+    // Some more intervals pass; the thread is still reported once.
+    std::thread::sleep(Duration::from_secs(3));
+    let log = fs::read_to_string(home.socket().with_file_name("agent.log")).unwrap();
+    let events = log
+        .lines()
+        .filter(|line| line.contains("\"event\":\"own_affinity\""))
+        .count();
+    assert_eq!(events, 1, "{log}");
+    home.cedegrid(&["stop", "--force", &id]).ok();
+}
