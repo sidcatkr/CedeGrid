@@ -1589,9 +1589,17 @@ fn a_lever_run_starts_on_its_grant() {
             .last()
             .unwrap_or_else(|| panic!("{mode}: no start_cores in {log}"));
         eprintln!(
-            "{mode}: started on {first:?}, grant computed in {} us",
-            grant["computed_us"]
+            "{mode}: started on {first:?} ({}), grant computed in {} us",
+            grant["start"], grant["computed_us"]
         );
-        assert_eq!(serde_json::json!(first), grant["cpus"], "{mode}: {log}");
+        if grant["start"] == "wide" {
+            // Beside another account's cgroup on the grant: the whole mask, as plain Linux.
+            let scope: Vec<u32> =
+                (0..std::thread::available_parallelism().unwrap().get() as u32).collect();
+            assert_eq!(first, scope, "{mode}: {log}");
+        } else {
+            assert_eq!(grant["start"], "grant", "{mode}: {log}");
+            assert_eq!(serde_json::json!(first), grant["cpus"], "{mode}: {log}");
+        }
     }
 }
