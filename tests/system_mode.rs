@@ -5050,23 +5050,39 @@ c.submit('{job}', 'pool', [t])
         assert!(enabled(), "{GATE}");
         install();
         stop_units(MEMBER);
-        let configs = format!("/home/{MEMBER}/.config/cedegrid");
+        let home = format!("/home/{MEMBER}");
+        let configs = format!("{home}/.config/cedegrid");
         let _ = std::fs::remove_file(format!("{configs}/deployment.toml"));
         std::fs::create_dir_all(&configs).unwrap();
+        // Durable state needs a local disk filesystem, and the container's is an overlay: the
+        // agent's state goes to a loop-mounted ext4 image, attached and detached here.
+        let (image, base) = ("/var/tmp/cedegrid-q1.img", format!("{home}/q1"));
+        let _ = run("umount", &[&base]);
+        let _ = std::fs::remove_dir_all(&base);
+        ok("truncate", &["-s", "128M", image]);
+        ok("mkfs.ext4", &["-q", "-F", image]);
+        std::fs::create_dir_all(&base).unwrap();
+        let free = ok("losetup", &["--find"]).trim().to_owned();
+        if let Some(minor) = free.strip_prefix("/dev/loop")
+            && !std::path::Path::new(&free).exists()
+        {
+            ok("mknod", &[&free, "b", "7", minor]);
+        }
+        let device = ok("losetup", &["--find", "--show", image])
+            .trim()
+            .to_owned();
+        ok("mount", &[&device, &base]);
         // A small RAM floor for a small container, and a short idle time.
         std::fs::write(
             format!("{configs}/cedegrid.toml"),
-            "config_version = 1\n[ram]\nreserve_mib = 256\nreserve_percent = 0\n[local]\nidle_exit_s = 3\n",
+            format!(
+                "config_version = 1\nstate_dir = \"{base}/state\"\n[ram]\nreserve_mib = 256\nreserve_percent = 0\n[local]\nidle_exit_s = 3\n"
+            ),
         )
         .unwrap();
-        ok(
-            "chown",
-            &[
-                "-R",
-                &format!("{MEMBER}:{MEMBER}"),
-                &format!("/home/{MEMBER}/.config"),
-            ],
-        );
+        for dir in [format!("{home}/.config"), base.clone()] {
+            ok("chown", &["-R", &format!("{MEMBER}:{MEMBER}"), &dir]);
+        }
         assert!(cedegrid_as(MEMBER, &["system", "start"]).status.success());
         let unit = ordinary(MEMBER_UID);
         assert!(wait_until(Duration::from_secs(10), || {
@@ -5101,6 +5117,10 @@ c.submit('{job}', 'pool', [t])
         }
         stop_units(MEMBER);
         let _ = std::fs::remove_file(format!("{configs}/cedegrid.toml"));
+        let _ = run("umount", &[&base]);
+        let _ = run("losetup", &["-d", &device]);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_file(image);
     }
 
     #[test]
