@@ -404,6 +404,25 @@ CedeGrid does not seek (FR-049). In one round the grant fell to one core 3 s aft
 which the next two rounds did not repeat. `run`'s start time, 10 runs of `true` through a warm
 agent, is unchanged: medians 2,088 ms (`b316b5d`) and 2,127 ms (`988f2bd`).
 
+Again at `a4594e4`, which holds a started run's grant while its use is unknown, with the
+contender's own rate over the pool's run (median units/s each second, `load.py 8`):
+
+| Contender | Build | Own rounds/s (each round) | Contender units/s (each round) |
+|---|---|---|---|
+| this account, same session | `b316b5d`, wide | 318.9, 274.7, 274.6 | 161,101, 138,821, 138,076 |
+| this account, same session | `a4594e4`, on the grant | 275.2, 271.4, 272.9 | 142,716, 142,759, 144,047 |
+| second account | `b316b5d`, wide | 281.8, 281.4, 123.7 | 140,574, 141,542, 167,652 |
+| second account | `a4594e4`, on the grant | 273.6, 274.4, 272.4 | 142,008, 141,538, 140,883 |
+
+- Beside the same session, a wide start gains own work under 1% and costs the contender about
+  3%: its extra threads take CPU from the contender in the shared cgroup.
+- Beside the second account, a wide start gains about 3% and the contender keeps its rate.
+- The grant no longer falls at the start on `a4594e4`. `b316b5d`'s third second-account round
+  shows the old dip: own work fell to 124 rounds/s, and the contender took the room.
+
+Start-at-grant stays the default: it is 30% faster without contention, within 3% with it, and
+never gains by taking CPU from a contender through extra threads (FR-049).
+
 G7, on a torch benchmark (`tools/pressure_probe.py` refuses to run with under 16 GiB of disk
 free; the host had 13 GB): 1024 by 1024 matrix products, each waited for. Median products per
 second over three runs, with the GPU's median use:
