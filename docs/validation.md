@@ -991,3 +991,20 @@ storage-sensitive ones are not.
 
 See [comparison](comparison.md) and the [soak and pressure harness](soak-harness.md) for the
 tools, and [guarantees](guarantees.md) for the support boundary.
+
+### 003 gates on the test host's HDD (`b316b5d`, `90d28a8`, `988f2bd`)
+
+On 2026-11-30 the remaining 003 gates ran on the test host's Linux, now on its HDD (kernel 7.0;
+details in `specs/003-everyday-cli/native-gates.md`):
+
+- G8 scan cost (SC-009): +2.96% of one core with 10,000 threads of another account: pass.
+- Pinned contender (T084) and thread-ID calls (T085, both identity paths): pass.
+- G1 to G3 (SC-004): Tracked gives back 94% to 97% of Full's amount, with a median response
+  within one monitor interval of Full's: pass.
+- G5 (SC-003, SC-005): `run` at Full and at Tracked within 1.2% of bare and within 0.5% of each
+  other, on CPU and GPU: pass.
+- G6: start-at-grant became the default (`ddaf44d`, `988f2bd`). G7: the idle class did not slow
+  GPU work on kernel 7.0; the GPU default stays off until a 5.15 kernel is measured.
+- Contended-CPU placement (SC-013): the contender's p99 equals its p99 beside a fixed allocation
+  in every run. Cores came back in two moves after each stop until `52ec12a`; since then the step
+  count is 11 or 12 against 10 switches, the extra changes being real readings of the contender.

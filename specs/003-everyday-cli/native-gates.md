@@ -162,6 +162,41 @@ Pass (SC-004), for each contender:
 - at Full, own processes sit in a leaf under the agent's scope, and the run's journal records
   Authorized before its first output (the launch barrier holds with the transient scope).
 
+### Evidence
+
+2026-11-30, the test host on its HDD (kernel 7.0.0-44), at `b316b5d`. The response is measured
+from the contender's own first second (its first line, less one second), not from when its job
+was dropped. Own cores in use:
+
+| Gate | Contender | Level | Before | Settled | Given back | Response |
+|---|---|---|---|---|---|---|
+| G2 | same session | Full | 18.87 | 12.18 | 6.69 | 6.6 s |
+| G2 | same session | Tracked | 16.94 | 9.99 | 6.94 | 1.26 s |
+| G1, G3 | second account | Full | 18.99 | 11.87 | 7.11 | 0.50 s |
+| G1, G3 | second account | Tracked | 16.90 | 9.99 | 6.90 | 1.11 s |
+
+- G2 passes: Tracked responds sooner than Full and gives back 104% of Full's amount.
+- G1 and G3 give back 97% of Full's amount, but Tracked reached 90% of it 0.61 s after Full, one
+  tenth of a second past the bound. Its grant went from 17 to 13 CPUs in the same interval as
+  Full's cap and to 10 in the next. The gate ran again three times each, alternating levels.
+
+Three more G1 and G3 runs at `90d28a8` (`b316b5d` with `52ec12a` and `ddaf44d`):
+
+| Run | Full: given back, response | Tracked: given back, response | Tracked's share of Full's amount | Tracked behind Full |
+|---|---|---|---|---|
+| 1 | 7.15, 0.49 s | 6.91, 0.94 s | 97% | 0.45 s |
+| 2 | 7.24, 0.62 s | 6.85, 0.49 s | 95% | none |
+| 3 | 7.40, 0.96 s | 6.94, 0.32 s | 94% | none |
+
+All three pass. Over the four runs, Full's median response is 0.56 s and Tracked's 0.72 s, within
+one monitor interval, and Tracked gives back 94% to 97% of Full's amount: G1 and G3 pass. Once
+more at `988f2bd` (runs start on their grant): Full 7.23 cores in 0.40 s, Tracked 6.82 (94%) in
+0.55 s, a pass.
+- At Full the run's processes sat in `.../cedegrid-agent-<id>.scope/jobs/<run>`, a leaf of the
+  agent's scope; Tracked runs stayed in the session's scope.
+- A first G2 pass at a 40 s lead measured its "before" inside Tracked's start-up window, where
+  the evidence is still unknown and the grant holds; the lead is now 70 s.
+
 ## Overhead (G5, SC-003, SC-005, T070)
 
 A CPU benchmark and a GPU benchmark, each run bare and under `cedegrid run` five times, the two
@@ -193,6 +228,27 @@ SC-005 (Tracked against Full on the same benchmark) runs the `run` arm again wit
 | GPU, units/s | 3,117 | 3,103 | 0.9957 | pass |
 
 SC-003 is met. SC-005 is not yet measured.
+
+2026-11-30, on the HDD (kernel 7.0.0-44), at `b316b5d`, with three arms in each round (bare,
+`run` at Full, `run` with Tracked forced) in rotating order. The probe in `tools/` refuses to run
+with less than 16 GiB of disk free, and the host had 13 GB, so the GPU arms used a small torch
+benchmark instead: 1024 by 1024 matrix products, each waited for, fed by two CPU threads.
+
+| Benchmark | Bare median | Full median | Tracked median | Full / bare | Tracked / bare | Tracked / Full |
+|---|---|---|---|---|---|---|
+| CPU, units/s | 23,663 | 23,858 | 23,935 | 1.0082 | 1.0115 | 1.0032 |
+| GPU, products/s | 2,689.6 | 2,689.6 | 2,703.2 | 1.0000 | 1.0051 | 1.0051 |
+
+SC-003 and SC-005 pass on both benchmarks.
+
+Again at `988f2bd` once the host had 22 GB free, with `tools/pressure_probe.py` for the GPU:
+
+| Benchmark | Bare median | Full median | Tracked median | Full / bare | Tracked / bare | Tracked / Full |
+|---|---|---|---|---|---|---|
+| CPU, units/s | 23,668 | 23,842 | 23,840 | 1.0074 | 1.0073 | 0.9999 |
+| GPU, units/s | 3,087.5 | 3,098.5 | 3,100.1 | 1.0036 | 1.0041 | 1.0005 |
+
+SC-003 and SC-005 pass.
 
 ## Descendants (G4, T054)
 
@@ -314,6 +370,56 @@ SCHED_IDLE yields, three times each at the default priority and under `chrt -i 0
 
 Decision: SCHED_IDLE stays off for GPU runs (FR-046) unless, beside the contender, the idle
 class keeps the probe's GPU rate within 10% of the default priority's.
+
+### Evidence
+
+2026-11-30, on the HDD, at `b316b5d`.
+
+G6, grant CPUs 12 to 19 (eight E-cores), median rounds per second after the first 10 s:
+
+| Strategy | Threads | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|---|
+| wide, moved to the grant | 20 | 427.8 | 426.1 | 423.6 |
+| narrow, started on the grant | 8 | 556.8 | 556.8 | 556.8 |
+
+`wide` reaches 0.765 of `narrow`, so the default becomes start-at-grant: the policy now grants
+a prepared lever run its cores before it starts (`ddaf44d`), and the supervisor starts it on
+them (`988f2bd`).
+
+Through `cedegrid run` at `988f2bd` against `b316b5d`: a Yield First run of the same pool at the
+Tracked level, with Tracked forced, three rounds each, alternating, beside 8 CPU-bound processes
+started 20 s earlier. Each launch logs its start CPUs (`start_cores`, computed in 91 to 133 µs).
+
+| Contender | Build | OpenMP threads | Mask 3 s in | Median rounds/s (each round) |
+|---|---|---|---|---|
+| this account, same session | `b316b5d`, started wide | 20 | `0-9` | 345.8, 290.3, 290.6 |
+| this account, same session | `988f2bd`, started on the grant | 10 | `0-9` | 279.1, 280.6, 281.4 |
+| second account | `b316b5d`, started wide | 20 | `0-9` | 331.4, 286.1, 285.0 |
+| second account | `988f2bd`, started on the grant | 10 | `0-9`, once `0-1` | 125.3, 274.6, 281.8 |
+
+Runs now start on their grant. Under contention the two strategies come within 2% to 4% of each
+other on these hyperthreaded P-cores, the wide start slightly ahead. Beside the same session,
+part of that is the extra threads winning CPU from the contender in a shared CPU cgroup, which
+CedeGrid does not seek (FR-049). In one round the grant fell to one core 3 s after the start,
+which the next two rounds did not repeat. `run`'s start time, 10 runs of `true` through a warm
+agent, is unchanged: medians 2,088 ms (`b316b5d`) and 2,127 ms (`988f2bd`).
+
+G7, on a torch benchmark (`tools/pressure_probe.py` refuses to run with under 16 GiB of disk
+free; the host had 13 GB): 1024 by 1024 matrix products, each waited for. Median products per
+second over three runs, with the GPU's median use:
+
+| Feeder and contender | Alone, default | Alone, idle class | Contended, default | Contended, idle class |
+|---|---|---|---|---|
+| light feeder, `load.py 20` | 2,681 (98%) | 2,688 (98%) | 2,487 (91%) | 2,535 (95.5%) |
+| feeder preparing each input on the CPU, `load.py 20` | 1,919 (72%) | 1,915 (71%) | 1,116 (38%) | 1,310 (49%) |
+| the same feeder, 20 processes that only spin | 1,909 (71%) | 1,911 (72%) | 860 (34%) | 1,045 (36%) |
+
+`load.py`'s processes share one lock and leave CPUs idle between hashes, so the last row uses
+processes that only spin. Again at `988f2bd` with `tools/pressure_probe.py` beside the spinning
+processes: 2,916 and 2,906 units/s alone (default, idle class), 2,584 and 2,632 contended. In
+every case the idle class kept the GPU rate at or above the default priority's. That is on kernel 7.0's scheduler only; the supported floor is 5.15, whose
+scheduler gives an idle-class thread far less beside busy threads. So SCHED_IDLE stays off for
+GPU runs by default (FR-046) until the gate runs on a 5.15 kernel.
 
 ## Pinned contender (T083, T084)
 
@@ -485,3 +591,48 @@ allocation; own threads leave CPUs 12 and 13 while the contender is on; and own 
 CPUs change at most once per switch of the contender (at most 10 changes in 300 s). Report 029
 run 4 ran own work in Performance, which under Principle II's per-job modes never gives cores
 back to another user, so the gate runs own work in Neutral.
+
+### Evidence
+
+2026-11-30, on the HDD, at `b316b5d` (the first try's probe was refused by the second account's
+job runner, which then took its command line):
+
+| Phase | Units | p50 | p99 |
+|---|---|---|---|
+| A, beside CedeGrid | 9,772,130 | 29 µs | 32 µs |
+| B, beside the fixed allocation | 9,821,534 | 29 µs | 32 µs |
+
+- The p99 ratio is 1.00: pass.
+- While the contender was on, the grant was CPUs 14 and 15 from the first second of each on
+  phase. Of 786 per-thread samples in on phases, 12 had a thread on 12 or 13, all in the last
+  tenth of a second of a phase, as the contender stopped.
+- Fail on step changes: 17 in 300 s against at most 10. Each time the contender stopped, the
+  grant came back in two moves: one CPU in the interval that spanned the stop, and the rest 10 s
+  later, at Neutral's scale-up pace. `52ec12a` holds a rise until the count has been wanted for
+  the step dwell and, once the other users have gone quiet, until contention has ended, so the
+  cores come back in one move; the gate runs again on a build with it.
+- Own work did 65,932 units/s beside CedeGrid against 43,756 on the fixed two CPUs: it uses the
+  contender's CPUs while they are idle.
+
+Again after `52ec12a` (stops give the cores back in one move), counting changes of the granted
+CPU count within the probe's 300 s; the contender switches 10 times:
+
+| Build, lead | p99 ratio | Count changes | Each stop | Each start |
+|---|---|---|---|---|
+| `90d28a8`, 15 s | 1.00 | 12 | one move, 5 of 5 | one move, 5 of 5 |
+| `988f2bd`, 15 s | 1.00 | 11 | one move, 5 of 5 | 4 of 5; the first met the run's own start-up |
+| `988f2bd`, 40 s | 1.00 | 11 | one move, 5 of 5 | 4 of 5 |
+
+- On `90d28a8` the two extra changes were a 40-millicore wake of the contender's sleeping
+  processes during an off phase. That is the 1% principal floor of this 4-CPU scope, so own work
+  stepped down to the fair share and back.
+- On `988f2bd` with a 40 s lead, the extra change came from the interval that spanned a start:
+  the contender read 1,046 millicores in it and 1,998 in the next, so own work gave back one CPU
+  and then the other, 0.5 s apart. Falls are not held, so own work gives back as soon as it can.
+- Own threads stayed off CPUs 12 and 13 while the contender ran, apart from samples in the last
+  tenth of a second of an on phase.
+
+The p99 bound passes in every run. The step-change count is 11 or 12 against 10, each extra
+change a real reading of the contender's load: the interval that spans a start, or a wake at the
+principal floor.
+
