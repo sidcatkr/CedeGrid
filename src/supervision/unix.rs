@@ -2272,8 +2272,26 @@ pub(super) fn supervise(
             gates.insert(owned.child.id());
             descendants.begin(super::family::boot_ticks()?, &gates)?;
         }
-        write_deadline(&mut input, b"EXEC\n", deadline)?;
+        // A lever run's family starts on its grant, unless a placement holds it on one CPU
+        // (003 research R5; 006 FR-007b).
+        let start_cores = control
+            .start_cores()
+            .filter(|_| cfg!(target_os = "linux") && options.cpu_placement.is_none());
+        write_deadline(
+            &mut input,
+            exec_line(start_cores.as_deref())?.as_bytes(),
+            deadline,
+        )?;
         crate::supervision::launch_trace("exec_sent", &request.assignment_id);
+        if let Some(cpus) = start_cores {
+            // The supervisor's own mask stays one of the lever's: managed children inherit it,
+            // and a gate the kernel refused the grant runs on it.
+            if let Ok(scope) = own_cpu_mask() {
+                cores.remember(scope);
+            }
+            cores.remember(cpus.clone());
+            cores.target = Some(cpus);
+        }
         drop(input);
         let start = Instant::now();
         let mut lifecycle = Lifecycle::new(
@@ -3239,12 +3257,22 @@ pub(super) fn worker_gate() -> Result<()> {
     io::stdout().write_all(b"\n")?;
     io::stdout().flush()?;
     line.clear();
-    let n = input.by_ref().take(16).read_line(&mut line)?;
+    let n = input.by_ref().take(EXEC_LINE_LIMIT).read_line(&mut line)?;
     ensure!(
-        n > 0 && line == "EXEC\n",
+        n > 0,
         "supervisor disappeared or did not authorize execution"
     );
+    let start_cores = parse_exec_line(&line)?;
     drop(input);
+    // Best effort, before user code: a grant the kernel refuses leaves the gate on its
+    // inherited mask, which the lever moves later (003 research R5).
+    #[cfg(target_os = "linux")]
+    let started_on = start_cores
+        .as_ref()
+        .filter(|cpus| crate::supervision::apply_current_cpu_affinity(cpus).is_ok())
+        .map(Vec::len);
+    #[cfg(not(target_os = "linux"))]
+    let started_on: Option<usize> = start_cores.as_ref().and(None);
     let mut command = Command::new(&gate.request.argv[0]);
     command
         .args(&gate.request.argv[1..])
@@ -3256,7 +3284,14 @@ pub(super) fn worker_gate() -> Result<()> {
         .env("CEDEGRID_ASSIGNMENT_ID", &gate.request.assignment_id)
         .env("CEDEGRID_TASK_ID", &gate.request.task_id)
         .env("CEDEGRID_ATTEMPT_GENERATION", gate.generation.to_string())
-        .env("CEDEGRID_DRAIN_FILE", &gate.drain_file);
+        .env("CEDEGRID_DRAIN_FILE", &gate.drain_file)
+        .env_remove(crate::execution_model::THREADS_AUTO_MARKER);
+    // `threads = "auto"` counts the CPUs the run starts on (003 FR-061).
+    if let Some(count) = started_on {
+        for name in threads_auto_names(&gate.request.env) {
+            command.env(name, count.to_string());
+        }
+    }
     if gate.setup.tty {
         // The terminal on the gate's standard error is the workload's for all three streams
         // and, in the gate's own new session, its controlling terminal (`run --tty`).
@@ -3300,6 +3335,48 @@ pub(super) fn worker_gate() -> Result<()> {
     }
     crate::supervision::launch_trace("gate_exec", &gate.request.assignment_id);
     Err(command.exec()).context("authorized workload exec failed")
+}
+
+/// The most one go line to the gate may hold: `EXEC` and a CPU list.
+const EXEC_LINE_LIMIT: u64 = 64 * 1024;
+
+/// The supervisor's go line to the gate: `EXEC`, or `EXEC` and the CPUs the family starts on
+/// as a JSON list (003 research R5).
+fn exec_line(start_cores: Option<&[u32]>) -> Result<String> {
+    Ok(match start_cores {
+        Some(cpus) => format!("EXEC {}\n", serde_json::to_string(cpus)?),
+        None => "EXEC\n".to_owned(),
+    })
+}
+
+/// The gate's reading of a go line: exactly `exec_line`'s shapes, or a refusal.
+fn parse_exec_line(line: &str) -> Result<Option<Vec<u32>>> {
+    if line == "EXEC\n" {
+        return Ok(None);
+    }
+    let cpus = line
+        .strip_prefix("EXEC ")
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .and_then(|list| serde_json::from_str::<Vec<u32>>(list).ok())
+        .filter(|cpus| !cpus.is_empty());
+    ensure!(
+        cpus.is_some(),
+        "supervisor disappeared or did not authorize execution"
+    );
+    Ok(cpus)
+}
+
+/// The thread-count variables the agent set for `threads = "auto"`, as its marker names them;
+/// only those, so a count the run set itself stays.
+fn threads_auto_names(env: &std::collections::BTreeMap<String, String>) -> Vec<&'static str> {
+    let named = env
+        .get(crate::execution_model::THREADS_AUTO_MARKER)
+        .map(String::as_str)
+        .unwrap_or_default();
+    crate::execution_model::THREAD_COUNT_VARIABLES
+        .into_iter()
+        .filter(|name| named.split(',').any(|item| item == *name))
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -4227,6 +4304,51 @@ mod core_tests {
 
 /// Principle I's rule for calls that take only a thread ID (003 FR-043, T074–T077): against a
 /// fake `/proc` with injected calls on every platform, and against real threads on Linux.
+#[cfg(test)]
+mod exec_line_tests {
+    use super::*;
+
+    /// 003 research R5: the go line is `EXEC` or `EXEC` with a CPU list, and the gate reads
+    /// back exactly what the supervisor wrote; anything else keeps the gate blocked.
+    #[test]
+    fn the_go_line_carries_the_start_cores_or_nothing() {
+        assert_eq!(exec_line(None).unwrap(), "EXEC\n");
+        assert_eq!(parse_exec_line("EXEC\n").unwrap(), None);
+        let line = exec_line(Some(&[2, 3, 12])).unwrap();
+        assert_eq!(line, "EXEC [2,3,12]\n");
+        assert_eq!(parse_exec_line(&line).unwrap(), Some(vec![2, 3, 12]));
+        for refused in [
+            "",
+            "EXEC",
+            "EXEC []\n",
+            "EXEC [1,-2]\n",
+            "EXEC 1,2\n",
+            "EXECUTE\n",
+            "EXEC [1]\nEXEC\n",
+            "exec\n",
+        ] {
+            assert!(parse_exec_line(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    /// FR-061: only the variables the agent's marker names take the starting count.
+    #[test]
+    fn only_the_agents_thread_variables_take_the_start_count() {
+        let env = std::collections::BTreeMap::from([
+            (
+                crate::execution_model::THREADS_AUTO_MARKER.to_owned(),
+                "OMP_NUM_THREADS,OPENBLAS_NUM_THREADS,PATH".to_owned(),
+            ),
+            ("MKL_NUM_THREADS".to_owned(), "3".to_owned()),
+        ]);
+        assert_eq!(
+            threads_auto_names(&env),
+            ["OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS"]
+        );
+        assert!(threads_auto_names(&Default::default()).is_empty());
+    }
+}
+
 #[cfg(test)]
 mod thread_id_tests {
     use super::*;

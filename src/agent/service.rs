@@ -227,6 +227,53 @@ pub(super) fn wants_authorization(slot: &ChildSlot) -> bool {
     slot.prepared.is_some() && slot.sequence == 0 && !slot.exited && slot.drain_sent_at.is_none()
 }
 
+/// The last interval's policy input, as the policy saw it, and the time it was evaluated at.
+pub(super) struct LastPolicy {
+    snapshot: crate::model::Snapshot,
+    input: PolicyInput,
+    now_ms: u64,
+}
+
+/// The cores a prepared lever run would get now: the last interval's input with the run added
+/// as pending, evaluated on a copy of the policy, so the agent's own policy state does not move
+/// and nothing waits for the next interval (003 research R5, G6: a pool sized once at start
+/// loses when it starts on every CPU and is moved). None when there is no last input, or the
+/// policy grants the run nothing yet; the run then starts on the agent's whole mask, as before.
+fn expected_start_grant(
+    policy: &PolicyEngine,
+    config: &Config,
+    last: Option<&LastPolicy>,
+    slot: &ChildSlot,
+) -> Option<Vec<u32>> {
+    let last = last?;
+    let record = slot.prepared.as_ref()?;
+    slot.core_lever.as_ref()?;
+    let id = record.assignment_id.clone();
+    let mut input = last.input.clone();
+    input.allocations.retain(|allocation| allocation.id != id);
+    input.allocations.push(crate::model::Allocation {
+        id: id.clone(),
+        class: record.class,
+        phase: crate::model::AllocationPhase::Pending,
+        requested: record.resources.clone(),
+        observed: None,
+        observed_upper: None,
+        observed_window_cpu: None,
+        usage_unknown: None,
+        modes: record.modes.clone(),
+    });
+    input.facts.insert(id.clone(), slot.facts());
+    let decision = policy
+        .clone()
+        .evaluate(config, &last.snapshot, &input, last.now_ms)
+        .ok()?;
+    decision
+        .granted_cores
+        .get(&id)
+        .filter(|cpus| !cpus.is_empty())
+        .cloned()
+}
+
 /// An allocation whose journal still reads Prepared after its authorization went out is no
 /// longer the pending pass's to cancel.
 pub(super) fn withhold_authorized_pending(
@@ -580,6 +627,7 @@ struct AgentLoop<'a> {
     /// The loop's own CPU by stage (SC-014).
     cost: LoopCost,
     policy: PolicyEngine,
+    last_policy: Option<LastPolicy>,
     slots: BTreeMap<String, ChildSlot>,
     /// Own RAM when the current floor breach began, for FR-076's rule in the modes that keep
     /// own memory at a breach.
@@ -978,6 +1026,30 @@ impl AgentLoop<'_> {
                 )
             });
             if wants_authorization(slot) {
+                // A lever run's family starts on the grant it would get now, sent before its
+                // authorization (003 research R5).
+                if slot.assignment.request.core_lever && slot.start_cores.is_none() {
+                    if !slot.lever_checked {
+                        slot.lever_checked = true;
+                        if matches!(self.client.transport, Transport::Local(_)) {
+                            slot.core_lever = super::launch::core_lever(&slot.assignment.request);
+                        }
+                    }
+                    let asked = Instant::now();
+                    if let Some(cpus) =
+                        expected_start_grant(&self.policy, config, self.last_policy.as_ref(), slot)
+                        && send(slot, &Control::Cores { cpus: cpus.clone() }).is_ok()
+                    {
+                        // Its cost is the start latency the grant adds.
+                        emit(&serde_json::json!({
+                            "event": "start_cores",
+                            "assignment_id": id,
+                            "cpus": cpus,
+                            "computed_us": asked.elapsed().as_micros() as u64,
+                        }))?;
+                        slot.start_cores = Some(cpus);
+                    }
+                }
                 waiting.push((slot.started_at, id.clone()));
             } else if running
                 && !slot.exited
@@ -1722,6 +1794,12 @@ impl AgentLoop<'_> {
             &estimated,
             |runs| collector.fresh_family_ram(runs),
         )?;
+        // A launch between intervals asks a copy of the policy for its first grant from this.
+        self.last_policy = Some(LastPolicy {
+            snapshot: snapshot.clone(),
+            input: input.clone(),
+            now_ms: self.start.elapsed().as_millis() as u64,
+        });
         let allocations = input.allocations;
         let mark = self.cost.charge("policy", mark);
         decision.observe_only = false;
@@ -3361,6 +3439,7 @@ pub async fn run(
         cedegrid_cpu: crate::telemetry::CedegridCpu::default(),
         cost: LoopCost::new(start, LOOP_COST_PERIOD),
         policy,
+        last_policy: None,
         slots: BTreeMap::new(),
         ram_breach_start: None,
         refusals,

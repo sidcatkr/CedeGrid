@@ -76,6 +76,10 @@ pub enum Threads {
 pub const THREAD_COUNT_VARIABLES: [&str; 3] =
     ["OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"];
 
+/// Names, comma-separated, the thread-count variables the agent set for `threads = "auto"`, so
+/// the gate counts the CPUs a run starts on in those and no others; never passed to the run.
+pub const THREADS_AUTO_MARKER: &str = "CEDEGRID_THREADS_AUTO";
+
 /// A job's requested mode per resource; the node cap still applies.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

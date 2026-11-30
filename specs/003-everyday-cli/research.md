@@ -94,6 +94,14 @@ verify every mechanism on the target kernels. The host check records what each f
 
   The default follows the measurement. Start-at-grant is the starting candidate, because spin-waiting
   runtimes lose more than the removed cores when oversubscribed.
+  - *Measured (G6, 2026-11-30, on b316b5d):* start-at-grant ran 30% faster (557 against 426
+    rounds per second), so it is the default. A lever run's grant comes before its authorization
+    with no wait: the agent asks a copy of its policy, over the last interval's input with the
+    run added as pending, and the policy grants prepared lever runs too. The supervisor sends the
+    grant with `EXEC`, and the gate sets its own mask to it before exec, best effort. The
+    thread-count variables `threads = "auto"` set count its CPUs. The grant costs about 0.5 ms
+    per launch in a debug build (`start_cores` in the agent's log). Without a grant, or with a
+    placement for a plain principal, the run starts on the agent's mask as before.
 - **Rationale**: most runtimes size pools from the visible core count once, at start.
 - **Alternatives**: hiding cores through a fake `/proc/cpuinfo` (a runtime layer; violates
   FR-006).

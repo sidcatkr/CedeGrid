@@ -1504,9 +1504,12 @@ mod actuation {
 
     /// A single-process worker that bumps a counter file until a `stop` file
     /// appears, so time spent paused does not end it. Writes are atomic renames.
+    /// A worker that counts its iterations in `counter`; a busy one also writes its own CPU
+    /// time in `cpu`, in microseconds. Rates compare by CPU time: the loop's speed changes with
+    /// the core it runs on, while the CPU it gets shows a cap or a pause on any core.
     fn counter_worker(busy: bool) -> Vec<String> {
         let body = if busy {
-            "import os, time\nend=time.monotonic()+60\ni=0\nwhile time.monotonic()<end:\n    i+=1\n    if i%20000==0:\n        open('counter.tmp','w').write(str(i))\n        os.replace('counter.tmp','counter')\n        if os.path.exists('stop'): break\n"
+            "import os, time\nend=time.monotonic()+60\ni=0\nwhile time.monotonic()<end:\n    i+=1\n    if i%20000==0:\n        open('counter.tmp','w').write(str(i))\n        os.replace('counter.tmp','counter')\n        open('cpu.tmp','w').write(str(int(time.process_time()*1e6)))\n        os.replace('cpu.tmp','cpu')\n        if os.path.exists('stop'): break\n"
         } else {
             "import os, time\nend=time.monotonic()+60\ni=0\nwhile time.monotonic()<end and not os.path.exists('stop'):\n    i+=1\n    open('counter.tmp','w').write(str(i))\n    os.replace('counter.tmp','counter')\n    time.sleep(0.02)\n"
         };
@@ -2092,26 +2095,27 @@ mod actuation {
         req.class = AllocationClass::Opportunistic;
         req.resources.cpu_millicores = 1000;
         req.argv = counter_worker(true);
-        let counter = temp.path().join("counter");
+        // CPU time, not iterations: the loop's speed varies with the core it lands on.
+        let cpu = temp.path().join("cpu");
         let mut script = Script::new(
             temp.path(),
             vec![
-                running(&counter),
-                record(&[("free0", &counter)]),
-                after("free1", &counter, "free0", 1000),
+                running(&cpu),
+                record(&[("free0", &cpu)]),
+                after("free1", &cpu, "free0", 1000),
                 send(adjust(1, YieldStep::Cap, Some(250))),
                 wait(|seen| seen.adjusted(1)),
-                record(&[("capped0", &counter)]),
-                after("capped1", &counter, "capped0", 1000),
+                record(&[("capped0", &cpu)]),
+                after("capped1", &cpu, "capped0", 1000),
                 send(adjust(2, YieldStep::Pause, None)),
                 wait(|seen| seen.adjusted(2)),
                 wait(|seen| seen.since_adjusted(2) >= 200),
-                record(&[("paused0", &counter)]),
-                after("paused1", &counter, "paused0", 1000),
+                record(&[("paused0", &cpu)]),
+                after("paused1", &cpu, "paused0", 1000),
                 send(adjust(3, YieldStep::None, None)),
                 wait(|seen| seen.adjusted(3)),
-                record(&[("resumed0", &counter)]),
-                after("resumed1", &counter, "resumed0", 1000),
+                record(&[("resumed0", &cpu)]),
+                after("resumed1", &cpu, "resumed0", 1000),
             ],
         );
         let outcome = run_controlled(
@@ -2145,17 +2149,17 @@ mod actuation {
         req.class = AllocationClass::Opportunistic;
         req.resources.cpu_millicores = 1000;
         req.argv = counter_worker(true);
-        let counter = temp.path().join("counter");
+        let cpu = temp.path().join("cpu");
         let mut script = Script::new(
             temp.path(),
             vec![
-                running(&counter),
-                record(&[("free0", &counter)]),
-                after("free1", &counter, "free0", 1000),
+                running(&cpu),
+                record(&[("free0", &cpu)]),
+                after("free1", &cpu, "free0", 1000),
                 send(adjust(1, YieldStep::Pause, None)),
                 wait(|seen| seen.since_adjusted(1) >= 200),
-                record(&[("paused0", &counter)]),
-                after("paused1", &counter, "paused0", 1500),
+                record(&[("paused0", &cpu)]),
+                after("paused1", &cpu, "paused0", 1500),
                 send(adjust(2, YieldStep::None, None)),
                 wait(|seen| seen.adjusted(2)),
             ],

@@ -790,6 +790,9 @@ struct ChildSlot {
     /// (003 FR-043), and whether the agent has looked for them yet.
     core_lever: Option<crate::model::CoreLever>,
     lever_checked: bool,
+    /// The grant a lever run's family starts on, sent before its authorization (003 research
+    /// R5, G6).
+    start_cores: Option<Vec<u32>>,
     /// Threads the lever left on the run's own mask, and possibly misdirected ones (T082).
     own_mask_threads: BTreeSet<u32>,
     misdirected_threads: BTreeSet<u32>,
@@ -2839,6 +2842,7 @@ mod drain_tests {
             family: None,
             core_lever: None,
             lever_checked: false,
+            start_cores: None,
             own_mask_threads: BTreeSet::new(),
             misdirected_threads: BTreeSet::new(),
             threads: None,

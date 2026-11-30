@@ -3344,3 +3344,78 @@ Path('grant').write_text(json.dumps(grant))
         "[2, [4, 5, 6]]"
     );
 }
+
+/// A control that sent the run's starting grant before authorization (003 research R5).
+#[cfg(target_os = "linux")]
+struct StartOn(Vec<u32>);
+#[cfg(target_os = "linux")]
+impl supervision::SupervisorControl for StartOn {
+    fn start_cores(&self) -> Option<Vec<u32>> {
+        Some(self.0.clone())
+    }
+}
+
+/// 003 research R5 and G6, FR-061: a run whose grant came before its authorization starts on
+/// it: its first mask is the grant, and the thread-count variables the agent set for
+/// `threads = "auto"` count the grant's CPUs, while one the run set itself stays. The marker
+/// never reaches the run.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_starts_on_the_grant_it_got_before_authorization() {
+    let scope: Vec<u32> = (0..libc::CPU_SETSIZE as u32)
+        .filter(|cpu| {
+            // SAFETY: a zeroed set is valid, and the call only writes into it.
+            let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            // SAFETY: reads this process's own mask into a set of the size given.
+            unsafe { libc::sched_getaffinity(0, std::mem::size_of_val(&set), &mut set) };
+            // SAFETY: the index is within the set's size.
+            unsafe { libc::CPU_ISSET(*cpu as usize, &set) }
+        })
+        .collect();
+    let grant = vec![scope[0]];
+    let dir = tempfile::tempdir().unwrap();
+    let store = StateStore::open(&dir.path().join("state")).unwrap();
+    let code = r#"
+import json, os
+from pathlib import Path
+names = ['OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'CEDEGRID_THREADS_AUTO']
+Path('start').write_text(json.dumps({'cpus': sorted(os.sched_getaffinity(0)),
+    'env': {n: os.environ.get(n) for n in names}}))
+"#;
+    let mut request = request(dir.path(), code);
+    let count = scope.len().to_string();
+    for (name, value) in [
+        ("OMP_NUM_THREADS", count.as_str()),
+        ("OPENBLAS_NUM_THREADS", count.as_str()),
+        ("MKL_NUM_THREADS", "3"),
+        (
+            cedegrid::execution_model::THREADS_AUTO_MARKER,
+            "OMP_NUM_THREADS,OPENBLAS_NUM_THREADS",
+        ),
+    ] {
+        request.env.insert(name.into(), value.into());
+    }
+    let outcome = supervision::supervise_controlled(
+        &request,
+        &request.resources,
+        &options(),
+        &store,
+        &mut RootlessBackend::new(10),
+        Path::new(env!("CARGO_BIN_EXE_cedegrid")),
+        &mut StartOn(grant.clone()),
+    )
+    .unwrap();
+    assert_eq!(outcome.exit_code, Some(0));
+    let start: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join("start")).unwrap()).unwrap();
+    assert_eq!(start["cpus"], serde_json::json!(grant));
+    assert_eq!(
+        start["env"],
+        serde_json::json!({
+            "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "3",
+            "OPENBLAS_NUM_THREADS": "1",
+            "CEDEGRID_THREADS_AUTO": null,
+        })
+    );
+}
