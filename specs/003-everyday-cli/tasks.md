@@ -221,6 +221,7 @@ Native gates and docs:
 - [ ] T053 [US6] Gate G3: a cross-cgroup contender under a second account. Creating an account is a host change that needs the user's approval. Pass criteria as T051 (SC-004).
 - [X] T054 [US6] Gate G4: descendants (fork, daemonize, setuid program, work outside the tree).
 - [ ] T055 [US6] Gates G6 and G7: measure both thread-pool launch strategies and set the default; measure GPU utilization under CPU contention with and without SCHED_IDLE before changing the GPU default.
+  - *G6 default (2026-11-30):* start-at-grant, per research R5's record: the agent's no-wait grant (`expected_start_grant` in src/agent/service.rs), the `EXEC [cpus]` go line and the gate's mask (src/supervision/unix.rs), and the `CEDEGRID_THREADS_AUTO` marker for the thread-count variables. Tests: `the_go_line_carries_the_start_cores_or_nothing`, `a_run_starts_on_the_grant_it_got_before_authorization` (tests/managed_supervision.rs, Linux) and `a_lever_run_starts_on_its_grant` (tests/run_cli.rs, Linux). G6 and start latency rerun on the test host.
 - [X] T056 [US6] Update docs/guarantees.md with the generic description:
   - Full and Tracked; Tracked is not containment;
   - the one-core limit across cgroups;
