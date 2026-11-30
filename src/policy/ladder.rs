@@ -259,10 +259,12 @@ impl<'a> Interval<'a> {
     /// `shared_cgroup_cores`. Returns the CPU the grants take from the runs' current use.
     fn plan_core_grants(&mut self, frame: &Frame) -> u64 {
         let (config, input, prev, now) = (self.config, self.input, self.prev, self.now);
+        // A prepared run with a lever gets its grant before it starts, so it starts on those
+        // cores (research R5, gate G6).
         let levers: Vec<(&Allocation, &crate::model::CoreLever)> = input
             .allocations
             .iter()
-            .filter(|a| a.phase == AllocationPhase::Running)
+            .filter(|a| matches!(a.phase, AllocationPhase::Running | AllocationPhase::Pending))
             .filter_map(|a| Some((a, core_lever(input, &a.id)?)))
             .collect();
         if levers.is_empty() {
@@ -380,12 +382,25 @@ impl<'a> Interval<'a> {
                 fair
             };
             let changed_at = prev.core_changed_at.get(id).copied().unwrap_or(0);
+            // A rise waits until the count has been wanted for the step dwell and, once the
+            // other users have gone quiet, until contention has ended: an interval that spans a
+            // user's stop and the quiet ones after it then give the cores back in one move, not
+            // one on the way down and the rest after the scale-up pace (001 SC-009, 003 SC-013).
+            let rising = before.is_some_and(|before| wanted > before);
+            let grow_since = prev.core_grow_since.get(id).copied().unwrap_or(now);
+            if rising {
+                self.next.core_grow_since.insert(id.clone(), grow_since);
+            }
+            let settling = self.next.cpu_quiet_intervals > 0 && !self.cpu_contention_ended;
             let count = match before {
                 Some(before) if !frame.measurement_known => before,
                 Some(before)
-                    if wanted > before
-                        && now.saturating_sub(changed_at)
-                            < thresholds.scale_up_interval_ms(mode, config.monitor.interval_ms) =>
+                    if rising
+                        && (settling
+                            || now.saturating_sub(grow_since) < dwell_ms
+                            || now.saturating_sub(changed_at)
+                                < thresholds
+                                    .scale_up_interval_ms(mode, config.monitor.interval_ms)) =>
                 {
                     before
                 }

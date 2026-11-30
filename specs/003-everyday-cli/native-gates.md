@@ -235,6 +235,16 @@ Fail. The bound did not matter because the run-queue scan bounded the processes 
 the threads within one: the 10,000 threads sat in one process and were all read every 500 ms.
 `44bfbe8` bounds threads within a process too; the gate runs again on that build.
 
+2026-11-30, the same host, now on its HDD (kernel 7.0.0-44), at `b316b5d`, which has `44bfbe8`:
+
+| Build | Process sampling, baseline | With 10,000 threads | Rise |
+|---|---|---|---|
+| `b316b5d` | 0.92% | 3.88% | +2.96% |
+
+The whole loop rose from 3.11% to 6.07% of a core, the same +2.96%, so the process sampling is
+all of it. The harness had summed `sample` and its `sample_*` parts, which `sample` already
+counts, and showed +5.91%; the parts are left out of the total now. Pass (SC-009).
+
 ## Thread pools and the idle class (G6, G7, T055)
 
 **G6, launch strategies (research R5).** A runtime that sizes its pool once at start, as OpenMP
@@ -381,6 +391,22 @@ grep -H Cpus_allowed_list /proc/<each own pid>/task/*/status /proc/$bystander/st
 
 The gate runs again on the builds with these fixes.
 
+2026-11-30, on the HDD, at `b316b5d`, asking 1,000 millicores, twice (the second run took the
+`/proc` path of the thread-ID gate below):
+
+- The grant began at one core (2 CPUs) while the evidence was still unknown, then took 15 to 17
+  of the 20 CPUs once it was known: the node's CPUs less the contender's two and Yield First's
+  margin, by the run's own mode.
+- The contender held its demand throughout, 1,998 to 2,018 millicores on its two CPUs, with
+  run-queue wait of 0 to 6 millicores. In 329 and 332 decisions it was never recorded as
+  satisfied. Its rate was 0.79 and 0.70 of its rate alone, the same clock effect as above.
+- The grant kept CPUs 2 and 3. The rule moves cores off a user's CPUs only while that user
+  waits, and this one hardly waited: the other account has a CPU cgroup of its own, and the
+  kernel's split by group weight gave it both CPUs. The run never had to move.
+- No affinity change reached the bystander or the contender (its mask stayed `2-3`).
+
+Pass (FR-056, SC-006).
+
 ## Thread-ID calls (T083, T085, FR-043)
 
 The pinned-contender commands above, twice on a kernel with thread pidfds (Linux 6.9 or later):
@@ -390,6 +416,21 @@ account, which forces the `/proc/<pid>/task/<tid>` fallback on that kernel.
 Pass (FR-043): within one monitor interval of each grant change, every own thread's
 `Cpus_allowed_list` is the run's granted CPUs; the bystander's mask never changes; and neither
 `cedegrid ps --json` nor the agent log reports a possibly misdirected change.
+
+### Evidence
+
+2026-11-30, the same host on its HDD, kernel 7.0.0-44, at `b316b5d`. `cedegrid ps --json`
+names each run's path: `thread_pidfd` as they are, `proc_start_time` with the switch. Each
+second, every own thread's mask was compared with the grant `ps` showed; a mask is counted as
+settling within 2 s of a grant change, which covers the monitor interval and the sampling
+second.
+
+| Path | Thread samples matching the grant | Settling | Off the grant later | Possibly misdirected | Bystander |
+|---|---|---|---|---|---|
+| `thread_pidfd` | 2,485 | 133 | 0 | 0 | unchanged |
+| `proc_start_time` | 2,506 | 112 | 0 | 0 | unchanged |
+
+Pass on both paths.
 
 ## Contended-CPU placement (T104, T105, SC-013)
 

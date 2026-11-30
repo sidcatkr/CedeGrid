@@ -394,6 +394,8 @@ pub struct PolicyEngine {
     granted_cores: BTreeMap<String, Vec<u32>>,
     /// When each run's granted core count last changed.
     core_changed_at: BTreeMap<String, u64>,
+    /// Since when each run's wanted core count has stayed above its granted one.
+    core_grow_since: BTreeMap<String, u64>,
     /// Each Tracked run's RAM readings over its last hint deadline, as time and MiB, for the
     /// lead its hint starts by (003 FR-052).
     ram_readings: BTreeMap<String, std::collections::VecDeque<(u64, u64)>>,
