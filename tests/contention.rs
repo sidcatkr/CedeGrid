@@ -8565,6 +8565,109 @@ mod core_lever {
         out
     }
 
+    /// Gate T105's shape on a host where the other user has a CPU cgroup of its own: while on,
+    /// the kernel's split by group weight gives it its two CPUs in full, so it never waits, and
+    /// own work keeps the rest; while off, it uses nothing, after an interval in which it ran for
+    /// half the time, as an interval that spans the switch reads. Every grant over `intervals`.
+    fn cross_cgroup_on_off(
+        mode: ContentionMode,
+        intervals: u64,
+        on: &dyn Fn(u64) -> bool,
+    ) -> Vec<Vec<u32>> {
+        let mut config = config();
+        config.cpu.reserve_physical_cores = 0;
+        config.contention.default_mode = mode;
+        let percent = config
+            .contention
+            .thresholds(cedegrid::contention::ResourceKind::Cpu)
+            .principal_min_percent;
+        let lever = CoreLever {
+            cores: (0..4).map(|cpu| vec![cpu]).collect(),
+        };
+        let mut engine = PolicyEngine::new();
+        let mut granted_now: Vec<u32> = vec![0, 1, 2, 3];
+        let mut out = Vec::new();
+        for i in 0..intervals {
+            let contender = on(i);
+            let spanning = !contender && i > 0 && on(i - 1);
+            let (mut busy, mut own_cpu) = (BTreeMap::new(), BTreeMap::new());
+            for cpu in 0..4u32 {
+                let theirs = if (contender || spanning) && cpu < 2 {
+                    if spanning { 500 } else { 1000 }
+                } else {
+                    0
+                };
+                let mine = if theirs == 0 && granted_now.contains(&cpu) {
+                    1000
+                } else {
+                    0
+                };
+                let noise = if i % 4 == u64::from(cpu) { 30 } else { 0 };
+                busy.insert(cpu, Some((theirs + mine + noise).min(1000)));
+                if mine > 0 {
+                    own_cpu.insert(cpu, mine);
+                }
+            }
+            let own: u64 = own_cpu.values().sum();
+            let principals = vec![
+                PrincipalUsage {
+                    uid: Some(1000),
+                    is_owner: true,
+                    cpu_millicores: own,
+                    ..PrincipalUsage::default()
+                },
+                PrincipalUsage {
+                    uid: Some(2000),
+                    cpu_millicores: match (contender, spanning) {
+                        (true, _) => 2000,
+                        (false, true) => 1000,
+                        _ => 0,
+                    },
+                    cpu_wait_millicores: Some(0),
+                    allowed_cpus: Some(vec![]),
+                    ..PrincipalUsage::default()
+                },
+            ];
+            let mut snap = snapshot(busy.values().flatten().sum());
+            snap.cpu_capacity_millicores = 4000;
+            snap.physical_cores = Some(4);
+            snap.contended_cpus = cedegrid::telemetry::contended_cpus(
+                Some(&busy),
+                Some(&own_cpu),
+                Some(&principals),
+                percent,
+            );
+            snap.principals = Some(principals);
+            let input = PolicyInput {
+                allocations: vec![allocation(
+                    "run",
+                    AllocationClass::Opportunistic,
+                    1000,
+                    Some(own),
+                )],
+                facts: BTreeMap::from([(
+                    "run".to_string(),
+                    AllocationFacts {
+                        unavailable: BTreeMap::from([(
+                            ResourceKey::Cpu,
+                            [YieldStep::LowerShare, YieldStep::Cap].into(),
+                        )]),
+                        cpu_cores: Some(lever.clone()),
+                        ..AllocationFacts::default()
+                    },
+                )]),
+                ..PolicyInput::default()
+            };
+            let decision = engine
+                .evaluate(&config, &snap, &input, i * config.monitor.interval_ms)
+                .unwrap();
+            assert!(!paused(&decision), "{i}: {:?}", decision.actions);
+            granted_now = granted(&decision);
+            out.push(granted_now.clone());
+        }
+        out
+    }
+
     /// Per switch of the contender, `half` intervals each, own work's step (the granted core
     /// count) changes at most once. Its CPUs move only with a step: the host's noise alone never
     /// moves them. While the contender is on and own work holds fewer cores, none is on `pinned`.
@@ -8638,6 +8741,32 @@ mod core_lever {
         }
         let performance = on_off_host(ContentionMode::Performance, 300_000 / interval, &on, None);
         assert!(performance.iter().all(|g| *g == vec![0, 1, 2, 3]));
+    }
+
+    /// Gate T105 on the test host (2026-11-30): beside another user with a CPU cgroup of its
+    /// own, 30 s on and 30 s off, own work's step changes at most once per switch. When the user
+    /// goes quiet, the cores come back in one move once contention has ended, not one on the
+    /// way down and the rest after the scale-up pace (SC-013, 001 SC-009). The first episode is
+    /// left out: a new user's saturation probe holds own work back one step further while it
+    /// watches the user's demand (001 FR-021).
+    #[test]
+    fn contended_cpu_placement_a_cross_cgroup_contender_changes_the_step_once_per_switch() {
+        let interval = config().monitor.interval_ms;
+        let half = (30_000 / interval) as usize;
+        let on = move |i: u64| (i / half as u64) % 2 == 1;
+        for mode in [ContentionMode::YieldFirst, ContentionMode::Neutral] {
+            let grants = cross_cgroup_on_off(mode, 300_000 / interval, &on);
+            let label = format!("{mode:?} cross-cgroup");
+            assert!(grants.iter().any(|g| g.len() < 4), "{label}: {grants:?}");
+            assert_one_change_per_switch(&grants[half..], half, &on, None, &label);
+            assert!(
+                grants[2 * half..]
+                    .chunks(half)
+                    .step_by(2)
+                    .all(|off| off.last().is_some_and(|g| g.len() == 4)),
+                "{label}: every off phase ends with every core"
+            );
+        }
     }
 
     /// FR-051's shared CPU cgroup (T046): `intervals` of one run with the four-core lever on a
