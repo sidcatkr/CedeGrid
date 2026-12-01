@@ -100,7 +100,7 @@ ordinary_slice = "auto"
 | `modes.unprotected` | `false` | whether a member may request unprotected for a run; checked by the agent in the unit, separately from `modes.allowed` |
 | `modes.plain_priority` | `false` | whether members may choose priority over plain users in `cedegrid setup`; each member's own choice is needed too |
 | `modes.plain_priority_cpu_weight` | 200 | the `CPUWeight=` (101 to 10000) the broker gives a member's account slice under priority over plain users, while the member's Performance or Aggressive work runs and every competing CedeGrid member runs at that weight or more; it ends as the unprotected raise does |
-| `modes.unprotected_cpu_weight` | 400 | the `CPUWeight=` (101 to 10000) the broker gives an unprotected member's account slice while the run is active, where the host splits CPU by account and the member's ordinary unit sits in that slice; never set over a weight the broker did not set; reset when the run ends, after 30 s without renewal, within 5 s of this key turning off or the member leaving the group, when the units stop, and when the broker stops or restarts |
+| `modes.unprotected_cpu_weight` | 400 | the `CPUWeight=` (101 to 10000) the broker gives an unprotected member's account slice while the run is active, where the host splits CPU by account and the member's ordinary unit sits in that slice; given and kept only while a job runs in that unit, which is all the broker can see of a run; never set over a weight the broker did not set, and such a weight is never reset either; reset when the run ends, after 30 s without renewal, within 5 s of this key turning off, the member leaving the group or the unit's last job ending, when the units stop, and when the broker stops or restarts |
 | `limits.tasks_per_user` | 64 | CedeGrid tasks one user may run at once |
 | `limits.tasks_max` | 4096 | `TasksMax=` on each unit |
 | `limits.open_files`, `processes`, `locked_memory_mib` | systemd defaults | `LimitNOFILE=`, `LimitNPROC=`, `LimitMEMLOCK=` when `pam_session = "none"` |
@@ -163,8 +163,13 @@ processes for the part of their memory within the member's share, down to -999 a
 wholly above the share are set to 1000 in Yield First and Neutral. When a user's memory cannot be
 read, nothing is lowered, and lowered scores return to 0 after 10 seconds.
 
-A score the broker writes is also the lowest value the user can set afterwards. Processes outside
-the two units are never scored.
+A score the broker writes is also the lowest value the user can set afterwards, so when a
+lowering ends the broker writes each process's score once more, even where the process already
+set it back itself. Processes outside the two units are never scored. Inside them, a process
+that no longer runs with the member's own user and group IDs, after `sudo`, `sg` or in a
+rootless container, is not scored either, and a lowered score it still holds is put back to 0.
+The mode in a job's cgroup name counts only where `modes.allowed` lists it; otherwise the job
+is treated as Neutral.
 
 One limit remains: when a small process outside CedeGrid causes an OOM, the kernel can still
 kill a larger process.

@@ -253,12 +253,62 @@ pub fn raised_slices(dir: &Path, weight: u64) -> Vec<u32> {
     uids
 }
 
+/// The caller's ordinary unit's cgroup where it runs in the caller's account slice, the only
+/// place a raise reaches other accounts from.
+pub fn raisable_unit(units: &[UnitStatus], uid: u32) -> Option<&str> {
+    let prefix = format!("/user.slice/{}/", account_slice(uid));
+    units
+        .iter()
+        .find(|unit| {
+            unit.kind == UnitKind::Ordinary
+                && unit.state == "active"
+                && unit.cgroup.starts_with(&prefix)
+        })
+        .map(|unit| unit.cgroup.as_str())
+}
+
+/// Whether a job runs in the unit at `unit_cgroup`: a leaf of its jobs cgroup holds a process.
+/// The broker cannot tell which run asked for a raise, so a raise is held only while the unit
+/// has work; an unreadable cgroup counts as none.
+pub fn job_runs(cgroups: &dyn super::moves::CgroupFs, unit_cgroup: &str) -> bool {
+    let jobs = format!("{unit_cgroup}/{}", super::oom::JOBS_DIR);
+    cgroups.children(&jobs).is_ok_and(|leaves| {
+        leaves.iter().any(|leaf| {
+            cgroups
+                .read(&format!("{jobs}/{leaf}"), "cgroup.procs")
+                .is_ok_and(|procs| procs.lines().any(|line| !line.trim().is_empty()))
+        })
+    })
+}
+
+/// Puts the account slice back at its default weight, where the weight it has is one the
+/// broker gives (`broker_weights`: the policy's two, and a lease's own). Any other weight is
+/// someone else's, an administrator's say, and stays: a member's withdrawal, a stop or an
+/// expiry must not clear it.
+pub fn reset_account_slice(
+    systemd: &dyn Systemd,
+    slice: &str,
+    broker_weights: &[u64],
+) -> Result<(), Refusal> {
+    match systemd.slice_weight(slice)? {
+        Some(current) if broker_weights.contains(&current) => {
+            systemd.set_slice_weight(slice, None)?;
+            if systemd.slice_weight(slice)?.is_some() {
+                return Err(failed());
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Raises, or resets, the CPU weight of the caller's account slice under unprotected (006
-/// FR-016). A raise needs the administrator's `modes.unprotected` and the caller's ordinary unit
-/// in that slice, where the host splits CPU by account; a reset needs neither. Either is read
-/// back.
+/// FR-016). A raise needs the administrator's `modes.unprotected`, the caller's ordinary unit
+/// in that slice, where the host splits CPU by account, and a job running in that unit; it is
+/// read back. A reset needs none of these, and touches only a weight the broker set.
 pub fn raise_account_slice(
     systemd: &dyn Systemd,
+    cgroups: &dyn super::moves::CgroupFs,
     caller: Caller,
     policy: &AdminPolicy,
     on: bool,
@@ -266,7 +316,15 @@ pub fn raise_account_slice(
 ) -> Result<Vec<UnitStatus>, Refusal> {
     let slice = account_slice(caller.uid);
     let units = status_units(systemd, caller);
-    let weight = if on {
+    let broker_weights = [
+        policy.unprotected_cpu_weight.value,
+        policy.plain_priority_cpu_weight.value,
+    ];
+    if !on {
+        reset_account_slice(systemd, &slice, &broker_weights)?;
+        return Ok(units.unwrap_or_default());
+    }
+    let weight = {
         let (permitted, key, weight) = match level {
             RaiseLevel::Unprotected => (
                 policy.unprotected.value,
@@ -285,25 +343,26 @@ pub fn raise_account_slice(
                 format!("policy {key} is false; ask an administrator to permit it"),
             ));
         }
-        let prefix = format!("/user.slice/{slice}/");
-        let placed = units.as_ref().is_ok_and(|units| {
-            units.iter().any(|unit| {
-                unit.kind == UnitKind::Ordinary
-                    && unit.state == "active"
-                    && unit.cgroup.starts_with(&prefix)
-            })
-        });
-        if !placed {
+        let unit = units
+            .as_ref()
+            .ok()
+            .and_then(|units| raisable_unit(units, caller.uid));
+        let Some(unit) = unit else {
             return Err(Refusal::new(
                 RefusalCode::RaiseRefused,
                 "your ordinary unit is not running in your account slice, so no raise reaches other accounts",
+            ));
+        };
+        if !job_runs(cgroups, unit) {
+            return Err(Refusal::new(
+                RefusalCode::RaiseRefused,
+                "no job runs in your ordinary unit; a raise is held only while one does",
             ));
         }
         // Either level's policy weight is a raise this broker or an earlier one set; any other
         // is someone else's, and a reset would lose it.
         if let Some(current) = systemd.slice_weight(&slice)?
-            && current != policy.unprotected_cpu_weight.value
-            && current != policy.plain_priority_cpu_weight.value
+            && !broker_weights.contains(&current)
         {
             return Err(Refusal::new(
                 RefusalCode::RaiseRefused,
@@ -312,12 +371,10 @@ pub fn raise_account_slice(
                 ),
             ));
         }
-        Some(weight)
-    } else {
-        None
+        weight
     };
-    systemd.set_slice_weight(&slice, weight)?;
-    if systemd.slice_weight(&slice)? != weight {
+    systemd.set_slice_weight(&slice, Some(weight))?;
+    if systemd.slice_weight(&slice)? != Some(weight) {
         return Err(failed());
     }
     Ok(units.unwrap_or_default())

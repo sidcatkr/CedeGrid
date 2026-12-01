@@ -462,6 +462,13 @@ it, but the feature can be tested before packaging exists.
   (decision N6: under A, processes inside cedegrid units it made, with the unit's user and group
   IDs; under B, those of them the agent also lists), each identified by a pidfd held across the
   read and the write, and MUST NOT write it for any other process. It MUST read each value back.
+  One write reaches past that set (constitution 9.4.0): a process inside such a unit whose IDs
+  no longer match and that holds a score below 0 gets 0 written, so a lowered score cannot be
+  carried out of the pass's reach through a setuid or setgid program or a user namespace. A
+  process the broker lowered also gets its score of 0 or above written once more when the
+  lowering ends, even where it already reads that value, because the write is what takes away
+  the floor the lowering left. A leaf's mode name is the user's own: a mode `modes.allowed` does
+  not list counts as Neutral.
 - **FR-024**: For each user's processes inside the cedegrid units, the broker MUST score down the
   part of the user's memory within the user's fair share, so that what is left of the kernel's
   score is the part above the share. When it does so is pending decision N1: at all times (N1 A),

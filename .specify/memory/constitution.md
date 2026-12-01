@@ -37,7 +37,11 @@ and never worse.
   IDs, and is held by a pidfd checked against its start time. Such a unit's cgroup gains a
   process only by a fork inside it or by the broker's own move of verified work, so no other
   workload's process can be there. This is the one exception to the parent-chain rule above, and
-  it reaches no process outside those units.
+  it reaches no process outside those units. A process inside such a unit that no longer runs
+  with the unit's IDs, for example after a setuid program or in a user namespace, is not scored
+  or moved; where it still holds a score below the default, which is the broker's own earlier
+  write or inherited from one, the broker MAY write that score back to the default through a
+  pidfd checked against its start time, and makes no other write to it.
 - **Calls that take only a thread ID.** A call that accepts only a thread ID, such as CPU
   affinity, MAY be made on a thread of a verified member only when all of these hold:
   - the member's pidfd shows it alive before the call;
@@ -389,4 +393,4 @@ These existing constraints apply to every feature.
 - Every pull request review checks the change against Principles I–VIII and the constraints
   above. A deviation is documented with its justification, or rejected.
 
-**Version**: 9.3.0 | **Ratified**: 2026-10-24 | **Last Amended**: 2026-11-30
+**Version**: 9.4.0 | **Ratified**: 2026-10-24 | **Last Amended**: 2026-12-01

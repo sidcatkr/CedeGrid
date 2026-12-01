@@ -214,15 +214,39 @@ fn move_frozen(
         held.push((pid, process));
     }
     let mut moved: Vec<u32> = Vec::with_capacity(held.len());
+    let put_back = |moved: &[u32]| {
+        // Put back what already moved, so the job stays whole in its unit.
+        for back in moved {
+            let _restored = fs.write(source, "cgroup.procs", &back.to_string());
+        }
+    };
     for (pid, process) in &held {
-        let landed = fs.write(target, "cgroup.procs", &pid.to_string()).is_ok()
-            && process.cgroup().is_ok_and(|cgroup| cgroup == target);
-        if !landed {
-            // Put back what already moved, so the job stays whole in its unit.
-            for back in &moved {
-                let _restored = fs.write(source, "cgroup.procs", &back.to_string());
-            }
-            return Err(refused(format!("process {pid} could not be moved")));
+        // `cgroup.procs` takes a PID, not the handle, so the handle is read again right before
+        // the write: a process killed and reaped since the first check fails here, before its
+        // PID can name another process in the write.
+        let still_own = process.cgroup().is_ok_and(|cgroup| cgroup == source)
+            && process
+                .ids()
+                .is_ok_and(|ids| ids.all_are(caller.uid, caller.primary_gid));
+        if !still_own {
+            put_back(&moved);
+            return Err(refused(format!(
+                "process {pid} left the job's cgroup or changed its IDs during the move"
+            )));
+        }
+        let written = fs.write(target, "cgroup.procs", &pid.to_string()).is_ok();
+        if !process.cgroup().is_ok_and(|cgroup| cgroup == target) {
+            put_back(&moved);
+            // The held process is not in the destination. If the write went through, the PID
+            // may have named another process by then, which the broker cannot tell apart or
+            // put back; the journal line is for the administrator.
+            return Err(refused(if written {
+                format!(
+                    "process {pid} ended during the move; check which process holds PID {pid} in {target}"
+                )
+            } else {
+                format!("process {pid} could not be moved")
+            }));
         }
         moved.push(*pid);
     }

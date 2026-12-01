@@ -27,7 +27,10 @@ of the coordinator's v1 wire and is not exposed to the SDKs.
 - `mode`: `start` and `move` only; one of 001's mode names, and allowed by the policy.
 - `job`: `move` only; at most 128 bytes of `[A-Za-z0-9_-]`; resolved only inside the caller's
   own units.
-- `on`: `raise` only, required: raise or end the raise of the caller's account slice weight.
+- `on`: `raise` only, required: raise or end the raise of the caller's account slice weight. A
+  raise is given, and kept at the 5 s check, only while a job runs in the caller's ordinary
+  unit: a leaf of its jobs cgroup holds a process. Ending one resets the slice only where its
+  weight is one the broker set; any other weight stays.
 - `level`: `raise` only, `plain` (priority over plain users, `modes.plain_priority` and its
   weight) or `unprotected` (`modes.unprotected` and its weight); absent means `unprotected`. One
   lease per caller, 30 s, at the level last asked.
@@ -58,7 +61,7 @@ Each `message` is one sentence that says what to do.
 | `rate_limited` | the caller's request rate is over its bound |
 | `unit_not_ours` | a unit with the caller's name exists without the broker's marker |
 | `job_not_found`, `move_refused` | a move whose job is not in the caller's source unit, or whose members fail a check |
-| `raise_refused` | the level's policy key is false, the caller's ordinary unit is not in its account slice, or the slice has a weight the broker did not set |
+| `raise_refused` | the level's policy key is false, the caller's ordinary unit is not in its account slice, no job runs in that unit, or the slice has a weight the broker did not set |
 | `systemd_timeout`, `systemd_failed` | the systemd call did not finish or failed |
 
 ## Journal

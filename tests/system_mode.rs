@@ -315,6 +315,16 @@ fn job_names_are_bounded() {
         refused(r#"{"protocol":1,"kind":"move","job":"j"}"#),
         RefusalCode::Malformed
     );
+    // A move takes a job and a mode and no field of another kind.
+    for extra in [r#""on":true"#, r#""level":"plain""#] {
+        assert_eq!(
+            refused(&format!(
+                r#"{{"protocol":1,"kind":"move","job":"j","mode":"neutral",{extra}}}"#
+            )),
+            RefusalCode::UnknownField,
+            "{extra}"
+        );
+    }
 }
 
 #[test]
@@ -661,6 +671,25 @@ mod policy_files {
             ..SystemAccounts::default()
         };
         assert!(linked.refresh(&through_link, me()).is_err());
+        // A directory above the file that others can write is refused too: they could put
+        // another file in its place.
+        let open_dir = dir.0.join("open");
+        std::fs::create_dir(&open_dir).unwrap();
+        let inside = open_dir.join("subuid");
+        std::fs::write(&inside, "1234:100000:65536\n").unwrap();
+        std::fs::set_permissions(&inside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let below_open = SystemAccounts {
+            subordinate_uid_file: inside,
+            ..SystemAccounts::default()
+        };
+        let mut below = admin_policy::SubordinateFile::default();
+        std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        below.refresh(&below_open, me()).unwrap();
+        assert_eq!(below.owner(100_998), 1234);
+        std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(below.refresh(&below_open, me()).is_err());
+        assert_eq!(below.owner(100_998), 100_998);
+        std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         // Turned off: nothing is read or mapped.
         let off = SystemAccounts {
             subordinate_uid_file: PathBuf::new(),
@@ -1766,9 +1795,55 @@ mod broker_service {
                 .insert(format!("{cgroup}/{file}"), value.to_owned());
             Ok(())
         }
-        fn children(&self, _: &str) -> anyhow::Result<Vec<String>> {
-            Ok(Vec::new())
+        fn children(&self, cgroup: &str) -> anyhow::Result<Vec<String>> {
+            let prefix = format!("{cgroup}/");
+            let mut names: Vec<String> = self
+                .files
+                .lock()
+                .unwrap()
+                .keys()
+                .filter_map(|key| key.strip_prefix(&prefix))
+                .filter_map(|rest| rest.split_once('/').map(|(dir, _)| dir.to_owned()))
+                .collect();
+            names.sort();
+            names.dedup();
+            Ok(names)
         }
+    }
+
+    /// Cgroup files a test changes while a broker state holds them.
+    struct SharedCgroups(Arc<MemCgroups>);
+
+    impl cedegrid::broker::moves::CgroupFs for SharedCgroups {
+        fn read(&self, cgroup: &str, file: &str) -> anyhow::Result<String> {
+            self.0.read(cgroup, file)
+        }
+        fn write(&self, cgroup: &str, file: &str, value: &str) -> anyhow::Result<()> {
+            self.0.write(cgroup, file, value)
+        }
+        fn children(&self, cgroup: &str) -> anyhow::Result<Vec<String>> {
+            self.0.children(cgroup)
+        }
+    }
+
+    /// The `cgroup.procs` of one job leaf in the ordinary unit of `uid`, in its account slice.
+    fn job_procs(uid: u32) -> String {
+        format!(
+            "/user.slice/user-{uid}.slice/cedegrid-u{uid}.service/jobs/cedegrid-performance-a/cgroup.procs"
+        )
+    }
+
+    /// Cgroups in which each of `uids` has one job running in its ordinary unit.
+    fn running_jobs(uids: &[u32]) -> Arc<MemCgroups> {
+        let cgroups = Arc::new(MemCgroups::default());
+        for uid in uids {
+            cgroups
+                .files
+                .lock()
+                .unwrap()
+                .insert(job_procs(*uid), "4242\n".into());
+        }
+        cgroups
     }
 
     struct NoProcesses;
@@ -2026,6 +2101,12 @@ mod broker_service {
         // Permitted and in the account slice: that slice, and only it, at the policy's weight.
         let mut granted = state(FakeSystemd::default(), &[1234, 1235], Some(permitted));
         granted.systemd = Box::new(Shared(Arc::clone(&systemd)));
+        // No job runs in the unit yet: a raise is held only while one does.
+        let handled = handle(&granted, peer(1234), &raise(true));
+        assert_eq!(handled.reply.code, Some(RefusalCode::RaiseRefused));
+        assert!(systemd.weights.lock().unwrap().is_empty());
+        let jobs = running_jobs(&[1234]);
+        granted.cgroups = Box::new(SharedCgroups(Arc::clone(&jobs)));
         let handled = handle(&granted, peer(1234), &raise(true));
         assert!(handled.reply.ok, "{:?}", handled.reply);
         assert_eq!(
@@ -2046,6 +2127,25 @@ mod broker_service {
                 .ok
         );
         assert!(systemd.weights.lock().unwrap().is_empty());
+        // A weight the broker did not set is someone else's: a withdrawal leaves it alone.
+        systemd
+            .weights
+            .lock()
+            .unwrap()
+            .insert("user-1234.slice".into(), 20);
+        assert!(handle(&granted, peer(1234), &raise(false)).reply.ok);
+        assert_eq!(systemd.weights.lock().unwrap()["user-1234.slice"], 20);
+        systemd.weights.lock().unwrap().clear();
+        // The raise ends at the next check once the unit's last job is gone.
+        assert!(handle(&granted, peer(1234), &raise(true)).reply.ok);
+        jobs.files.lock().unwrap().clear();
+        expire_raises(&granted, now);
+        assert!(systemd.weights.lock().unwrap().is_empty());
+        assert!(granted.raises.lock().unwrap().is_empty());
+        jobs.files
+            .lock()
+            .unwrap()
+            .insert(job_procs(1234), "4242\n".into());
         // Stopping the units resets it too.
         assert!(handle(&granted, peer(1234), &raise(true)).reply.ok);
         assert!(
@@ -2081,6 +2181,7 @@ mod broker_service {
         }
         let mut granted = state(FakeSystemd::default(), &[1234], Some(permitted));
         granted.systemd = Box::new(Shared(Arc::clone(&systemd)));
+        granted.cgroups = Box::new(SharedCgroups(running_jobs(&[1234])));
         let raise = line(r#"{"protocol":1,"kind":"raise","on":true}"#);
         systemd
             .weights
@@ -2130,6 +2231,7 @@ mod broker_service {
         let policy = Arc::new(Mutex::new(String::new()));
         let mut broker = state(FakeSystemd::default(), &[1234], None);
         broker.systemd = Box::new(Shared(Arc::clone(&systemd)));
+        broker.cgroups = Box::new(SharedCgroups(running_jobs(&[1234])));
         let text = Arc::clone(&policy);
         broker.load_policy = Box::new(move || AdminPolicy::parse(&text.lock().unwrap(), 1000));
         let raise = |level: RaiseLevel| {
@@ -2209,6 +2311,7 @@ mod broker_service {
         }
         let mut broker = state(FakeSystemd::default(), &[], None);
         broker.systemd = Box::new(Shared(Arc::clone(&systemd)));
+        broker.cgroups = Box::new(SharedCgroups(running_jobs(&[1234, 1235])));
         broker.accounts = Box::new(Members(Arc::clone(&members)));
         let key = Arc::clone(&permitted);
         broker.load_policy = Box::new(move || {
@@ -2301,8 +2404,13 @@ mod broker_service {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A broker whose policy no longer permits unprotected, at the weight the raise was given.
     fn denied_after(systemd: &Arc<FakeSystemd>) -> BrokerState {
-        let mut denied = state(FakeSystemd::default(), &[1234], None);
+        let mut denied = state(
+            FakeSystemd::default(),
+            &[1234],
+            Some("[modes]\nunprotected_cpu_weight = 500\n"),
+        );
         denied.systemd = Box::new(Shared(Arc::clone(systemd)));
         denied
     }
@@ -2787,16 +2895,35 @@ mod oom_pass {
 
     #[test]
     fn task_modes_come_from_the_unit_and_leaf_names() {
+        let all = ModeName::ALL;
         assert_eq!(
-            task_mode(UnitKind::Idle, Some("cedegrid-performance-1")),
+            task_mode(UnitKind::Idle, Some("cedegrid-performance-1"), &all),
             ModeName::YieldFirst
         );
         assert_eq!(
-            task_mode(UnitKind::Ordinary, Some("cedegrid-performance-0a1b")),
+            task_mode(UnitKind::Ordinary, Some("cedegrid-performance-0a1b"), &all),
             ModeName::Performance
         );
         assert_eq!(
-            task_mode(UnitKind::Ordinary, Some("cedegrid-yield_first-0a1b")),
+            task_mode(UnitKind::Ordinary, Some("cedegrid-yield_first-0a1b"), &all),
+            ModeName::YieldFirst
+        );
+        // The leaf's name is the user's own: a mode the policy does not allow counts as Neutral,
+        // so naming a leaf Performance or Aggressive escapes no over-share mark.
+        let allowed = [ModeName::YieldFirst, ModeName::Neutral];
+        for leaf in ["cedegrid-performance-0a1b", "cedegrid-aggressive-0a1b"] {
+            assert_eq!(
+                task_mode(UnitKind::Ordinary, Some(leaf), &allowed),
+                ModeName::Neutral,
+                "{leaf}"
+            );
+        }
+        assert_eq!(
+            task_mode(
+                UnitKind::Ordinary,
+                Some("cedegrid-yield_first-0a1b"),
+                &allowed
+            ),
             ModeName::YieldFirst
         );
         for leaf in [
@@ -2806,7 +2933,7 @@ mod oom_pass {
             None,
         ] {
             assert_eq!(
-                task_mode(UnitKind::Ordinary, leaf),
+                task_mode(UnitKind::Ordinary, leaf, &all),
                 ModeName::Neutral,
                 "{leaf:?}"
             );
@@ -2829,11 +2956,14 @@ mod oom_pass {
 
     #[test]
     fn tasks_are_grouped_by_leaf_and_start_at_their_oldest_process() {
-        let tasks = group_tasks(&[
-            unit_process(UnitKind::Ordinary, "cedegrid-neutral-a", 1, 50, 10),
-            unit_process(UnitKind::Ordinary, "cedegrid-neutral-a", 2, 40, 10),
-            unit_process(UnitKind::Idle, "cedegrid-neutral-a", 3, 10, 10),
-        ]);
+        let tasks = group_tasks(
+            &[
+                unit_process(UnitKind::Ordinary, "cedegrid-neutral-a", 1, 50, 10),
+                unit_process(UnitKind::Ordinary, "cedegrid-neutral-a", 2, 40, 10),
+                unit_process(UnitKind::Idle, "cedegrid-neutral-a", 3, 10, 10),
+            ],
+            &ModeName::ALL,
+        );
         assert_eq!(tasks.len(), 2);
         let ordinary = tasks.iter().find(|task| task.processes.len() == 2).unwrap();
         assert_eq!(ordinary.started, 40);
@@ -2854,6 +2984,7 @@ mod oom_pass {
             shares: &shares,
             lowering: Lowering::WhileAnotherOverShare,
             marking: OverShareMarking::YieldFirstAndNeutral,
+            allowed_modes: &ModeName::ALL,
         };
         let processes = [unit_process(
             UnitKind::Ordinary,
@@ -2887,6 +3018,7 @@ mod oom_pass {
             shares: &shares,
             lowering: Lowering::WhileAnotherOverShare,
             marking: OverShareMarking::YieldFirstAndNeutral,
+            allowed_modes: &ModeName::ALL,
         };
         let processes = [
             unit_process(UnitKind::Ordinary, "cedegrid-neutral-a", 1, 10, 500),
@@ -2901,6 +3033,19 @@ mod oom_pass {
         // User 1001 is not over its share, so nothing of 1000's is lowered under N1 B; the
         // Neutral task past the share is marked and the Performance one is not.
         assert_eq!(writes, vec![(2, 1000)]);
+        // Where the policy does not allow Performance, the leaf's name gains nothing: that task
+        // is past the share too, and is marked as Neutral work is.
+        let allowed = [ModeName::YieldFirst, ModeName::Neutral];
+        let view = PassView {
+            allowed_modes: &allowed,
+            ..view
+        };
+        let mut writes: Vec<(u32, i32)> = user_writes(&view, 1000, &processes, None)
+            .into_iter()
+            .map(|write| (write.key.pid, write.value))
+            .collect();
+        writes.sort();
+        assert_eq!(writes, vec![(2, 1000), (3, 1000)]);
     }
 }
 
@@ -3221,6 +3366,126 @@ mod oom_loop {
         assert!(run(&mut oom, start + PRINCIPAL_JOIN * 2).is_empty());
     }
 
+    /// A lowered score never leaves the pass's reach. A process the pass lowered that then takes
+    /// other IDs (a setuid or setgid program, or a user namespace) is put back to 0 and never
+    /// scored; and a process that raised itself to 0 before the lowering ended still gets one
+    /// write of 0, which takes away the floor the lowering left it.
+    #[test]
+    fn a_lowered_score_does_not_outlive_the_passs_reach() {
+        struct Counting {
+            inner: Held,
+            writes: std::sync::Arc<Mutex<Vec<i32>>>,
+            ids: std::sync::Arc<Mutex<(u32, u32)>>,
+        }
+        impl HeldProcess for Counting {
+            fn start_time(&self) -> u64 {
+                self.inner.start_time()
+            }
+            fn cgroup(&self) -> anyhow::Result<String> {
+                self.inner.cgroup()
+            }
+            fn ids(&self) -> anyhow::Result<ProcessIds> {
+                let (uid, gid) = *self.ids.lock().unwrap();
+                Ok(ProcessIds {
+                    uids: [uid; 4],
+                    gids: [gid; 4],
+                })
+            }
+            fn oom_score_adj(&self) -> anyhow::Result<i32> {
+                self.inner.oom_score_adj()
+            }
+            fn set_oom_score_adj(&self, value: i32) -> anyhow::Result<()> {
+                self.writes.lock().unwrap().push(value);
+                self.inner.set_oom_score_adj(value)
+            }
+        }
+        struct Access {
+            process: std::sync::Arc<FakeProcess>,
+            writes: std::sync::Arc<Mutex<Vec<i32>>>,
+            ids: std::sync::Arc<Mutex<(u32, u32)>>,
+        }
+        impl ProcessAccess for Access {
+            fn open(&self, pid: u32, _: Option<u64>) -> anyhow::Result<Box<dyn HeldProcess>> {
+                anyhow::ensure!(pid == 1, "gone");
+                Ok(Box::new(Counting {
+                    inner: Held(std::sync::Arc::clone(&self.process)),
+                    writes: std::sync::Arc::clone(&self.writes),
+                    ids: std::sync::Arc::clone(&self.ids),
+                }))
+            }
+        }
+        let units = [ScoredUnit {
+            unit: FoundUnit {
+                kind: UnitKind::Ordinary,
+                uid: 1000,
+                cgroup: UNIT.into(),
+                id: 0,
+            },
+            gid: 1100,
+        }];
+        // User 1001 over its share lowers user 1000's in-share process; at 400 it no longer is.
+        let host = |other: u64| HostReadings {
+            total_pages: 2000,
+            capacity_pages: 1000,
+            processes: BTreeMap::from([scan(1, 10, 1000, 300), scan(9, 90, 1001, other)]),
+        };
+        let pass = |oom: &mut OomLoop, access: &Access, host: &HostReadings, now| {
+            oom.pass(
+                now,
+                host,
+                &units,
+                &|_: &ScoredUnit| vec![1],
+                access,
+                &users,
+                &|uid| uid,
+                1,
+                Lowering::WhileAnotherOverShare,
+                OverShareMarking::YieldFirstAndNeutral,
+            )
+            .iter()
+            .map(|write| (write.key.pid, write.old, write.new))
+            .collect::<Vec<_>>()
+        };
+        let lowered = || {
+            let access = Access {
+                process: fake(1, 10, &format!("{UNIT}/cedegrid-neutral-a"), 1000).1,
+                writes: Default::default(),
+                ids: std::sync::Arc::new(Mutex::new((1000, 1100))),
+            };
+            let mut oom = OomLoop::default();
+            let start = Instant::now();
+            pass(&mut oom, &access, &host(900), start);
+            assert_eq!(
+                pass(&mut oom, &access, &host(900), start + PRINCIPAL_JOIN),
+                vec![(1, 0, -150)]
+            );
+            (access, oom, start + PRINCIPAL_JOIN)
+        };
+
+        // Other IDs while lowered: back to 0 at the next pass, and not scored again.
+        let (access, mut oom, at) = lowered();
+        *access.ids.lock().unwrap() = (1000, 4242);
+        assert_eq!(
+            pass(&mut oom, &access, &host(900), at + PRINCIPAL_JOIN),
+            vec![(1, -150, 0)]
+        );
+        assert!(pass(&mut oom, &access, &host(900), at + PRINCIPAL_JOIN * 2).is_empty());
+        assert_eq!(*access.process.score.lock().unwrap(), 0);
+
+        // The process raises itself to 0 while lowered, then the lowering ends: its score
+        // already reads the target, and the pass still writes 0 once, then no more.
+        let (access, mut oom, at) = lowered();
+        *access.process.score.lock().unwrap() = 0;
+        access.writes.lock().unwrap().clear();
+        assert_eq!(
+            pass(&mut oom, &access, &host(400), at + PRINCIPAL_JOIN),
+            vec![(1, 0, 0)]
+        );
+        assert_eq!(*access.writes.lock().unwrap(), vec![0]);
+        assert!(pass(&mut oom, &access, &host(400), at + PRINCIPAL_JOIN * 2).is_empty());
+        assert!(oom.quiet());
+    }
+
     /// 001 FR-059: a rootless container's process under a subordinate user ID counts toward the
     /// range's owner, one person with one share, and is never written.
     #[test]
@@ -3398,6 +3663,9 @@ mod job_moves {
         procs: BTreeMap<u32, Proc>,
         never_freezes: bool,
         refuse_pid: Option<u32>,
+        /// After the first process is moved, this process takes this user ID, as one would that
+        /// was replaced between the broker's first check and its write.
+        changes_after_first_move: Option<(u32, u32)>,
     }
 
     #[derive(Clone, Default)]
@@ -3470,6 +3738,9 @@ mod job_moves {
                         .retain(|p| *p != pid);
                     world.nodes.get_mut(cgroup).unwrap().procs.push(pid);
                     world.procs.get_mut(&pid).unwrap().cgroup = cgroup.to_owned();
+                    if let Some((changed, uid)) = world.changes_after_first_move.take() {
+                        world.procs.get_mut(&changed).unwrap().uid = uid;
+                    }
                 }
                 _ => anyhow::bail!("no such file"),
             }
@@ -3641,6 +3912,29 @@ mod job_moves {
         assert!(!fake.frozen(&source));
     }
 
+    /// Each process is checked again through its handle right before its own write: one that is
+    /// no longer the caller's own by then is not written, and what moved is put back.
+    #[test]
+    fn a_process_that_changes_before_its_write_is_not_moved() {
+        let fake = world();
+        fake.0.lock().unwrap().changes_after_first_move = Some((12, 1001));
+        let source = format!("{ORDINARY}/jobs/cedegrid-neutral-j1");
+        let target = format!("{IDLE}/jobs/cedegrid-yield_first-j1");
+        let refusal =
+            move_job(&fake, &fake, CALLER, &units(), &job(), ModeName::YieldFirst).unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::MoveRefused);
+        assert!(
+            refusal.message.contains("process 12"),
+            "{}",
+            refusal.message
+        );
+        let mut back = fake.procs(&source);
+        back.sort_unstable();
+        assert_eq!(back, vec![11, 12]);
+        assert!(fake.procs(&target).is_empty());
+        assert!(!fake.frozen(&source));
+    }
+
     #[test]
     fn a_job_with_child_cgroups_or_that_never_freezes_is_refused() {
         let fake = world();
@@ -3681,6 +3975,26 @@ mod container {
 
     fn stderr(output: &Output) -> String {
         String::from_utf8_lossy(&output.stderr).into_owned()
+    }
+
+    /// Puts one process in a job leaf of the ordinary unit of `uid`, as the broker sees a running
+    /// job: a raise is given only while there is one. The unit's stop ends the process.
+    fn job_in_unit(uid: u32) -> std::process::Child {
+        let cgroup = show(&ordinary(uid), "ControlGroup")["ControlGroup"].clone();
+        let jobs = format!("/sys/fs/cgroup{cgroup}/jobs");
+        assert!(
+            wait_until(Duration::from_secs(10), || std::path::Path::new(&jobs)
+                .is_dir()),
+            "{jobs}"
+        );
+        let leaf = format!("{jobs}/cedegrid-performance-raise");
+        std::fs::create_dir_all(&leaf).unwrap();
+        let child = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        std::fs::write(format!("{leaf}/cgroup.procs"), child.id().to_string()).unwrap();
+        child
     }
 
     fn ordinary(uid: u32) -> String {
@@ -4240,8 +4554,23 @@ c.submit('{job}', 'pool', [t])
             assert_eq!(start(), slice);
             assert_eq!(raise(true), "raise_refused");
             assert_eq!(weight(), unset);
-            // Permitted: the account slice, and no other, at the default weight, read back.
+            // Permitted, but no job runs in the unit: a raise is held only while one does.
             policy(true);
+            assert_eq!(raise(true), "raise_refused");
+            assert_eq!(weight(), unset);
+            // Permitted: the account slice, and no other, at the default weight, read back.
+            let mut job = job_in_unit(MEMBER_UID);
+            assert_eq!(raise(true), "ok");
+            assert_eq!(weight(), "400");
+            // The unit's last job ending ends it at the broker's next check, within 5 s.
+            job.kill().unwrap();
+            job.wait().unwrap();
+            assert!(
+                wait_until(Duration::from_secs(8), || weight() == unset),
+                "{}",
+                weight()
+            );
+            let _job = job_in_unit(MEMBER_UID);
             assert_eq!(raise(true), "ok");
             assert_eq!(weight(), "400");
             assert_eq!(
@@ -4265,6 +4594,7 @@ c.submit('{job}', 'pool', [t])
             assert_eq!(weight(), unset);
             // So does the broker's stop, through its unit's stop hook.
             assert_eq!(start(), slice);
+            let _job = job_in_unit(MEMBER_UID);
             assert_eq!(raise(true), "ok");
             ok("systemctl", &["stop", "cedegrid-broker.service"]);
             assert!(
@@ -4292,6 +4622,9 @@ c.submit('{job}', 'pool', [t])
                 &["set-property", "--runtime", "--", &slice, "CPUWeight=250"],
             );
             assert_eq!(raise(true), "raise_refused");
+            assert_eq!(weight(), "250");
+            // Nor does a member's withdrawal reset it.
+            assert_eq!(raise(false), "ok");
             assert_eq!(weight(), "250");
             ok("systemctl", &["stop", "cedegrid-broker.service"]);
             assert_eq!(weight(), "250");
@@ -4389,6 +4722,7 @@ c.submit('{job}', 'pool', [t])
             assert_eq!(weight(), unset);
             // Permitted: the account slice, and no other, at the plain weight, read back.
             policy(true);
+            let _job = job_in_unit(MEMBER_UID);
             assert_eq!(raise(true, "plain"), "ok");
             assert_eq!(weight(), "300");
             assert_eq!(

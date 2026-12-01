@@ -88,29 +88,31 @@ pub struct BrokerState {
     pub rate: Mutex<RateLimiter>,
     /// One lock per caller, so a caller's requests run one at a time.
     pub callers: Mutex<HashMap<u32, Arc<Mutex<()>>>>,
-    /// When each raised account slice's lease ends, by caller (006 FR-018).
-    pub raises: Mutex<HashMap<u32, (Instant, RaiseLevel)>>,
+    /// When each raised account slice's lease ends, its level and the weight it set, by caller
+    /// (006 FR-018).
+    pub raises: Mutex<HashMap<u32, (Instant, RaiseLevel, u64)>>,
 }
 
 /// How long a raise lasts without the caller renewing it (006 FR-018).
 pub const RAISE_LEASE: Duration = Duration::from_secs(30);
 
 /// Resets every account slice whose raise lease ended before `now`, and every one at once while
-/// the policy does not permit unprotected or its caller is no longer a member (006 FR-018).
+/// the policy does not permit its level, its caller is no longer a member, or no job runs in
+/// the caller's ordinary unit (006 FR-018).
 pub fn expire_raises(state: &BrokerState, now: Instant) {
-    let leases: Vec<(u32, Instant, RaiseLevel)> = state
+    let leases: Vec<(u32, Instant, RaiseLevel, u64)> = state
         .raises
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
-        .map(|(uid, (until, level))| (*uid, *until, *level))
+        .map(|(uid, (until, level, weight))| (*uid, *until, *level, *weight))
         .collect();
     if leases.is_empty() {
         return;
     }
     // An unreadable policy or group database ends the raise: it fails closed.
     let policy = (state.load_policy)().ok();
-    for (uid, until, level) in leases {
+    for (uid, until, level, set) in leases {
         let permitted = policy.as_ref().is_some_and(|policy| match level {
             RaiseLevel::Unprotected => policy.unprotected.value,
             RaiseLevel::Plain => policy.plain_priority.value,
@@ -121,11 +123,21 @@ pub fn expire_raises(state: &BrokerState, now: Instant) {
             "not a member"
         } else if until <= now {
             "lease expired"
+        } else if !raise_has_work(state, uid) {
+            "no job runs in its unit"
         } else {
             continue;
         };
         let slice = super::systemd::account_slice(uid);
-        match state.systemd.set_slice_weight(&slice, None) {
+        // The weight this lease set, and the policy's two where it can be read.
+        let mut weights = vec![set];
+        if let Some(policy) = &policy {
+            weights.extend([
+                policy.unprotected_cpu_weight.value,
+                policy.plain_priority_cpu_weight.value,
+            ]);
+        }
+        match super::systemd::reset_account_slice(state.systemd.as_ref(), &slice, &weights) {
             Ok(()) => {
                 state
                     .raises
@@ -140,6 +152,19 @@ pub fn expire_raises(state: &BrokerState, now: Instant) {
             )),
         }
     }
+}
+
+/// Whether a job runs in the ordinary unit of `uid`, where that unit is in its account slice.
+/// A unit that cannot be read has none.
+fn raise_has_work(state: &BrokerState, uid: u32) -> bool {
+    let Ok(primary_gid) = state.accounts.primary_gid(uid) else {
+        return false;
+    };
+    let caller = super::units::Caller { uid, primary_gid };
+    status_units(state.systemd.as_ref(), caller).is_ok_and(|units| {
+        super::systemd::raisable_unit(&units, uid)
+            .is_some_and(|unit| super::systemd::job_runs(state.cgroups.as_ref(), unit))
+    })
 }
 
 /// Resets the account slices a stopped broker left raised: those `raised_slices` finds in `dir`
@@ -337,31 +362,62 @@ pub fn handle(state: &BrokerState, peer: PeerCredentials, frame: &[u8]) -> Handl
         }
         Request::Stop => stop_units(systemd, caller).and_then(|units| {
             // A stopped unit's raise ends with it (006 FR-018).
-            if state
+            let lease = state
                 .raises
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&caller.uid)
-                .is_some()
-            {
-                super::systemd::raise_account_slice(
+                .remove(&caller.uid);
+            if let Some((_, _, set)) = lease {
+                super::systemd::reset_account_slice(
                     systemd,
-                    caller,
-                    &policy,
-                    false,
-                    RaiseLevel::Unprotected,
+                    &super::systemd::account_slice(caller.uid),
+                    &[
+                        set,
+                        policy.unprotected_cpu_weight.value,
+                        policy.plain_priority_cpu_weight.value,
+                    ],
                 )?;
             }
             Ok(units)
         }),
         Request::Raise { on, level } => {
-            super::systemd::raise_account_slice(systemd, caller, &policy, on, level).inspect(|_| {
+            super::systemd::raise_account_slice(
+                systemd,
+                state.cgroups.as_ref(),
+                caller,
+                &policy,
+                on,
+                level,
+            )
+            .and_then(|units| {
+                // A withdrawal also resets the weight this caller's lease set, where the
+                // policy's weight changed since.
+                let set = state
+                    .raises
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&caller.uid)
+                    .map(|(_, _, set)| *set);
+                if let (false, Some(set)) = (on, set) {
+                    super::systemd::reset_account_slice(
+                        systemd,
+                        &super::systemd::account_slice(caller.uid),
+                        &[set],
+                    )?;
+                }
+                Ok(units)
+            })
+            .inspect(|_| {
                 let mut raises = state
                     .raises
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if on {
-                    raises.insert(caller.uid, (Instant::now() + RAISE_LEASE, level));
+                    let weight = match level {
+                        RaiseLevel::Unprotected => policy.unprotected_cpu_weight.value,
+                        RaiseLevel::Plain => policy.plain_priority_cpu_weight.value,
+                    };
+                    raises.insert(caller.uid, (Instant::now() + RAISE_LEASE, level, weight));
                 } else {
                     raises.remove(&caller.uid);
                 }
@@ -376,7 +432,15 @@ pub fn handle(state: &BrokerState, peer: PeerCredentials, frame: &[u8]) -> Handl
                 &units,
                 &job,
                 mode,
-            )?;
+            )
+            .inspect_err(|refusal| {
+                journal(&format!(
+                    "move refused: uid={} job={} {}",
+                    caller.uid,
+                    job.as_str(),
+                    refusal.message
+                ));
+            })?;
             journal(&format!(
                 "move uid={} job={} from={} to={} pids={}",
                 caller.uid,
@@ -746,6 +810,7 @@ fn oom_loop() {
                         )),
                     }
                 }
+                oom.allow_modes(&policy.allowed_modes.value);
                 let writes = oom.pass(
                     Instant::now(),
                     &host,

@@ -632,6 +632,21 @@ fn read_subordinate_file(
         path.display()
     );
     check_owner_and_mode(path, meta.uid(), meta.mode(), owner)?;
+    // The policy names this path, so every directory above it is checked too: one another user
+    // could write would let that user put a file of their own choice here between two reads.
+    for directory in path.ancestors().skip(1) {
+        if directory.as_os_str().is_empty() {
+            continue;
+        }
+        let meta = std::fs::metadata(directory)
+            .with_context(|| format!("{} could not be read", directory.display()))?;
+        ensure!(
+            (meta.uid() == owner || meta.uid() == 0) && meta.mode() & 0o022 == 0,
+            "{} must be owned by user ID {owner} or root and not writable by group or others, as every directory above {} must",
+            directory.display(),
+            path.display()
+        );
+    }
     let stamp = file_stamp(&meta);
     if seen == Some(stamp) {
         return Ok(Subordinate::Unchanged);

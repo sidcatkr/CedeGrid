@@ -310,6 +310,7 @@ pub fn parse_frame(frame: &[u8]) -> Result<Request, Refusal> {
             Ok(Request::Status)
         }
         "move" => {
+            only_fields(&fields, &["protocol", "kind", "job", "mode"])?;
             let job = match fields.get("job") {
                 Some(Value::String(job)) => JobId::parse(job).ok_or_else(|| {
                     Refusal::new(

@@ -191,13 +191,15 @@ pub const JOBS_DIR: &str = "jobs";
 
 /// A task's mode. The idle unit holds Yield First work only. In the ordinary unit the agent names
 /// each task's leaf `cedegrid-<mode>-<id>`; a leaf without a readable mode counts as Neutral, so
-/// it is marked when over its share and the cost stays with own work.
-pub fn task_mode(kind: UnitKind, leaf: Option<&str>) -> ModeName {
+/// it is marked when over its share and the cost stays with own work. The name is the user's
+/// own, so a mode the administrator policy does not allow (`allowed`) counts as Neutral too.
+pub fn task_mode(kind: UnitKind, leaf: Option<&str>, allowed: &[ModeName]) -> ModeName {
     if kind == UnitKind::Idle {
         return ModeName::YieldFirst;
     }
     leaf.and_then(parse_leaf)
         .map(|(mode, _)| mode)
+        .filter(|mode| allowed.contains(mode))
         .unwrap_or(ModeName::Neutral)
 }
 
@@ -211,7 +213,8 @@ pub fn parse_leaf(leaf: &str) -> Option<(ModeName, &str)> {
 }
 
 /// Groups one user's unit processes into tasks, one per leaf, each started at its oldest process.
-pub fn group_tasks(processes: &[UnitProcess]) -> Vec<ScoredTask> {
+/// `allowed` are the modes the administrator policy allows.
+pub fn group_tasks(processes: &[UnitProcess], allowed: &[ModeName]) -> Vec<ScoredTask> {
     let mut tasks: BTreeMap<(UnitKind, Option<String>), Vec<&UnitProcess>> = BTreeMap::new();
     for process in processes {
         tasks
@@ -227,7 +230,7 @@ pub fn group_tasks(processes: &[UnitProcess]) -> Vec<ScoredTask> {
                 .map(|process| process.key.start_time)
                 .min()
                 .unwrap_or(0),
-            mode: task_mode(kind, leaf.as_deref()),
+            mode: task_mode(kind, leaf.as_deref(), allowed),
             processes: members
                 .iter()
                 .map(|process| ScoredProcess {
@@ -249,6 +252,8 @@ pub struct PassView<'a> {
     pub shares: &'a BTreeMap<u32, u64>,
     pub lowering: Lowering,
     pub marking: OverShareMarking,
+    /// The modes the administrator policy allows; a leaf naming another counts as Neutral.
+    pub allowed_modes: &'a [ModeName],
 }
 
 /// The writes for one user's unit processes.
@@ -261,7 +266,7 @@ pub fn user_writes(
     processes: &[UnitProcess],
     unknown_for: Option<Duration>,
 ) -> Vec<ScoreWrite> {
-    let tasks = group_tasks(processes);
+    let tasks = group_tasks(processes, view.allowed_modes);
     let memory = match (unknown_for, view.shares.get(&uid)) {
         (Some(for_how_long), _) => UserMemory::Unknown { for_how_long },
         (None, Some(&fair_share_pages)) => UserMemory::Known { fair_share_pages },
@@ -612,21 +617,35 @@ pub struct OomLoop {
     dirty: BTreeSet<u32>,
     /// Whether the last pass found a principal over its share.
     anyone_over: bool,
+    /// Processes this loop lowered below 0, by the unit's user. A capable write also sets the
+    /// floor the process may return to by itself, so each gets one write at 0 or above before
+    /// it is forgotten, even where it already reads that value.
+    lowered: BTreeMap<u32, BTreeSet<ProcessKey>>,
+    /// The modes the administrator policy allows; every mode until it is set.
+    allowed_modes: Option<Vec<ModeName>>,
 }
 
 impl OomLoop {
+    /// Sets the modes the administrator policy allows, from the policy read for this pass.
+    pub fn allow_modes(&mut self, modes: &[ModeName]) {
+        self.allowed_modes = Some(modes.to_vec());
+    }
+
     /// Whether the last pass found nothing to hold: nobody over its share and no value other
     /// than 0 left on any unit process.
     pub fn quiet(&self) -> bool {
-        !self.anyone_over && self.dirty.is_empty()
+        !self.anyone_over && self.dirty.is_empty() && self.lowered.is_empty()
     }
 
     /// One pass: computes each unit user's writes and makes them through `access`.
     ///
     /// Only processes inside a scored unit, with the unit's user and group IDs, matching the scan
-    /// by start time, are read or written (Principle I, N6). `account_of` gives the account a
-    /// process's memory counts toward, its subordinate range's owner or its own user ID; it
-    /// never changes which processes are written.
+    /// by start time, are scored (Principle I, N6). A process inside the unit whose IDs no longer
+    /// match is never lowered or marked, but a score below 0 on it is the broker's own earlier
+    /// write, or inherited from one, and is put back to 0: a setuid or setgid program, or a user
+    /// namespace, must not carry a lowered score out of the pass's reach. `account_of` gives the
+    /// account a process's memory counts toward, its subordinate range's owner or its own user
+    /// ID; it never changes which processes are written.
     #[allow(clippy::too_many_arguments)]
     pub fn pass(
         &mut self,
@@ -661,16 +680,22 @@ impl OomLoop {
             )
             .clone();
         let shares = fair_shares(host.capacity_pages, &memory, &principals);
+        let allowed_modes = self
+            .allowed_modes
+            .clone()
+            .unwrap_or_else(|| ModeName::ALL.to_vec());
         let view = PassView {
             total_pages: host.total_pages,
             memory: &memory,
             shares: &shares,
             lowering,
             marking,
+            allowed_modes: &allowed_modes,
         };
         let users: BTreeSet<u32> = units.iter().map(|unit| unit.unit.uid).collect();
         self.unknown_since.retain(|uid, _| users.contains(uid));
         self.dirty.retain(|uid| users.contains(uid));
+        self.lowered.retain(|uid, _| users.contains(uid));
         // While no principal is over its share every target is 0, so only users who may still
         // hold another value need their processes read.
         let anyone_over = shares.iter().any(|(uid, &share)| {
@@ -700,6 +725,8 @@ impl OomLoop {
             }
             let mut held: BTreeMap<ProcessKey, Box<dyn HeldProcess>> = BTreeMap::new();
             let mut processes = Vec::new();
+            // A lowered score found on a process the pass could not verify, reset or not.
+            let mut unverified_lowered = false;
             for scored in units.iter().filter(|scored| scored.unit.uid == uid) {
                 for pid in pids_of(scored) {
                     let Some(scan) = host.processes.get(&pid) else {
@@ -714,9 +741,6 @@ impl OomLoop {
                     let Some(leaf) = leaf_in_unit(&scored.unit.cgroup, &cgroup) else {
                         continue;
                     };
-                    if !process.ids().is_ok_and(|ids| ids.all_are(uid, scored.gid)) {
-                        continue;
-                    }
                     let Ok(current) = process.oom_score_adj() else {
                         continue;
                     };
@@ -724,6 +748,27 @@ impl OomLoop {
                         pid,
                         start_time: process.start_time(),
                     };
+                    if !process.ids().is_ok_and(|ids| ids.all_are(uid, scored.gid)) {
+                        // No longer the user's own by its IDs: never scored, and a lowered
+                        // score it still holds goes back to the default.
+                        if current < 0 {
+                            unverified_lowered = true;
+                            let result = process.set_oom_score_adj(0);
+                            if result.is_ok()
+                                && let Some(keys) = self.lowered.get_mut(&uid)
+                            {
+                                keys.remove(&key);
+                            }
+                            writes.push(PassWrite {
+                                uid,
+                                key,
+                                old: current,
+                                new: 0,
+                                result,
+                            });
+                        }
+                        continue;
+                    }
                     processes.push(UnitProcess {
                         uid,
                         kind: scored.unit.kind,
@@ -735,19 +780,29 @@ impl OomLoop {
                     held.insert(key, process);
                 }
             }
-            let planned = user_writes(&view, uid, &processes, unknown_for);
-            let mut settled_zero = true;
+            let mut planned = user_writes(&view, uid, &processes, unknown_for);
+            let mut settled_zero = !unverified_lowered;
+            let lowered = self.lowered.entry(uid).or_default();
+            // A process that is gone, or left the unit, keeps nothing to put back.
+            lowered.retain(|key| held.contains_key(key));
             for process in &processes {
                 let target = planned
                     .iter()
                     .find(|write| write.key == process.key)
                     .map_or(process.current, |write| write.value);
                 settled_zero &= target == 0;
-            }
-            if settled_zero {
-                self.dirty.remove(&uid);
-            } else {
-                self.dirty.insert(uid);
+                // A process this loop lowered that already reads its target of 0 or above still
+                // gets that value written once: the write is what takes its lower floor away.
+                if target >= 0
+                    && target == process.current
+                    && lowered.contains(&process.key)
+                    && !planned.iter().any(|write| write.key == process.key)
+                {
+                    planned.push(ScoreWrite {
+                        key: process.key,
+                        value: target,
+                    });
+                }
             }
             for write in planned {
                 let Some(process) = held.get(&write.key) else {
@@ -757,13 +812,34 @@ impl OomLoop {
                     .iter()
                     .find(|process| process.key == write.key)
                     .map_or(0, |process| process.current);
+                let result = process.set_oom_score_adj(write.value);
+                match (&result, write.value < 0) {
+                    (Ok(()), true) => {
+                        lowered.insert(write.key);
+                    }
+                    (Ok(()), false) => {
+                        lowered.remove(&write.key);
+                    }
+                    // A failed write leaves the process as it was; it is tried again.
+                    (Err(_), _) => settled_zero = false,
+                }
                 writes.push(PassWrite {
                     uid,
                     key: write.key,
                     old,
                     new: write.value,
-                    result: process.set_oom_score_adj(write.value),
+                    result,
                 });
+            }
+            if lowered.is_empty() {
+                self.lowered.remove(&uid);
+            } else {
+                settled_zero = false;
+            }
+            if settled_zero {
+                self.dirty.remove(&uid);
+            } else {
+                self.dirty.insert(uid);
             }
         }
         writes
