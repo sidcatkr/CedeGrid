@@ -5,6 +5,11 @@
 - The directory has mode 0700 and is owned by the user. The agent refuses to listen otherwise,
   and checks the peer's UID (`SO_PEERCRED`) on every connection, refusing any other user.
 - One agent per user per host: the agent holds the namespace lifetime lock for its life.
+- State: `~/.local/state/cedegrid/state` unless the configuration names `state_dir`. Where that
+  default is on FUSE and the nearest existing directory is on exactly one mergerfs branch
+  (`user.mergerfs.allpaths`) on a local disk, the state is kept at the same place on that
+  branch, so it shows at the default path in the union. Otherwise opening it is refused with a
+  message that names the file system type, such as `fuse.mergerfs`.
 
 ## Lifecycle
 1. `run` connects. If nothing listens and the lock is free, it starts `cedegrid agent --local`

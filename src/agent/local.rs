@@ -691,15 +691,19 @@ fn inherited_listener(fd: i32) -> Result<tokio::net::UnixListener> {
 }
 
 /// The configuration a local agent runs with when the user has none: every default, with its
-/// state under `~/.local/state/cedegrid/state`. A run needs no setup first (003 US1).
+/// state under `~/.local/state/cedegrid/state`, or on the mergerfs branch that holds it (see
+/// `union_branch`). A run needs no setup first (003 US1).
 pub fn default_config() -> Result<crate::config::Config> {
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
+    let state_dir = home
+        .join(".local")
+        .join("state")
+        .join("cedegrid")
+        .join("state");
+    let state_dir =
+        union_branch(&state_dir, &crate::state::preflight, &read_xattr).unwrap_or(state_dir);
     let mut config = crate::config::Config {
-        state_dir: home
-            .join(".local")
-            .join("state")
-            .join("cedegrid")
-            .join("state"),
+        state_dir,
         ..crate::config::Config::default()
     };
     // A local agent exists to run the user's own runs, which keep their reservations unless a
@@ -708,6 +712,62 @@ pub fn default_config() -> Result<crate::config::Config> {
     config.node_mode = crate::config::NodeMode::Guaranteed;
     config.validate()?;
     Ok(config)
+}
+
+/// The same directory on the one mergerfs branch that holds it, where `path` is on FUSE. SQLite
+/// state is refused on FUSE, and mergerfs is a union of local disks, so the agent keeps its
+/// state on the branch, which shows at `path` in the union. The nearest existing directory
+/// must be on exactly one branch (`user.mergerfs.allpaths`), and the branch must pass the
+/// same storage check; otherwise this gives `None` and the state stays at `path`, where
+/// opening it is refused with the file system's type.
+pub fn union_branch(
+    path: &Path,
+    preflight: &dyn Fn(&Path) -> Result<crate::state::StoragePreflight>,
+    xattr: &dyn Fn(&Path, &str) -> Option<Vec<u8>>,
+) -> Option<PathBuf> {
+    if preflight(path).ok()?.filesystem != "fuse" {
+        return None;
+    }
+    let existing = path.ancestors().find(|ancestor| ancestor.is_dir())?;
+    let missing = path.strip_prefix(existing).ok()?;
+    let listed = xattr(existing, "user.mergerfs.allpaths")?;
+    let mut branches = listed
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty());
+    let (Some(branch), None) = (branches.next(), branches.next()) else {
+        return None;
+    };
+    let branch = PathBuf::from(std::str::from_utf8(branch).ok()?);
+    let resolved = branch.join(missing);
+    (branch.is_absolute() && preflight(&resolved).ok()?.supported).then_some(resolved)
+}
+
+/// An extended attribute's value, or `None` where the file system has none by that name.
+#[cfg(target_os = "linux")]
+fn read_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: both strings are NUL-terminated; a null buffer of size 0 asks only for the size.
+    let size = unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+    let mut value = vec![0u8; usize::try_from(size).ok()?];
+    // SAFETY: the buffer is writable for its whole length, which is passed as the size.
+    let read = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+        )
+    };
+    value.truncate(usize::try_from(read).ok()?);
+    Some(value)
+}
+
+/// mergerfs runs on Linux only.
+#[cfg(not(target_os = "linux"))]
+fn read_xattr(_path: &Path, _name: &str) -> Option<Vec<u8>> {
+    None
 }
 
 /// A local agent's configuration file over the local defaults: a file that names no state
@@ -1144,6 +1204,76 @@ pub fn answer(local: &LocalCoordinator, request: LocalRequest) -> serde_json::Va
 mod tests {
     use super::*;
     use crate::protocol::Response;
+
+    /// A home on mergerfs: the local state follows the one branch that holds the nearest
+    /// existing directory, and stays where it is when the directory is on two branches, when
+    /// mergerfs gives no xattr, when the branch is not a local disk, or off FUSE.
+    #[test]
+    fn local_state_follows_a_mergerfs_home_to_its_one_branch() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let union = dir.path().join("union");
+        let existing = union.join("home/.local/state");
+        std::fs::create_dir_all(&existing).unwrap();
+        let state = existing.join("cedegrid/state");
+        let branch = dir.path().join("disk1/home/.local/state");
+        let other = dir.path().join("disk2/home/.local/state");
+        // FUSE under the union, and the branches a local disk unless `local` is false.
+        let filesystem = |local: bool| {
+            let union = union.clone();
+            move |path: &Path| -> Result<crate::state::StoragePreflight> {
+                let fuse = path.starts_with(&union);
+                Ok(crate::state::StoragePreflight {
+                    requested_path: path.into(),
+                    inspected_path: path.into(),
+                    filesystem: if fuse { "fuse" } else { "ext" }.into(),
+                    supported: !fuse && local,
+                    detail: String::new(),
+                    mount_type: None,
+                })
+            }
+        };
+        let listing = |paths: Vec<PathBuf>| {
+            let existing = existing.clone();
+            move |path: &Path, name: &str| {
+                (path == existing && name == "user.mergerfs.allpaths").then(|| {
+                    paths
+                        .iter()
+                        .flat_map(|path| {
+                            let mut bytes = path.as_os_str().as_encoded_bytes().to_vec();
+                            bytes.push(0);
+                            bytes
+                        })
+                        .collect()
+                })
+            }
+        };
+        assert_eq!(
+            union_branch(&state, &filesystem(true), &listing(vec![branch.clone()])),
+            Some(branch.join("cedegrid/state"))
+        );
+        assert_eq!(
+            union_branch(
+                &state,
+                &filesystem(true),
+                &listing(vec![branch.clone(), other])
+            ),
+            None
+        );
+        assert_eq!(
+            union_branch(&state, &filesystem(true), &|_: &Path, _: &str| None),
+            None
+        );
+        assert_eq!(
+            union_branch(&state, &filesystem(false), &listing(vec![branch.clone()])),
+            None
+        );
+        // Off FUSE, the state stays where it is without asking mergerfs.
+        let local = dir.path().join("disk1/home/.local/state/cedegrid/state");
+        assert_eq!(
+            union_branch(&local, &filesystem(true), &listing(vec![branch])),
+            None
+        );
+    }
 
     /// The local coordinator answers in process: the pools exist, an operator's status request
     /// is served, and a node request is answered as the node.

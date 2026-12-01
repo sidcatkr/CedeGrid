@@ -1528,6 +1528,31 @@ fn replayable_profile_cannot_adopt_existing_strong_state_or_repair_invalid_assur
     }
 }
 
+/// A refusal names the mount's own type, such as `fuse.mergerfs` for a home on mergerfs, which is
+/// a FUSE union of local disks and not a network file system; the deepest mount point above the
+/// path decides it.
+#[test]
+fn a_refusal_names_the_mount_type_of_the_state_directory() {
+    use cedegrid::state::{mount_type_in, unsupported_detail};
+    let table = "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+                 40 22 0:40 / /home rw,relatime shared:20 - fuse.mergerfs disks rw,user_id=0\n\
+                 41 22 0:41 / /mnt/my\\040disk rw shared:21 - xfs /dev/sdb1 rw\n";
+    let kind = |path: &str| mount_type_in(table, std::path::Path::new(path));
+    assert_eq!(
+        kind("/home/user/.local/state").as_deref(),
+        Some("fuse.mergerfs")
+    );
+    assert_eq!(kind("/homeless/state").as_deref(), Some("ext4"));
+    assert_eq!(kind("/mnt/my disk/state").as_deref(), Some("xfs"));
+    let fuse = unsupported_detail("fuse", "fuse.mergerfs");
+    assert!(
+        fuse.starts_with("fuse.mergerfs is a FUSE file system;"),
+        "{fuse}"
+    );
+    assert!(!fuse.contains("network"), "{fuse}");
+    assert!(unsupported_detail("nfs", "nfs4").starts_with("nfs4 is a network file system;"));
+}
+
 #[test]
 fn replayable_filesystem_admission_is_explicit_and_does_not_change_strict_preflight() {
     use cedegrid::state::StoragePreflight;
@@ -1537,6 +1562,7 @@ fn replayable_filesystem_admission_is_explicit_and_does_not_change_strict_prefli
         filesystem: "fuse".into(),
         supported: false,
         detail: "namespace barrier unavailable".into(),
+        mount_type: None,
     };
     assert!(!capability.admitted_by(StorageProfile::WalFull));
     assert!(!capability.admitted_by(StorageProfile::DeleteExtra));

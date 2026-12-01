@@ -144,9 +144,26 @@ pub struct StoragePreflight {
     pub filesystem: String,
     pub supported: bool,
     pub detail: String,
+    /// The mount's own type where it says more than `filesystem`, such as `fuse.mergerfs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_type: Option<String>,
 }
 
 impl StoragePreflight {
+    /// The file system type as people know it: the mount's own type where known.
+    pub fn shown_type(&self) -> &str {
+        self.mount_type.as_deref().unwrap_or(&self.filesystem)
+    }
+
+    /// Why the state cannot be kept here, naming the path and its file system, in one sentence.
+    pub fn refusal(&self) -> String {
+        format!(
+            "cannot keep the state in {}: {}",
+            self.requested_path.display(),
+            self.detail
+        )
+    }
+
     /// Explicit deployment selection can accept a FUSE namespace with no proven
     /// backing directory barrier. The operator must first verify actual locking
     /// and process-crash behavior; this classification supplies no such proof.
@@ -198,14 +215,89 @@ pub fn preflight(path: &Path) -> Result<StoragePreflight> {
         inspected_path.is_dir(),
         "state directory ancestor is not a directory"
     );
-    let (filesystem, supported, detail) = inspect_filesystem(&inspected_path)?;
+    let (filesystem, supported) = inspect_filesystem(&inspected_path)?;
+    #[cfg(target_os = "linux")]
+    let mount_type = (filesystem == "fuse")
+        .then(|| std::fs::read_to_string("/proc/self/mountinfo").ok())
+        .flatten()
+        .and_then(|table| mount_type_in(&table, &inspected_path));
+    #[cfg(not(target_os = "linux"))]
+    let mount_type = None;
+    let detail = if supported {
+        "Known local filesystem; durability still depends on reliable OS/storage sync and locking"
+            .to_owned()
+    } else {
+        unsupported_detail(&filesystem, mount_type.as_deref().unwrap_or(&filesystem))
+    };
     Ok(StoragePreflight {
         requested_path: absolute,
         inspected_path,
         filesystem,
         supported,
         detail,
+        mount_type,
     })
+}
+
+/// Why a file system cannot hold the state: `class` is the preflight's classification and
+/// `shown` the type people know it by.
+pub fn unsupported_detail(class: &str, shown: &str) -> String {
+    let why = match class {
+        "fuse" => "is a FUSE file system",
+        "nfs" | "smb" | "ceph" | "lustre" => "is a network file system",
+        "overlay" => "is an overlay file system",
+        "tmpfs" | "ramfs" => "keeps files only in memory",
+        "unknown" => "is a file system type CedeGrid does not know",
+        _ => "is not a local disk file system CedeGrid keeps state on",
+    };
+    format!("{shown} {why}; keep the state on a local disk file system such as ext4, xfs or APFS")
+}
+
+/// The type of the mount that holds `path` in a `/proc/self/mountinfo` table, such as
+/// `fuse.mergerfs`: the deepest mount point above it, the last one where mounts stack.
+pub fn mount_type_in(table: &str, path: &Path) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for line in table.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let (Some(point), Some(kind)) = (left.split(' ').nth(4), right.split(' ').next()) else {
+            continue;
+        };
+        let point = PathBuf::from(unescape_mount_field(point));
+        if path.starts_with(&point) {
+            let depth = point.components().count();
+            if best.as_ref().is_none_or(|(deepest, _)| depth >= *deepest) {
+                best = Some((depth, kind.to_owned()));
+            }
+        }
+    }
+    best.map(|(_, kind)| kind)
+}
+
+/// A mountinfo field with its octal escapes (`\040` for a space) decoded.
+fn unescape_mount_field(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let octal = bytes.get(index + 1..index + 4).and_then(|digits| {
+            std::str::from_utf8(digits)
+                .ok()
+                .and_then(|digits| u8::from_str_radix(digits, 8).ok())
+        });
+        match (bytes[index], octal) {
+            (b'\\', Some(byte)) => {
+                out.push(byte);
+                index += 4;
+            }
+            (byte, _) => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Name-based classification is intentionally conservative, including on systems
@@ -219,7 +311,7 @@ pub fn filesystem_supported(name: &str, locally_mounted: bool) -> bool {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn inspect_filesystem(path: &Path) -> Result<(String, bool, String)> {
+fn inspect_filesystem(path: &Path) -> Result<(String, bool)> {
     use std::ffi::CString;
     use std::mem::MaybeUninit;
     use std::os::unix::ffi::OsStrExt;
@@ -266,18 +358,12 @@ fn inspect_filesystem(path: &Path) -> Result<(String, bool, String)> {
         (name.to_owned(), true)
     };
     let supported = filesystem_supported(&name, local);
-    let detail = if supported {
-        "Known local filesystem; durability still depends on reliable OS/storage sync and locking"
-            .to_owned()
-    } else {
-        "Durable state storage requires a verified local disk filesystem for strong profiles; network, FUSE, overlay, volatile, and unknown filesystems are unsupported".to_owned()
-    };
-    Ok((name, supported, detail))
+    Ok((name, supported))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn inspect_filesystem(_path: &Path) -> Result<(String, bool, String)> {
-    Ok(("unknown".to_owned(), false, "Local filesystem verification is not implemented on this platform; storage writes are disabled".to_owned()))
+fn inspect_filesystem(_path: &Path) -> Result<(String, bool)> {
+    Ok(("unknown".to_owned(), false))
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -392,12 +478,7 @@ impl StateStore {
             sqlite_version()
         );
         let capability = preflight(state_dir)?;
-        ensure!(
-            capability.admitted_by(profile),
-            "unsafe existing-state filesystem {}: {}",
-            capability.filesystem,
-            capability.detail
-        );
+        ensure!(capability.admitted_by(profile), "{}", capability.refusal());
         validate_private_state_leaf(state_dir)?;
         let canonical_dir = state_dir
             .canonicalize()
@@ -504,12 +585,7 @@ impl StateStore {
             sqlite_version()
         );
         let capability = preflight(state_dir)?;
-        ensure!(
-            capability.admitted_by(profile),
-            "unsafe state filesystem {}: {}",
-            capability.filesystem,
-            capability.detail
-        );
+        ensure!(capability.admitted_by(profile), "{}", capability.refusal());
         validate_private_state_leaf(state_dir)?;
         create_directory_with_profile(state_dir, profile, &mut sync_directory)
             .context("cannot durably create state directory")?;
@@ -668,8 +744,8 @@ impl StateStore {
         let capability = preflight(state_dir)?;
         ensure!(
             capability.admitted_by(expected.unwrap_or_default()),
-            "unsupported state filesystem: {}",
-            capability.filesystem
+            "{}",
+            capability.refusal()
         );
         let canonical_dir = state_dir
             .canonicalize()
@@ -2203,11 +2279,7 @@ fn create_directory_with_profile(
             .parent()
             .context("missing directory has no parent")?;
         let capability = preflight(parent)?;
-        ensure!(
-            capability.admitted_by(profile),
-            "unsupported filesystem while creating state directory: {}",
-            capability.filesystem
-        );
+        ensure!(capability.admitted_by(profile), "{}", capability.refusal());
         let builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         let builder = {
@@ -2228,11 +2300,7 @@ fn create_directory_with_profile(
             Err(error) => return Err(error).context("cannot create state directory component"),
         }
         let capability = preflight(&directory)?;
-        ensure!(
-            capability.admitted_by(profile),
-            "unsupported newly created state directory filesystem: {}",
-            capability.filesystem
-        );
+        ensure!(capability.admitted_by(profile), "{}", capability.refusal());
         sync(&directory)?;
         sync(parent)?;
     }
