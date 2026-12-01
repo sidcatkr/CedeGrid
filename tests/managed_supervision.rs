@@ -759,13 +759,27 @@ fn workload_stdout_and_stderr_keep_their_latest_output_in_rotated_files() {
         "{outcome:?}"
     );
     for (stream, latest) in [("stdout", b'z'), ("stderr", b'w')] {
-        for name in [format!("{stream}.log"), format!("{stream}.log.1")] {
-            assert_eq!(
-                fs::read(dir.path().join(&name)).unwrap(),
-                vec![latest; 1024 * 1024],
-                "{name}"
-            );
-        }
+        assert_eq!(
+            fs::read(dir.path().join(format!("{stream}.log.1"))).unwrap(),
+            vec![latest; 1024 * 1024],
+            "{stream}.log.1"
+        );
+        // With nothing dropped the burst ends on a full file. A drop from the oldest output
+        // need not be a whole megabyte, and then the current file is shorter; it still holds
+        // only the latest output. A short file with nothing dropped would be lost output.
+        let current = fs::read(dir.path().join(format!("{stream}.log"))).unwrap();
+        assert!(
+            !current.is_empty() && current.iter().all(|byte| *byte == latest),
+            "{stream}.log holds {} bytes",
+            current.len()
+        );
+        assert!(
+            current.len() == 1024 * 1024
+                || (outcome.log_bytes_dropped > 0 && current.len() < 1024 * 1024),
+            "{stream}.log holds {} bytes with {} dropped",
+            current.len(),
+            outcome.log_bytes_dropped
+        );
         assert!(!dir.path().join(format!("{stream}.log.2")).exists());
     }
 }
