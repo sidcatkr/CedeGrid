@@ -1580,23 +1580,57 @@ impl Field {
             Field::Margin(kind, mode) => {
                 format!("{} margin, {}", resource_label(kind), mode.label())
             }
-            Field::HintDeadline => "Guaranteed hint deadline".into(),
-            Field::NoiseTolerance => "GPU memory noise tolerance".into(),
-            Field::AttributionTolerance => "GPU compute attribution tolerance".into(),
+            Field::HintDeadline => "Time to release memory".into(),
+            Field::NoiseTolerance => "GPU memory noise".into(),
+            Field::AttributionTolerance => "GPU use matching".into(),
         }
     }
 
-    /// A line under the field's title, for fields whose options alone do not say what they
-    /// cover.
-    pub fn note(self) -> Option<&'static str> {
-        match self {
-            Field::DefaultMode => Some("Applies to each resource without a mode of its own."),
-            Field::MaxMode => Some("The highest mode a job may request on this node."),
-            Field::PlainPriority => {
-                Some("Above users who run no CedeGrid work, never above other CedeGrid users.")
+    /// The plain sentence under the field's title: what the setting does.
+    pub fn note(self) -> Option<String> {
+        Some(match self {
+            Field::Role => {
+                "What this host does: runs work, schedules work for other hosts, or only submits it."
+                    .into()
             }
-            _ => None,
-        }
+            Field::DefaultMode => {
+                "How own work gives way to other work on each resource without a mode of its own."
+                    .into()
+            }
+            Field::Mode(kind) => format!(
+                "How own work gives way on {} when other work needs it; not set follows the default mode.",
+                resource_label(kind)
+            ),
+            Field::MaxMode => "The highest mode a job may request on this node.".into(),
+            Field::PlainPriority => {
+                "Gives own CPU work priority over users who run no CedeGrid work, never over other CedeGrid users."
+                    .into()
+            }
+            Field::RamFloor => {
+                "Free RAM always left for other work: own work is held back and gives memory back before free RAM falls below it."
+                    .into()
+            }
+            Field::GpuFloor => {
+                "GPU memory always left free on each GPU for other work.".into()
+            }
+            Field::Margin(kind, mode) => format!(
+                "Spare {} kept free while own work runs in {}, so other work can grow into it.",
+                resource_label(kind),
+                mode.label()
+            ),
+            Field::HintDeadline => {
+                "How long a guaranteed run that frees memory when asked gets to do it before CedeGrid stops it to free that memory."
+                    .into()
+            }
+            Field::NoiseTolerance => {
+                "Changes in other work's GPU memory smaller than this are treated as measurement noise, not as growth."
+                    .into()
+            }
+            Field::AttributionTolerance => {
+                "How close the GPU use of each process must add up to the GPU's own reading before CedeGrid trusts the per-process numbers."
+                    .into()
+            }
+        })
     }
 
     /// The field's value in a configuration.
@@ -1833,18 +1867,21 @@ pub fn consequence(field: Field, pick: Pick, config: &Config, host: Option<&Host
     };
     let ram_floor = |config: &Config| match host {
         Some(host) => format!(
-            "RAM floor {} MiB on this host",
+            "keeps at least {} MiB of RAM free for other work on this host",
             group(config.ram_floor_mib(host.ram_mib))
         ),
-        None => format!("RAM floor at least {} MiB", group(config.ram.reserve_mib)),
+        None => format!(
+            "keeps at least {} MiB of RAM free for other work",
+            group(config.ram.reserve_mib)
+        ),
     };
     let gpu_floor = |config: &Config| match host.and_then(|host| host.gpus.first()) {
         Some((uuid, total)) => format!(
-            "GPU memory floor {} MiB on {uuid}",
+            "keeps {} MiB free for other work on {uuid}",
             group(config.vram_floor_mib(*total))
         ),
         None => format!(
-            "no GPU on this host; at least {} MiB on each GPU",
+            "no GPU on this host; keeps at least {} MiB free on each GPU",
             group(config.gpu.reserve_vram_mib)
         ),
     };
@@ -1950,13 +1987,13 @@ pub fn consequence(field: Field, pick: Pick, config: &Config, host: Option<&Host
             ),
         },
         (Field::HintDeadline, Pick::Number(seconds)) => format!(
-            "a hint-ready Guaranteed allocation gets {seconds} s to release memory before it may be drained"
+            "a guaranteed run that frees memory when asked gets {seconds} s to do it before it may be stopped"
         ),
         (Field::NoiseTolerance, Pick::Number(mib)) => {
-            format!("external GPU memory changes under {mib} MiB count as noise")
+            format!("changes under {mib} MiB in other work's GPU memory count as noise")
         }
         (Field::AttributionTolerance, Pick::Number(points)) => format!(
-            "per-process GPU samples within {points} points of device use count as measured"
+            "per-process GPU use within {points} points of the GPU's own reading is trusted"
         ),
         (Field::PlainPriority, Pick::Flag(false)) => {
             "own CPU work shares the CPU equally with every user".into()
@@ -2437,11 +2474,11 @@ mod tests {
         );
         assert_eq!(
             consequence(Field::RamFloor, Pick::Number(8192), &config, Some(&host)),
-            "RAM floor 13 108 MiB on this host"
+            "keeps at least 13 108 MiB of RAM free for other work on this host"
         );
         assert_eq!(
             consequence(Field::GpuFloor, Pick::Number(1024), &config, Some(&host)),
-            "GPU memory floor 1229 MiB on GPU-a"
+            "keeps 1229 MiB free for other work on GPU-a"
         );
         // Memory keeps only the floor under Neutral and Performance.
         assert_eq!(

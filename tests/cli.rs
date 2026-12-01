@@ -1969,6 +1969,7 @@ mod setup_screen {
         chosen: ">",
         other: " ",
         arrows: "Up/Down",
+        sideways: "Left/Right",
     };
 
     fn drawn(state: &State, screen: &Screen, color: bool) -> (String, ratatui::buffer::Buffer) {

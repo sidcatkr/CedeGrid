@@ -227,6 +227,7 @@ mod screen {
         chosen: ">",
         other: " ",
         arrows: "Up/Down",
+        sideways: "Left/Right",
     };
 
     fn state(project: &Project, global: &str) -> State {
@@ -274,7 +275,7 @@ mod screen {
             text.contains("Entry: [run.\"train.py\"] in ./cedegrid.toml"),
             "{text}"
         );
-        assert!(text.contains("Host-wide (read-only)"), "{text}");
+        assert!(text.contains("Host settings (read-only)"), "{text}");
         // The list without the side pane, its wrapped lines joined.
         let flat = text
             .lines()
@@ -300,7 +301,7 @@ mod screen {
             text.contains("4096 MiB") || text.contains("4 096 MiB"),
             "{text}"
         );
-        assert!(text.contains("not set (global setup: Neutral)"), "{text}");
+        assert!(text.contains("not set (host setting: Neutral)"), "{text}");
         assert!(!text.contains('\u{b7}'), "{text}");
 
         // Only the entry's rows take the selection: Down from the last one reaches Review.
@@ -443,7 +444,7 @@ mod terminal {
         let mut child = command.spawn().unwrap();
         let output = Output::read(master.try_clone().unwrap());
         output.wait(0, "Review and write");
-        output.wait(0, "Host-wide (read-only)");
+        output.wait(0, "Host settings (read-only)");
         // CPU mode: not set, then Yield First; Up twice wraps to Review and write.
         for (bytes, needle) in [
             (&b"\x1b[C"[..], "Value: Yield First"),

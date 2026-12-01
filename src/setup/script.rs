@@ -6,7 +6,7 @@ use super::*;
 use crate::run::scope::{self, Changes, EntryPlan, EntryTarget, Global};
 
 /// The note under the host-wide values.
-pub const READ_ONLY_NOTE: &str = "Floors, the node cap and margins are host-wide; `cedegrid setup` without a script changes them.";
+pub const READ_ONLY_NOTE: &str = "Floors, the node cap and margins are host settings; `cedegrid setup` without a script changes them.";
 
 /// What a scoped run reports: 001's setup report, with the table it edits.
 #[derive(Debug, Clone, Serialize)]
@@ -250,7 +250,7 @@ pub mod screen {
                 Row::RamMib => "RAM request".into(),
                 Row::AllocationClass => "Allocation class".into(),
                 Row::MaxAttempts => "Max attempts".into(),
-                Row::Threads => "Thread variables".into(),
+                Row::Threads => "Library thread counts".into(),
             }
         }
 
@@ -266,8 +266,15 @@ pub mod screen {
             }
         }
 
-        /// What the row sets, from the task schema where it has the field.
-        pub fn help(self) -> &'static str {
+        /// What the row sets, from the task schema where it has the field; each mode row says
+        /// which resource it covers.
+        pub fn help(self) -> String {
+            if let Row::Mode(kind) = self {
+                return format!(
+                    "How this script gives way on {} when other work needs it.",
+                    super::resource_label(kind)
+                );
+            }
             let name = match self {
                 Row::Mode(_) => "contention_modes",
                 Row::CpuMillicores => "cpu_millicores",
@@ -283,6 +290,7 @@ pub mod screen {
                     "Sets OMP_NUM_THREADS, MKL_NUM_THREADS and OPENBLAS_NUM_THREADS to the granted cores at launch.",
                     |field| field.help,
                 )
+                .to_owned()
         }
 
         fn current(self, settings: &scope::Settings) -> Value {
@@ -369,7 +377,7 @@ pub mod screen {
         pub fn fallback(&self, row: Row) -> String {
             match row {
                 Row::Mode(kind) if self.global.sets.contains(&kind) => format!(
-                    "global setup: {}",
+                    "host setting: {}",
                     self.global.config.contention.configured_mode(kind).label()
                 ),
                 Row::Mode(kind) => scope::default_mode(kind).map_or_else(
@@ -377,7 +385,7 @@ pub mod screen {
                     |mode| format!("default: {}", mode.label()),
                 ),
                 Row::CpuMillicores => scope::default_number("cpu_millicores")
-                    .map_or_else(|_| "default".into(), |n| format!("default: {}", group(n))),
+                    .map_or_else(|_| "default".into(), |n| format!("default: {} m", group(n))),
                 Row::RamMib => scope::default_number("ram_mib").map_or_else(
                     |_| "default".into(),
                     |n| format!("default: {} MiB", group(n)),
@@ -438,7 +446,7 @@ pub mod screen {
                 ),
                 Value::Mode(mode) => mode.label().into(),
                 Value::Number(number) => match row {
-                    Row::CpuMillicores => format!("{} millicores", group(*number)),
+                    Row::CpuMillicores => format!("{} m", group(*number)),
                     Row::RamMib => format!("{} MiB", group(*number)),
                     _ => number.to_string(),
                 },
@@ -611,9 +619,9 @@ pub mod screen {
                     state.target.display
                 )),
                 Line::raw(format!(
-                    "Global setup: {}",
+                    "Host settings: {}",
                     state.global.path.as_ref().map_or_else(
-                        || "none, every default".into(),
+                        || "defaults (no host configuration file)".into(),
                         |path| path.display().to_string()
                     )
                 )),
@@ -621,11 +629,8 @@ pub mod screen {
             header,
         );
         let hint = match &screen.view {
-            View::Main => format!(
-                "{} move, Left/Right change, Enter on Review writes, Esc cancels",
-                glyphs.arrows
-            ),
-            View::Review(_) => "Enter writes, Esc goes back".into(),
+            View::Main => super::interface::hint_main(&glyphs),
+            View::Review(_) => super::interface::HINT_REVIEW.to_owned(),
         };
         let mut footer_lines = Vec::new();
         if let Some(notice) = &screen.notice {
@@ -765,7 +770,10 @@ pub mod screen {
             lines.push((None, Line::raw(format!("  {label:<label_width$}{value}"))));
         }
         lines.push((None, Line::raw("")));
-        lines.push((None, Line::styled("Host-wide (read-only)", palette.title())));
+        lines.push((
+            None,
+            Line::styled("Host settings (read-only)", palette.title()),
+        ));
         for (label, value) in host_wide {
             lines.push((
                 None,

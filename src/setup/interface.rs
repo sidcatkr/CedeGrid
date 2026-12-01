@@ -71,9 +71,27 @@ pub struct Glyphs {
     pub chosen: &'static str,
     /// Marks every other option there.
     pub other: &'static str,
-    /// The keys that move the highlight.
+    /// The keys that move the highlight, and those that change a value.
     pub arrows: &'static str,
+    pub sideways: &'static str,
 }
+
+/// The one key-hint line per view, in one style everywhere: each key, then what it does.
+pub fn hint_main(glyphs: &Glyphs) -> String {
+    format!(
+        "{} moves, {} changes the value, Enter on Review writes, Esc cancels",
+        glyphs.arrows, glyphs.sideways
+    )
+}
+
+pub fn hint_confirm(glyphs: &Glyphs) -> String {
+    format!(
+        "{} chooses, Enter applies, Esc keeps the value",
+        glyphs.arrows
+    )
+}
+
+pub const HINT_REVIEW: &str = "Enter writes, Esc goes back";
 
 #[cfg(unix)]
 impl Glyphs {
@@ -84,6 +102,7 @@ impl Glyphs {
                 chosen: "●",
                 other: "○",
                 arrows: "↑/↓",
+                sideways: "←/→",
             }
         } else {
             Self {
@@ -91,6 +110,7 @@ impl Glyphs {
                 chosen: ">",
                 other: " ",
                 arrows: "Up/Down",
+                sideways: "Left/Right",
             }
         }
     }
@@ -150,6 +170,8 @@ pub struct State {
     pub host: Option<Host>,
     pub fresh: bool,
     flags: Choices,
+    /// Priority over plain users as setup proposes it where nothing sets it (006 FR-025).
+    preselected: Option<bool>,
 }
 
 impl State {
@@ -164,7 +186,8 @@ impl State {
         for field in node_fields() {
             values.insert(field, field.current(&preview));
         }
-        if let Some(on) = preselected_priority(&target, &flags) {
+        let preselected = preselected_priority(&target, &flags);
+        if let Some(on) = preselected {
             values.insert(Field::PlainPriority, Pick::Flag(on));
         }
         Self {
@@ -175,6 +198,23 @@ impl State {
             host,
             fresh,
             flags,
+            preselected,
+        }
+    }
+
+    /// The review's change line for a value setup proposed and the user left as it was, so
+    /// it does not read as the user's own change.
+    fn proposed(&self, line: String) -> String {
+        match self.preselected {
+            Some(on)
+                if self.values.get(&Field::PlainPriority) == Some(&Pick::Flag(on))
+                    && line
+                        .trim_start()
+                        .starts_with("contention.priority_over_plain =") =>
+            {
+                format!("{line}  (proposed by setup; set Priority over plain users to change it)")
+            }
+            _ => line,
         }
     }
 
@@ -493,12 +533,9 @@ pub mod screen {
         );
         let config = state.preview();
         let hint = match &screen.view {
-            View::Main => format!(
-                "{} move, Left/Right change, Enter on Review writes, Esc cancels",
-                glyphs.arrows
-            ),
-            View::Confirm { .. } => "Up/Down choose, Enter applies, Esc keeps the value".into(),
-            View::Summary(_) => "Enter writes, Esc goes back".into(),
+            View::Main => hint_main(&glyphs),
+            View::Confirm { .. } => hint_confirm(&glyphs),
+            View::Summary(_) => HINT_REVIEW.to_owned(),
         };
         let mut footer_lines = Vec::new();
         if let Some(notice) = &screen.notice {
@@ -571,6 +608,7 @@ pub mod screen {
                     Ok(plan) => {
                         lines.extend(summary_lines(plan, state.host.as_ref()).into_iter().map(
                             |line| {
+                                let line = state.proposed(line);
                                 if line.contains(CAUTION) {
                                     Line::styled(line, palette.caution())
                                 } else {
@@ -728,6 +766,12 @@ pub mod screen {
             config,
             state.host.as_ref(),
         ))));
+        if field != Field::Role {
+            lines.push(Line::styled(
+                format!("Saved as {}", field.key()),
+                palette.dim(),
+            ));
+        }
         if let Some(option) = state.risk(field, pick) {
             lines.push(Line::raw(""));
             lines.push(Line::styled(
