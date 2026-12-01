@@ -199,6 +199,10 @@ enum Command {
         /// Print readable text instead of JSON.
         #[arg(long)]
         text: bool,
+        /// With --text, also print catalog codes, legacy GPU keys, available steps, derived
+        /// settings and how descendants are found.
+        #[arg(long, requires = "text")]
+        verbose: bool,
     },
     /// Sample resources, explain policy, and optionally persist observations.
     Observe {
@@ -846,12 +850,19 @@ async fn async_main(cli: Cli) -> Result<()> {
         Command::Validate => {
             emit(&json!({"valid": true, "config": config, "derived": config.derived_settings()}))
         }
-        Command::Doctor { role, text } => {
+        Command::Doctor {
+            role,
+            text,
+            verbose,
+        } => {
             let storage = state::preflight(&config.state_dir)?;
             let role_admitted = storage.admitted_by(config.storage_profile)
                 && (role != DoctorRole::Coordinator
                     || config.storage_profile != state::StorageProfile::BurstReplayDeleteExtra);
             let mut collector = Collector::for_config(&config)?;
+            // CPU use is a difference of two reads, so the first sample only primes it.
+            sample_with_intent(&mut collector, &config)?;
+            tokio::time::sleep_until(collector.next_cpu_sample_at().into()).await;
             let snapshot = sample_with_intent(&mut collector, &config)?;
             // One read-only evaluation shows each resource's state; no state is opened.
             let decision =
@@ -874,6 +885,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     #[cfg(not(unix))]
                     euid: None,
                     storage_admitted: role_admitted,
+                    storage_filesystem: storage.filesystem.clone(),
                     level: {
                         let detected = cedegrid::control_level::detect_now();
                         Some((detected.level.name().to_owned(), detected.reason))
@@ -931,16 +943,33 @@ async fn async_main(cli: Cli) -> Result<()> {
                 } else {
                     String::new()
                 };
-                let doctor =
-                    cedegrid::explain::doctor_text(&config, &snapshot, &decision, &config_warnings);
+                let doctor = if verbose {
+                    cedegrid::explain::doctor_text(&config, &snapshot, &decision, &config_warnings)
+                } else {
+                    cedegrid::explain::doctor_plain_text(
+                        &config,
+                        &snapshot,
+                        &decision,
+                        &config_warnings,
+                    )
+                };
+                let developer = if verbose {
+                    format!(
+                        "{}{}",
+                        cedegrid::explain::derived_text(&config),
+                        cedegrid::explain::descendants_text(
+                            cedegrid::supervision::descendant_lists()
+                        )
+                    )
+                } else {
+                    String::new()
+                };
                 // The checklist follows the title line.
                 let (title, rest) = doctor.split_once('\n').unwrap_or((doctor.as_str(), ""));
                 let text = format!(
-                    "{title}\n{}{rest}{unprotected}{priority}{}{}{}",
+                    "{title}\n{}{rest}{unprotected}{priority}{}{developer}",
                     cedegrid::explain::checks_text(&checks, cedegrid::explain::plain_marks()),
                     cedegrid::system_mode::system_mode_text(&system_mode),
-                    cedegrid::explain::derived_text(&config),
-                    cedegrid::explain::descendants_text(cedegrid::supervision::descendant_lists())
                 );
                 // The caution and Aggressive labels in color on a terminal (004 FR-007).
                 let style = cedegrid::setup::Style::detect();

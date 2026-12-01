@@ -82,9 +82,13 @@ error object with code `ERR_CEDEGRID_ROOT`, and exit 3.
 
 ## `cedegrid doctor`
 - One line per check: `✓` or `✗` (`[ok]` or `[fail]` with `NO_COLOR`), the check, and a fix hint
-  on failure. Checks include the control level and its reason, per-user evidence availability,
-  whether contenders can share the run's CPU cgroup, and that it runs as a user other than root
-  (FR-082).
+  on failure; `-` (`[n/a]`) marks a check this platform cannot provide, with no fix, and in JSON
+  `"platform_limit": true`. Checks include the user it runs as (the `user` check, ID and not
+  root, FR-082), the control level and its reason, the state storage with its file system,
+  per-user evidence availability and GPU telemetry.
+- `--text` says everything in words, without catalog codes. `--text --verbose` adds the codes,
+  the legacy GPU keys, the available steps, the node-wide reasons, the CPU pressure line, the
+  derived settings and how descendants are found.
 - With no `--config`, and no `./cedegrid.toml` or one that holds only per-job entries, `doctor`,
   `observe` and `executions` read what `run` uses: this account's local agent settings
   (`~/.config/cedegrid/cedegrid.toml` over the local defaults), else the defaults. A

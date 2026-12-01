@@ -195,6 +195,12 @@ impl Tone {
 /// The view's lines, the same on the screen and in plain output. `now_ms` dates the snapshot's
 /// age; a starved flag's duration counts to the snapshot's own time when it has one.
 pub fn view(snapshot: &Snapshot, now_ms: u64) -> Vec<(Tone, String)> {
+    view_at(snapshot, now_ms, usize::MAX)
+}
+
+/// The view for a terminal `columns` wide: a reason or flag longer than that wraps at a
+/// word, under its own text; the tables of runs keep their width.
+pub fn view_at(snapshot: &Snapshot, now_ms: u64, columns: usize) -> Vec<(Tone, String)> {
     let mut lines = vec![(Tone::Title, "cedegrid top".to_owned())];
     let mut labeled: Vec<(&str, String)> = Vec::new();
     if snapshot.host.is_some() {
@@ -275,8 +281,14 @@ pub fn view(snapshot: &Snapshot, now_ms: u64) -> Vec<(Tone, String)> {
             .map(str::to_owned)
             .to_vec(),
         )];
+        let waiting = waiting_phrase(
+            snapshot
+                .reasons
+                .iter()
+                .filter_map(|reason| reason.code.as_deref()),
+        );
         for run in &snapshot.runs {
-            rows.extend(run_rows(run));
+            rows.extend(run_rows(run, &waiting));
         }
         lines.extend(table(rows, ""));
     }
@@ -285,7 +297,7 @@ pub fn view(snapshot: &Snapshot, now_ms: u64) -> Vec<(Tone, String)> {
     if !reasons.is_empty() {
         lines.push((Tone::Plain, String::new()));
         lines.push((Tone::Title, "Reasons".to_owned()));
-        lines.extend(table(reasons, "  "));
+        lines.extend(wrapped(table(reasons, "  "), columns));
     }
 
     let reference = snapshot.observed_at_unix_ms.unwrap_or(now_ms);
@@ -307,7 +319,7 @@ pub fn view(snapshot: &Snapshot, now_ms: u64) -> Vec<(Tone, String)> {
     if !flags.is_empty() {
         lines.push((Tone::Plain, String::new()));
         lines.push((Tone::Title, "Flags".to_owned()));
-        lines.extend(table(flags, "  "));
+        lines.extend(wrapped(table(flags, "  "), columns));
     }
     // The agent's text never reaches the terminal as control characters.
     for (_, text) in &mut lines {
@@ -345,7 +357,7 @@ pub fn refresh_interval(snapshot: &Snapshot) -> std::time::Duration {
 /// Draws the live view: the snapshot's lines, then the keys that quit on the last row.
 pub fn draw(frame: &mut Frame, snapshot: &Snapshot, now_ms: u64, palette: Palette) {
     let area = frame.area();
-    let lines: Vec<Line> = view(snapshot, now_ms)
+    let lines: Vec<Line> = view_at(snapshot, now_ms, usize::from(area.width))
         .into_iter()
         .map(|(tone, text)| Line::styled(text, tone.style(palette)))
         .collect();
@@ -378,7 +390,7 @@ fn run_id(run: &Run) -> String {
 }
 
 /// A run's row, then one row for each further step.
-fn run_rows(run: &Run) -> Vec<(Tone, Vec<String>)> {
+fn run_rows(run: &Run, waiting: &str) -> Vec<(Tone, Vec<String>)> {
     let mut state = run
         .state
         .as_deref()
@@ -393,7 +405,10 @@ fn run_rows(run: &Run) -> Vec<(Tone, Vec<String>)> {
         Some("needs_reconciliation") => Tone::Caution,
         _ => Tone::Plain,
     };
+    let starting = run.state.as_deref() == Some("starting");
     let (cpu, ram, gpu) = match &run.usage {
+        // A run that has not started uses nothing yet; unknown is for a measurement that failed.
+        None if starting => ("-".to_owned(), "-".to_owned(), "-".to_owned()),
         None => (UNKNOWN.to_owned(), UNKNOWN.to_owned(), UNKNOWN.to_owned()),
         Some(usage) => (
             known(usage.cpu_millicores, |m| format!("{} cores", cores(m))),
@@ -416,7 +431,9 @@ fn run_rows(run: &Run) -> Vec<(Tone, Vec<String>)> {
         Some(list) if list.is_empty() => "none".to_owned(),
         Some(list) => core_ranges(list),
     };
-    let steps: Vec<[String; 3]> = if run.steps.is_empty() {
+    let steps: Vec<[String; 3]> = if run.steps.is_empty() && starting {
+        vec![["none".to_owned(), "-".to_owned(), waiting.to_owned()]]
+    } else if run.steps.is_empty() {
         vec![["none".to_owned(), "-".to_owned(), "-".to_owned()]]
     } else {
         run.steps
@@ -456,6 +473,34 @@ fn run_rows(run: &Run) -> Vec<(Tone, Vec<String>)> {
         .collect()
 }
 
+/// Why a run that has not started waits, in a few plain words, from the reasons the agent's
+/// last decision gave; the Reasons section below says more.
+pub fn waiting_phrase<'a>(codes: impl IntoIterator<Item = &'a str>) -> String {
+    let codes: Vec<&str> = codes.into_iter().collect();
+    let phrase = [
+        ("cpu_usage_unknown", "waiting for CPU measurement"),
+        ("admission_measurement_unknown", "waiting for a measurement"),
+        ("admission_floor_breached", "waiting for free memory"),
+        (
+            "admission_own_work_yielding",
+            "waiting while own work gives way",
+        ),
+        (
+            "admission_over_own_target",
+            "waiting for own work to shrink",
+        ),
+        ("admission_draining", "waiting: the host is draining"),
+        ("admission_spool_exhausted", "waiting for spool space"),
+        ("cooldown_pending", "waiting for the cooldown"),
+        ("admission_cooling_down", "waiting for the cooldown"),
+        ("admission_reclaim_backoff", "waiting for the cooldown"),
+    ]
+    .into_iter()
+    .find(|(code, _)| codes.contains(code))
+    .map_or("waiting for room to start", |(_, phrase)| phrase);
+    phrase.to_owned()
+}
+
 /// Each reason code the steps name, then any other the agent sent, with its text.
 fn reason_lines(snapshot: &Snapshot) -> Vec<(Tone, Vec<String>)> {
     let mut codes: Vec<&str> = Vec::new();
@@ -485,6 +530,45 @@ fn reason_lines(snapshot: &Snapshot) -> Vec<(Tone, Vec<String>)> {
             (Tone::Plain, vec![code.to_owned(), text.to_owned()])
         })
         .collect()
+}
+
+/// Two-column lines wrapped at a word to `width`, each further line under the second column's
+/// start. A word longer than the room left keeps a line of its own.
+fn wrapped(lines: Vec<(Tone, String)>, width: usize) -> Vec<(Tone, String)> {
+    let mut out = Vec::new();
+    for (tone, line) in lines {
+        if line.chars().count() <= width {
+            out.push((tone, line));
+            continue;
+        }
+        // The second column starts after the indent, the first cell and its padding.
+        let chars: Vec<char> = line.chars().collect();
+        let indent = chars.iter().take_while(|c| **c == ' ').count();
+        let cell = chars[indent..].iter().take_while(|c| **c != ' ').count();
+        let pad = chars[indent + cell..]
+            .iter()
+            .take_while(|c| **c == ' ')
+            .count();
+        let hang = indent + cell + pad;
+        let head: String = chars[..hang].iter().collect();
+        let text: String = chars[hang..].iter().collect();
+        let mut current = head;
+        let mut empty = true;
+        for word in text.split(' ').filter(|word| !word.is_empty()) {
+            let length = current.chars().count() + usize::from(!empty) + word.chars().count();
+            if !empty && length > width {
+                out.push((tone, std::mem::replace(&mut current, " ".repeat(hang))));
+                empty = true;
+            }
+            if !empty {
+                current.push(' ');
+            }
+            current.push_str(word);
+            empty = false;
+        }
+        out.push((tone, current));
+    }
+    out
 }
 
 /// Aligned columns, two spaces apart, each line starting with `indent`.
@@ -1486,6 +1570,44 @@ mod tests {
                 {"code": "external_growth", "text": "Other users' demand grew into what own work holds."}
             ]
         }))
+    }
+
+    /// Audit: a run that has not started says why it waits instead of showing unknowns, and a
+    /// long reason wraps at a word under its own text instead of being cut.
+    #[test]
+    fn a_starting_run_says_why_and_reasons_wrap_at_words() {
+        let waiting = snapshot(serde_json::json!({
+            "observed_at_unix_ms": OBSERVED,
+            "host": {"cpu_capacity_millicores": 8000, "ram_total_mib": 16384},
+            "runs": [{"run_id": "run-1a2b3c4d5e6f708192a3b4c5d6e7f809", "state": "starting",
+                      "usage": null, "steps": [], "granted_cores": null, "flags": []}],
+            "reasons": [{"code": "cooldown_pending",
+                         "text": "New work waits for a short cooldown after the last change on this host, and this sentence is long enough to wrap."}]
+        }));
+        let (wide, _) = drawn_at(&waiting, false, 120);
+        let row = wide
+            .lines()
+            .find(|line| line.contains("run-1a2b3c4d"))
+            .unwrap();
+        assert!(row.contains("waiting for the cooldown"), "{row}");
+        assert!(!row.contains("unknown"), "{row}");
+        let (text, _) = drawn_at(&waiting, false, 60);
+        let reason: Vec<&str> = text
+            .lines()
+            .skip_while(|line| !line.starts_with("Reasons"))
+            .skip(1)
+            .take_while(|line| !line.trim().is_empty())
+            .collect();
+        assert!(reason.len() > 1, "{text}");
+        let hang = reason[0].find("New").unwrap();
+        for line in &reason[1..] {
+            assert_eq!(line.len() - line.trim_start().len(), hang, "{text}");
+        }
+        let joined: Vec<&str> = reason
+            .iter()
+            .flat_map(|line| line.split_whitespace())
+            .collect();
+        assert!(joined.ends_with(&["enough", "to", "wrap."]), "{joined:?}");
     }
 
     fn drawn(snapshot: &Snapshot, color: bool) -> (String, Buffer) {

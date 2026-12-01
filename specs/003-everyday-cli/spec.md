@@ -550,8 +550,9 @@ without delegation, and check the output and `--json`.
 - **FR-070**: The install guide MUST lead to a working first `cedegrid run` with no further
   step.
 - **FR-071**: `cedegrid doctor` MUST show each check as passed (✓) or failed (✗) with a
-  one-line fix hint, including the control level, which contention evidence is available, and
-  that it runs as a user other than root (FR-082).
+  one-line fix hint, or as a platform limit (-) where this platform cannot provide it,
+  including the control level, which contention evidence is available, and that it runs as a
+  user other than root (FR-082).
 - **FR-073**: The CLI's main install channel MUST be the GitHub Release binaries with a one-line
   install script. The script MUST install into `~/.local/bin`, need no root, pin the version and
   verify the binary's sha256 before installing it. Homebrew and `cargo install` are secondary

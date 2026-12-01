@@ -458,8 +458,8 @@ fn a_scripted_gpu_compute_run_is_shown_at_every_step() {
     );
 }
 
-/// The node-wide cooldown says it covers only the 0.2 expansion flags, while GPU
-/// memory admission is already open on its own cooldown.
+/// The host-wide cooldown, which gates only the 0.2 expansion flags, is reported
+/// while GPU memory admission is already open on its own cooldown.
 #[test]
 fn the_node_cooldown_names_the_legacy_flags_it_covers() {
     // The external user's arrival briefly takes own work over the budget, so the
@@ -543,6 +543,27 @@ fn doctor_shows_the_ram_cap_where_the_leaf_allows_it() {
         "{text}"
     );
     assert!(text.contains("  ram: cap, hint, drain"), "{text}");
+    // The plain text says the same in words, with no catalog codes or developer sections.
+    let plain = cedegrid::explain::doctor_plain_text(&cfg, &snapshot, &decision, &[]);
+    assert!(
+        plain.contains("step on job: cap to 16 892 MiB (floor breach)"),
+        "{plain}"
+    );
+    assert!(plain.contains("note: allocation job:"), "{plain}");
+    assert!(
+        plain.contains("MiB (") && plain.contains("kept free as the floor"),
+        "{plain}"
+    );
+    for hidden in [
+        "yield_step_",
+        "ram_cap_growth_stop",
+        "held_back_",
+        "Available steps",
+        "Legacy GPU keys",
+        "Node reasons",
+    ] {
+        assert!(!plain.contains(hidden), "{hidden} in:\n{plain}");
+    }
 }
 
 /// Every code the policy reports, wherever it reports it, is in the catalog

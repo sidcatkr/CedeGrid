@@ -314,7 +314,7 @@ script as release assets. No wire, SDK, config or contract fixture change.
 - The check is a pure function of the effective UID, unit-tested. A CI step on the Ubuntu
   runner, whose user has passwordless `sudo`, runs every subcommand under `sudo -n` and expects
   the line and exit 3.
-- `doctor` shows `✓ runs as a user other than root`. At UID 0 it refuses before any check runs.
+- `doctor` shows `✓ user: ID 1000, not root`. At UID 0 it refuses before any check runs.
 
 **Install channel (FR-073, SC-012, research R16)**:
 - `tools/install.sh` is published with each release, with its version written in at release

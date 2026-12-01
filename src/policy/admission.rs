@@ -546,7 +546,7 @@ impl Interval<'_> {
                 self.reasons.push(ReasonCode::new("cpu_only_admission", "independently stable CPU/RAM headroom permits CPU-only admission; GPU admission remains blocked"));
             }
             if !self.unsafe_now && !self.cooled_down {
-                // The catalog sentence says this covers only the 0.2 expansion flags.
+                // Only the 0.2 expansion flags wait for this; the catalog sentence names the per-resource cooldowns.
                 self.reasons.push(ReasonCode::new(
                     "cooldown_pending",
                     crate::contention::reason_text("cooldown_pending")

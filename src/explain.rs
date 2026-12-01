@@ -79,13 +79,28 @@ fn overview(decision: &Decision) -> Vec<String> {
     table(&rows, 2)
 }
 
+/// How long before `now_ms` a time in milliseconds since the epoch was, in plain units.
+pub fn ago(at_ms: u64, now_ms: u64) -> String {
+    let seconds = now_ms.saturating_sub(at_ms) / 1000;
+    match seconds {
+        0..120 => format!("{seconds} s ago"),
+        120..7200 => format!("{} min ago", seconds / 60),
+        _ => format!("{} h ago", seconds / 3600),
+    }
+}
+
 /// Own work's arrival on a compute resource and a row for each other account there: plain or
 /// CedeGrid, its arrival, whether it came first, and whether admission holds for it in
-/// Performance and Aggressive (006 FR-021). Empty where there is neither.
-pub fn principals_text(status: &crate::model::ResourceStatus) -> Vec<String> {
+/// Performance and Aggressive (006 FR-021). Empty where there is neither. Arrivals are shown
+/// relative to `now_ms` where given, else in milliseconds since the epoch.
+pub fn principals_text(status: &crate::model::ResourceStatus, now_ms: Option<u64>) -> Vec<String> {
     let mut lines = Vec::new();
+    let arrival = |at: u64| now_ms.map_or(at.to_string(), |now| ago(at, now));
     if let Some(at) = status.own_arrival_unix_ms {
-        lines.push(format!("  own arrival: {at} ms since the epoch"));
+        lines.push(match now_ms {
+            Some(now) => format!("  own work arrived {}", ago(at, now)),
+            None => format!("  own arrival: {at} ms since the epoch"),
+        });
     }
     if status.principals.is_empty() {
         return lines;
@@ -107,7 +122,7 @@ pub fn principals_text(status: &crate::model::ResourceStatus) -> Vec<String> {
             .to_owned(),
             match (principal.cedegrid, principal.arrival_unix_ms) {
                 (false, _) => "-".to_owned(),
-                (true, Some(at)) => at.to_string(),
+                (true, Some(at)) => arrival(at),
                 (true, None) => "unknown".to_owned(),
             },
             yes(principal.first_comer),
@@ -329,14 +344,65 @@ pub fn descendants_text(lists: Option<bool>) -> String {
     format!("\nDescendants\n  {line}\n")
 }
 
-/// The doctor text: per resource its mode, usage, demand, target share, steps,
-/// reasons and what is held back, then floors, caution options, legacy GPU keys
-/// and the steps the backend offers.
+/// A catalog sentence as the tail of a labeled line: first letter in lower case unless it
+/// starts an acronym, and no closing period.
+fn clause(text: &str) -> String {
+    let text = text.trim().trim_end_matches('.');
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(first), Some(second)) if first.is_uppercase() && !second.is_uppercase() => {
+            first.to_lowercase().chain(text.chars().skip(1)).collect()
+        }
+        _ => text.to_owned(),
+    }
+}
+
+/// What a `held_back` cause keeps back, in plain words.
+fn held_back_phrase(cause: &str) -> &'static str {
+    match cause {
+        "floor" => "kept free as the floor",
+        "reserve" => "kept as the CPU reserve",
+        "margin" => "kept as the idle margin",
+        "contention" => "left to other users' demand",
+        "contention_psi" => "left to other users' demand, from CPU pressure",
+        "unknown" => "while use is unknown",
+        "peak" => "for other users' recent peak",
+        "noise_tolerance" => "for GPU memory noise",
+        "cooldown" => "until the cooldown ends",
+        "backoff" => "for the backoff after a reclaim",
+        "charge_shortfall" => "charged to runs beyond their use",
+        _ => "held back",
+    }
+}
+
+/// The doctor text with catalog codes and the developer sections (legacy GPU keys, available
+/// steps, node reasons, CPU pressure), as `doctor --text --verbose` prints it.
 pub fn doctor_text(
     config: &Config,
     snapshot: &Snapshot,
     decision: &Decision,
     warnings: &[String],
+) -> String {
+    render(config, snapshot, decision, warnings, true)
+}
+
+/// The doctor text in plain words, as `doctor --text` prints it: per resource its mode, usage,
+/// target share, admission and what is held back, then floors and caution options.
+pub fn doctor_plain_text(
+    config: &Config,
+    snapshot: &Snapshot,
+    decision: &Decision,
+    warnings: &[String],
+) -> String {
+    render(config, snapshot, decision, warnings, false)
+}
+
+fn render(
+    config: &Config,
+    snapshot: &Snapshot,
+    decision: &Decision,
+    warnings: &[String],
+    verbose: bool,
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "CedeGrid doctor");
@@ -369,6 +435,22 @@ pub fn doctor_text(
     for line in overview(decision) {
         let _ = writeln!(out, "{line}");
     }
+    // Doctor evaluates one sample with no history, so a cooldown it shows is its own start.
+    if !verbose
+        && decision.resources.values().any(|status| {
+            status
+                .admission
+                .as_ref()
+                .and_then(|admission| admission.code())
+                == Some("admission_cooling_down")
+        })
+    {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "  Doctor looks once, so each resource starts in its cooldown; cedegrid top shows the agent's view."
+        );
+    }
     for (key, status) in &decision.resources {
         let kind = key.kind();
         let _ = writeln!(out);
@@ -396,7 +478,8 @@ pub fn doctor_text(
         if !usage.is_empty() {
             let _ = writeln!(out, "  {}", usage.join(", "));
         }
-        if *key == crate::contention::ResourceKey::Cpu
+        if verbose
+            && *key == crate::contention::ResourceKey::Cpu
             && let Some(line) = psi_line(config, snapshot)
         {
             let _ = writeln!(out, "  {line}");
@@ -409,11 +492,12 @@ pub fn doctor_text(
                     } else {
                         "blocked"
                     };
-                    let _ = writeln!(
-                        out,
-                        "  admission {state}: {code}: {}",
-                        admission.reason().unwrap_or_default()
-                    );
+                    let reason = admission.reason().unwrap_or_default();
+                    let _ = if verbose {
+                        writeln!(out, "  admission {state}: {code}: {reason}")
+                    } else {
+                        writeln!(out, "  admission {state}: {}", clause(reason))
+                    };
                 }
                 None => {
                     let _ = writeln!(out, "  admission open");
@@ -432,16 +516,35 @@ pub fn doctor_text(
                 .ok()
                 .and_then(|value| value.as_str().map(str::to_string))
                 .unwrap_or_default();
-            let _ = writeln!(
-                out,
-                "  step {}{target} on {}: {cause}",
-                action.code, action.allocation_id
-            );
+            let _ = if verbose {
+                writeln!(
+                    out,
+                    "  step {}{target} on {}: {cause}",
+                    action.code, action.allocation_id
+                )
+            } else {
+                writeln!(
+                    out,
+                    "  step on {}: {}{target} ({})",
+                    action.allocation_id,
+                    action
+                        .code
+                        .strip_prefix("yield_step_")
+                        .unwrap_or(&action.code)
+                        .replace('_', " "),
+                    cause.replace('_', " ")
+                )
+            };
         }
         for reason in &status.reasons {
-            let _ = writeln!(out, "  reason {}: {}", reason.code, reason.text);
+            let _ = if verbose {
+                writeln!(out, "  reason {}: {}", reason.code, reason.text)
+            } else {
+                writeln!(out, "  note: {}", clause(&reason.text))
+            };
         }
-        for line in principals_text(status) {
+        let now = (!verbose).then_some(snapshot.observed_at_unix_ms);
+        for line in principals_text(status, now) {
             let _ = writeln!(out, "{line}");
         }
         if let Some(held) = &status.held_back {
@@ -463,7 +566,18 @@ pub fn doctor_text(
                 .causes()
                 .into_iter()
                 .filter(|(cause, _)| *cause != "ceiling")
-                .map(|(cause, value)| format!("{cause} {}{}", amount(kind, value), share(cause)))
+                .map(|(cause, value)| {
+                    if verbose {
+                        format!("{cause} {}{}", amount(kind, value), share(cause))
+                    } else {
+                        format!(
+                            "{}{} {}",
+                            amount(kind, value),
+                            share(cause),
+                            held_back_phrase(cause)
+                        )
+                    }
+                })
                 .collect();
             let _ = writeln!(
                 out,
@@ -474,8 +588,14 @@ pub fn doctor_text(
                     causes.join(", ")
                 }
             );
-            if let Some(path) = &held.compute_path {
-                let _ = writeln!(out, "  compute path: {}", path.code());
+            match &held.compute_path {
+                Some(path) if verbose => {
+                    let _ = writeln!(out, "  compute path: {}", path.code());
+                }
+                Some(crate::model::ComputePath::Unknown { reason, .. }) => {
+                    let _ = writeln!(out, "  other users' GPU use: unknown, {}", clause(reason));
+                }
+                _ => {}
             }
         }
     }
@@ -521,6 +641,21 @@ pub fn doctor_text(
             .collect();
         let _ = writeln!(out, "  [caution] {}: {}", detail.name, settings.join(", "));
     }
+    if verbose {
+        verbose_sections(&mut out, config, decision);
+    }
+    if !warnings.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Config warnings");
+        for warning in warnings {
+            let _ = writeln!(out, "  {warning}");
+        }
+    }
+    out
+}
+
+/// Legacy GPU keys, the steps the backend offers and the node's reasons with their codes.
+fn verbose_sections(out: &mut String, config: &Config, decision: &Decision) {
     let _ = writeln!(out);
     let _ = writeln!(out, "Legacy GPU keys");
     let legacy = config.legacy_gpu();
@@ -548,18 +683,11 @@ pub fn doctor_text(
             let _ = writeln!(out, "  {}: {}", reason.code, reason.text);
         }
     }
-    if !warnings.is_empty() {
-        let _ = writeln!(out);
-        let _ = writeln!(out, "Config warnings");
-        for warning in warnings {
-            let _ = writeln!(out, "  {warning}");
-        }
-    }
-    out
 }
 
 /// One `doctor` check (003 FR-071): passed or failed, what was found, and for a failure a
-/// one-line fix.
+/// one-line fix. A check this platform cannot provide is not passed and is marked as a
+/// platform limit, with no fix.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Check {
     pub name: String,
@@ -567,6 +695,8 @@ pub struct Check {
     pub detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub platform_limit: bool,
 }
 
 impl Check {
@@ -576,17 +706,30 @@ impl Check {
             passed,
             detail: detail.into(),
             fix: (!passed).then(|| fix.unwrap_or("see the line above").to_owned()),
+            platform_limit: false,
+        }
+    }
+
+    fn limit(name: &str, detail: impl Into<String>) -> Self {
+        Self {
+            name: name.to_owned(),
+            passed: false,
+            detail: detail.into(),
+            fix: None,
+            platform_limit: true,
         }
     }
 }
 
 /// What `doctor`'s checks read besides the sample: the effective user ID (None where the
-/// platform has none), whether the state directory admits the storage profile, the control
-/// level with its reason once detected, and whether `/proc` hides other users' processes.
+/// platform has none), whether the state directory admits the storage profile and the file
+/// system it is on, the control level with its reason once detected, and whether `/proc`
+/// hides other users' processes.
 #[derive(Debug, Clone, Default)]
 pub struct CheckInputs {
     pub euid: Option<u32>,
     pub storage_admitted: bool,
+    pub storage_filesystem: String,
     pub level: Option<(String, String)>,
     pub proc_hidden: Option<bool>,
 }
@@ -596,43 +739,41 @@ pub struct CheckInputs {
 pub fn doctor_checks(config: &Config, snapshot: &Snapshot, inputs: &CheckInputs) -> Vec<Check> {
     let mut checks = vec![match inputs.euid {
         Some(0) => Check::new(
-            "runs as a user other than root",
+            "user",
             false,
-            "it runs as root",
+            "root",
             Some("run the same command as your own user, without sudo"),
         ),
-        Some(uid) => Check::new(
-            "runs as a user other than root",
-            true,
-            format!("user ID {uid}"),
-            None,
-        ),
-        None => Check::new(
-            "runs as a user other than root",
-            true,
-            "this platform has no root account check",
-            None,
-        ),
+        Some(uid) => Check::new("user", true, format!("ID {uid}, not root"), None),
+        None => Check::limit("user", "this platform has no root account"),
     }];
     if let Some((level, reason)) = &inputs.level {
         checks.push(Check::new(
             "control level",
             true,
-            format!("{level}: {reason}"),
+            format!("{level} ({reason})"),
             None,
         ));
     }
+    let on = match inputs.storage_filesystem.as_str() {
+        "" => String::new(),
+        filesystem => format!(" on {filesystem}"),
+    };
     checks.push(Check::new(
         "state storage",
         inputs.storage_admitted,
-        format!(
-            "{} with the {} storage profile",
-            config.state_dir.display(),
-            serde_json::to_value(config.storage_profile)
-                .ok()
-                .and_then(|value| value.as_str().map(str::to_owned))
-                .unwrap_or_default()
-        ),
+        if inputs.storage_admitted {
+            format!("{}{on}", config.state_dir.display())
+        } else {
+            format!(
+                "{}{on}, which the {} storage profile does not accept",
+                config.state_dir.display(),
+                serde_json::to_value(config.storage_profile)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            )
+        },
         Some("set storage_profile to one this file system supports, or move state_dir to a local disk"),
     ));
     let pressure = snapshot
@@ -659,11 +800,9 @@ pub fn doctor_checks(config: &Config, snapshot: &Snapshot, inputs: &CheckInputs)
             "none: other users' processes cannot be read and CPU pressure is not available",
             Some("ask the administrator to mount /proc without hidepid, or use a kernel with PSI"),
         ),
-        (false, _) => Check::new(
+        (false, _) => Check::limit(
             "contention evidence",
-            false,
-            "not read on this platform",
-            Some("run CedeGrid on Linux to read other users' CPU demand"),
+            "other users' CPU demand is read on Linux only",
         ),
     });
     checks.push(match snapshot.gpu_inventory {
@@ -686,16 +825,18 @@ pub fn doctor_checks(config: &Config, snapshot: &Snapshot, inputs: &CheckInputs)
     checks
 }
 
-/// The checklist as text: ✓ or ✗ per check, or `[ok]` and `[fail]` where `plain`, with each
-/// failure's fix on the next line.
+/// The checklist as text: ✓, ✗ or - (a platform limit) per check, or `[ok]`, `[fail]` and
+/// `[n/a]` where `plain`, with each failure's fix on the next line.
 pub fn checks_text(checks: &[Check], plain: bool) -> String {
     let mut out = String::from("\nChecks\n");
     for check in checks {
-        let mark = match (check.passed, plain) {
-            (true, false) => "\u{2713}",
-            (false, false) => "\u{2717}",
-            (true, true) => "[ok]",
-            (false, true) => "[fail]",
+        let mark = match (check.platform_limit, check.passed, plain) {
+            (true, _, false) => "-",
+            (true, _, true) => "[n/a]",
+            (false, true, false) => "\u{2713}",
+            (false, false, false) => "\u{2717}",
+            (false, true, true) => "[ok]",
+            (false, false, true) => "[fail]",
         };
         let _ = writeln!(out, "  {mark} {}: {}", check.name, check.detail);
         if let Some(fix) = &check.fix {

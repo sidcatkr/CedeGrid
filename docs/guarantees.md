@@ -762,8 +762,8 @@ The legacy `gpu.execution_mode` is read at load time, with a warning on stderr t
 names the replacement: `contention_aware` and `best_effort_occupied` set GPU compute and
 GPU memory to Neutral unless their mode is set, `conservative_non_sharing` sets
 `contention.never_share_occupied_gpus = true`, and `auto` changes nothing. A non-empty
-`gpu.best_effort_external_processes` is reported as unused. `doctor` shows the
-interpretation and every load-time warning. `gpu.execution_mode` has no other effect.
+`gpu.best_effort_external_processes` is reported as unused. `doctor --text --verbose` and the
+JSON show the interpretation; `doctor` shows every load-time warning. `gpu.execution_mode` has no other effect.
 `gpu.protective_shrink_percent` and `gpu.active_shrink_percent` are still read and validated
 so 0.2 files load, and have no effect: graduated steps replaced the protection caps.
 
@@ -786,8 +786,12 @@ caution options in `exceptions`, and in the node-wide `reason_codes` beside the 
 - `doctor` prints JSON, or text with `--text`. For each resource it shows the configured and
   effective mode, own usage, external demand, unattributed usage, the target share,
   admission, the current steps, the reasons and `held_back`. It also shows the floors on
-  this host, the active caution options with the keys and values they cover, the legacy GPU
-  interpretation and the steps the configured backend offers per resource.
+  this host and the active caution options with the keys and values they cover. The text
+  says each of these in words; `--text --verbose` adds the catalog codes, the legacy GPU
+  interpretation, the steps the configured backend offers per resource, the node-wide
+  reasons, the CPU pressure line, the derived settings and how descendants are found. Doctor
+  samples twice, so CPU use is read, and evaluates once with no history, so each resource
+  starts in its cooldown.
 - The coordinator `status` shows each node's negotiated contention summary under
   `contention`, with each resource's admission and `held_back`; a node that did not
   negotiate `contention/1` shows `"not negotiated"`.
@@ -895,7 +899,7 @@ caution options in `exceptions`, and in the node-wide `reason_codes` beside the 
 | `cpu_charges_exceed_budget` | Managed CPU charges exceed the scheduling budget. |
 | `ram_charges_exceed_budget` | Managed RAM charges exceed the scheduling budget. |
 | `cpu_only_admission` | Stable CPU and RAM headroom allows CPU-only admission while GPU admission stays blocked. |
-| `cooldown_pending` | The node-wide cooldown behind the 0.2 expansion flags has not elapsed; each resource's admission keeps its own cooldown. |
+| `cooldown_pending` | The host-wide cooldown after the last change is still running; each resource also keeps its own cooldown. |
 | `held_back_floor` | Memory kept free as the no-harm floor. |
 | `held_back_reserve` | CPU kept free by the explicit reserve where it exceeds the margin. |
 | `held_back_margin` | Capacity kept free by the mode's idle margin. |

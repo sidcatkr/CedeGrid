@@ -84,11 +84,13 @@ fn validate_and_doctor_show_a_derived_sample_age() {
         doctor["derived"]["gpu.process_sample_max_age_ms"]["value"],
         6000
     );
-    let text = String::from_utf8(run(&path, &["doctor", "--text"]).stdout).unwrap();
+    let text = String::from_utf8(run(&path, &["doctor", "--text", "--verbose"]).stdout).unwrap();
     assert!(
         text.contains("Derived settings") && text.contains("gpu.process_sample_max_age_ms = 6000"),
         "{text}"
     );
+    let plain = String::from_utf8(run(&path, &["doctor", "--text"]).stdout).unwrap();
+    assert!(!plain.contains("Derived settings"), "{plain}");
     config.gpu.process_sample_max_age_ms = Some(7000);
     fs::write(
         &path,
@@ -213,13 +215,16 @@ fn observe_and_doctor_show_each_resource() {
     assert!(!cpu_steps.contains(&json!("cap")), "{cpu_steps:?}");
     assert!(doctor["floors"]["ram"]["effective_mib"].is_u64());
     assert!(doctor["legacy_gpu"]["interpretation"].is_string());
-    let text = run(&path, &["doctor", "--text"]);
-    assert!(
-        text.status.success(),
-        "{}",
-        String::from_utf8_lossy(&text.stderr)
-    );
-    let text = String::from_utf8_lossy(&text.stdout);
+    let doctor_text = |args: &[&str]| {
+        let output = run(&path, args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let text = doctor_text(&["doctor", "--text"]);
     for expected in [
         "cpu: Neutral",
         "held back:",
@@ -227,10 +232,21 @@ fn observe_and_doctor_show_each_resource() {
         "RAM floor",
         "Caution options",
         "[caution] reduced_margin: contention.cpu.neutral_margin_percent = 3",
-        "Available steps",
-        "Legacy GPU keys",
     ] {
         assert!(text.contains(expected), "{expected} in:\n{text}");
+    }
+    // The developer sections and catalog codes are behind --verbose.
+    for hidden in [
+        "Available steps",
+        "Legacy GPU keys",
+        "Node reasons",
+        "admission_",
+    ] {
+        assert!(!text.contains(hidden), "{hidden} in:\n{text}");
+    }
+    let verbose = doctor_text(&["doctor", "--text", "--verbose"]);
+    for expected in ["held back:", "Available steps", "Legacy GPU keys"] {
+        assert!(verbose.contains(expected), "{expected} in:\n{verbose}");
     }
     assert!(!dir.path().join("state").exists());
 }
@@ -2135,9 +2151,9 @@ mod setup_screen {
 }
 
 /// `doctor` opens with a checklist (003 FR-071, SC-010): each check passed (✓) or failed (✗)
-/// with a one-line fix hint, including that it runs as a user other than root (FR-082) and
-/// which contention evidence is available; `[ok]` and `[fail]` under `NO_COLOR`; the same checks
-/// in JSON.
+/// with a one-line fix hint, or a platform limit (-) with none, including that it runs as a
+/// user other than root (FR-082) and which contention evidence is available; `[ok]` and
+/// `[fail]` under `NO_COLOR`; the same checks in JSON.
 #[test]
 fn doctor_shows_a_checklist_with_fix_hints() {
     let dir = tempfile::tempdir().unwrap();
@@ -2159,12 +2175,12 @@ fn doctor_shows_a_checklist_with_fix_hints() {
     };
     let text = doctor(&[]);
     assert!(text.contains("\nChecks\n"), "{text}");
-    assert!(
-        text.contains("  \u{2713} runs as a user other than root"),
-        "{text}"
-    );
+    assert!(text.contains("  \u{2713} user: ID "), "{text}");
     assert!(text.contains("contention evidence"), "{text}");
-    // Every failed check carries its fix.
+    // Every failed check carries its fix; a platform limit is marked "-" and has none.
+    if !cfg!(target_os = "linux") {
+        assert!(text.contains("  - contention evidence: "), "{text}");
+    }
     let lines: Vec<&str> = text.lines().collect();
     for (index, line) in lines.iter().enumerate() {
         if line.starts_with("  \u{2717} ") {
@@ -2177,10 +2193,7 @@ fn doctor_shows_a_checklist_with_fix_hints() {
         }
     }
     let plain = doctor(&[("NO_COLOR", "1")]);
-    assert!(
-        plain.contains("  [ok] runs as a user other than root"),
-        "{plain}"
-    );
+    assert!(plain.contains("  [ok] user: ID "), "{plain}");
     assert!(
         !plain.contains('\u{2713}') && !plain.contains('\u{2717}'),
         "{plain}"
@@ -2189,14 +2202,12 @@ fn doctor_shows_a_checklist_with_fix_hints() {
     let checks = json["checks"].as_array().expect("checks in JSON");
     let root = checks
         .iter()
-        .find(|check| check["name"] == "runs as a user other than root")
+        .find(|check| check["name"] == "user")
         .expect("the root check");
     assert_eq!(root["passed"], true);
-    assert!(
-        checks
-            .iter()
-            .all(|check| check["passed"] == true || check["fix"].is_string())
-    );
+    assert!(checks.iter().all(|check| check["passed"] == true
+        || check["fix"].is_string()
+        || check["platform_limit"] == true));
 }
 
 /// 003 T623: with no `--config` and no `cedegrid.toml` in the working directory, `doctor`,

@@ -764,7 +764,7 @@ impl Collector {
 
     /// Earliest time a new aggregate CPU sample can satisfy the OS interval.
     /// Sampling earlier still reports unknown usage; callers may wait instead.
-    pub(crate) fn next_cpu_sample_at(&self) -> Instant {
+    pub fn next_cpu_sample_at(&self) -> Instant {
         self.last_cpu_refresh + sysinfo::MINIMUM_CPU_UPDATE_INTERVAL
     }
 

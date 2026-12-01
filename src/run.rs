@@ -915,8 +915,9 @@ fn bottleneck_message(socket: &Path, run_id: &str) -> Option<String> {
 /// `cedegrid ps`: this user's runs.
 #[cfg(unix)]
 pub fn ps(json: bool) -> Result<i32> {
-    let runs = match agent_socket()? {
-        Some(socket) => ask(&socket, &serde_json::json!({"op": "ps"}))?["runs"].clone(),
+    let socket = agent_socket()?;
+    let runs = match &socket {
+        Some(socket) => ask(socket, &serde_json::json!({"op": "ps"}))?["runs"].clone(),
         // No agent runs, so no run does either.
         None => serde_json::json!([]),
     };
@@ -924,6 +925,23 @@ pub fn ps(json: bool) -> Result<i32> {
         println!("{}", serde_json::json!({ "runs": runs }));
         return Ok(0);
     }
+    // A run that has not started says why it waits, from the agent's last decision.
+    let starting = runs
+        .as_array()
+        .is_some_and(|runs| runs.iter().any(|run| run["state"] == "starting"));
+    let waiting = match (&socket, starting) {
+        (Some(socket), true) => {
+            let top = ask(socket, &serde_json::json!({"op": "top"})).unwrap_or_default();
+            Some(crate::top::waiting_phrase(
+                top["reasons"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|reason| reason["code"].as_str()),
+            ))
+        }
+        _ => None,
+    };
     let header = ["RUN", "STATE", "CPU", "RAM", "STEP", "FLAGS", "EXIT"]
         .map(str::to_owned)
         .to_vec();
@@ -995,15 +1013,11 @@ pub fn ps(json: bool) -> Result<i32> {
             } else {
                 flags.join(", ")
             };
-            vec![
-                id,
-                run["state"].as_str().unwrap_or_default().to_owned(),
-                cpu,
-                ram,
-                step,
-                flags,
-                exit,
-            ]
+            let state = match (run["state"].as_str(), &waiting) {
+                (Some("starting"), Some(why)) => format!("starting, {why}"),
+                (state, _) => state.unwrap_or_default().to_owned(),
+            };
+            vec![id, state, cpu, ram, step, flags, exit]
         }))
         .collect();
     for line in crate::explain::table(&rows, 0) {
