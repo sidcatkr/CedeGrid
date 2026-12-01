@@ -1014,8 +1014,10 @@ details in `specs/003-everyday-cli/native-gates.md`):
 On 2026-12-01 every 003 host gate ran again on `44ff780` (details in
 `specs/003-everyday-cli/native-gates.md`): G8, the pinned contender, the thread-ID calls, G5 (CPU
 and GPU), G7 and the CPU first-come floor pass; contended-CPU placement passes its p99 and step
-bounds, though in one on phase own threads stayed on one of the contender's CPUs. G1 to G3 gave
-back 96% to 99% of Full's amount but trailed Full by 0.77 s and 0.81 s in these single runs; earlier
-medians were within the bound. On the shared GPU server (001 T623) a read-only check found the home
-directory on FUSE, where CedeGrid refuses durable state, so `run` cannot start its local agent
-there; `observe` works and holds CPU admission on unknown scoped telemetry.
+bounds, though in one on phase own threads stayed on one of the contender's CPUs. G1 to G3 pass on
+medians of three or four runs: Tracked trails Full by 0.11 s beside the second account and 0.20 s
+in the same session, giving back 96% and 97% of Full's amount. Beside the second account in
+Neutral, a wide start gives own work 3.6% more than a start on the grant, with the contender within
+0.8%. On the shared GPU server (001 T623), read-only, `fe2bb7d` runs on the FUSE (mergerfs) home:
+`doctor` with no configuration passes, and `run -- sleep 2` runs at the Tracked level and exits 0.
+There, on `44ff780`, `observe` held CPU admission on unknown scoped telemetry.

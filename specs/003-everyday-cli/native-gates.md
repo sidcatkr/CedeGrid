@@ -707,6 +707,20 @@ the start rule, on the test host's HDD (kernel 7.0.0-44):
   account, fell to one core partway through, which the first-come rule allows (own work came
   later); the start-strategy comparison needs rounds without that step.
 
+Repeats on the same head, the same day:
+
+- G1 to G3, medians: beside the second account Full gave back in 0.95 s and Tracked in 1.06 s
+  (three runs each, the single runs above included), 0.11 s behind, with 96.3% of Full's amount.
+  In the same session Full took 1.18 s (three runs) and Tracked 1.38 s (four runs), 0.20 s
+  behind, with 97.3%. Both are within the one-interval bound: pass. Single runs spread from
+  0.44 s to 2.09 s at either level, so one run is not evidence either way. A Full run that
+  overlapped a build was stopped and is left out.
+- G6's second-account arm in Neutral, which has no first-come step: own work started on the grant
+  on `a4594e4` (12 threads) and wide on `44ff780` (20 threads, `"start":"wide"` in every round).
+  Own work ran 313.2 against 324.5 rounds/s (rounds 313.2, 312.0, 316.7 and 324.5, 320.7, 327.3),
+  3.6% more when started wide; the contender ran 139.6k against 138.5k units/s, within 0.8%. The
+  start rule's wide start beside another account's CPU cgroup holds.
+
 ### Read-only Tracked check on the shared GPU server (001 T623)
 
 `44ff780` built there in a temporary directory at `nice -n 19` on 4 of its 64 CPUs. With a
@@ -716,4 +730,15 @@ time), so CPU admission holds there, fail-closed. `cedegrid run -- sleep 2` cann
 local agent: the home directory is a FUSE filesystem (`fuse.mergerfs`), where CedeGrid refuses
 durable state, and the run exits 4 with that reason; `doctor` fails the same storage check.
 Nothing stayed running and nothing outside the temporary directory changed.
+
+002 then kept a mergerfs home's local state on its branch (`6facf0a`) and let `doctor` check the
+local agent's settings when no configuration is named (`f193e11`). The same check again:
+
+- `7f072e5`: `doctor` passed, but `run` refused with "agent-created state must be within runtime
+  home", because the state path on the branch was compared with the home's mergerfs path.
+- `fe2bb7d` (state checked against the branch's home): `doctor` with no configuration passes every
+  check and exits 0; `cedegrid run -- sleep 2` starts its local agent, runs at the Tracked level
+  and exits 0.
+
+Both builds used the same temporary directory, priority and CPU count; no agent stayed running.
 
