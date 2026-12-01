@@ -1927,7 +1927,7 @@ for runs E1 and E2 and has no code task yet.
 - [X] T636 Convergence before the freeze (2026-11-26), scoped to FR-021, FR-059, FR-089, FR-090 and 006 FR-005 to
   FR-013, FR-020, FR-021: the telemetry's account test calls `SystemAccounts::is_user`, the one test the node and
   the broker share; a relative `subordinate_uid_file` resolves against the configuration file; the doctor host
-  line lists its parts with commas (user: no "·" in output); a changelog entry for system accounts. 006's
+  line lists its parts with commas (user: no middle dot in output); a changelog entry for system accounts. 006's
   policy part (T020 to T023) has no gap; its open tasks are the other thread's
 - [X] T637 003 item 9, 001's side (FR-091): run-queue wait and allowed CPUs per user in `src/telemetry/runqueue.rs`
   with `[evidence]`; wait feeds the probe and a user waiting for own CPUs is never satisfied; runs with a core lever

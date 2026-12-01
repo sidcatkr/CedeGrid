@@ -522,7 +522,7 @@ mod tests {
             let text = message_for(causes);
             assert!(text.contains("separate tasks"), "{text}");
             assert!(text.matches(". ").count() <= 1, "{text}");
-            for decoration in ['·', '•', '—', '|'] {
+            for decoration in ['\u{b7}', '\u{2022}', '\u{2014}', '|'] {
                 assert!(!text.contains(decoration), "{text}");
             }
         }

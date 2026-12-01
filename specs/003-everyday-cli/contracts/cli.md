@@ -5,7 +5,7 @@ and `top --json --follow`) and no other text on stdout. Errors go to stderr as
 `{"error": {"code": "...", "message": "..."}}` with a nonzero exit code.
 
 Text output follows the project's terminal rules: a plain title line, then labeled lines or
-aligned columns. No line joins its parts with a middle dot (`·`) or a similar decorative
+aligned columns. No line joins its parts with a middle dot (U+00B7) or a similar decorative
 separator (user, 2026-11-26).
 
 Every command, the hidden supervisor commands included, refuses at effective UID 0 (FR-082): one

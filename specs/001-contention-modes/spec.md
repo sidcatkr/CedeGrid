@@ -1913,7 +1913,7 @@ node reports with the expected per-resource values at each step.
   Yield First ≤ Neutral ≤ Performance. Configuration enforces it by construction: the margins
   are validated as Yield First ≥ Neutral ≥ Performance, with Yield First above Performance.
   Under contention Neutral holds the fair share and Performance takes no compute step, so its
-  running target is the whole capacity and its admission target, max(S, A − m_P·C) beside a
+  running target is the whole capacity and its admission target, max(S, A − m_P×C) beside a
   first-comer and the capacity less the reserve otherwise (006 FR-007), is at least Neutral's S. On memory, Yield First and Neutral give way at the floors and Performance does not
   (FR-023), so Yield First ≤ Neutral ≤ Performance still holds.
 - **FR-023**: No-harm floors MUST apply in every mode:

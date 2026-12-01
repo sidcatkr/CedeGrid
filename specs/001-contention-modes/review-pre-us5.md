@@ -124,20 +124,20 @@ Targets as reviewed (`src/contention.rs:650-717`). `C` is schedulable capacity a
 
 | State | Yield First | Neutral | Performance |
 |---|---|---|---|
-| CPU, GPU compute, not saturated, known | `A − m_YF·C` | `A` | `A − m_P·C` |
-| CPU saturated | `A − m_YF·C` | `S` | `A − m_P·C` |
-| GPU compute, unknown activity | `0` | `S` | `min(A − m_P·C, S)` |
-| RAM, VRAM, policy A | `A − m_YF·C` | `A` | `A` |
-| RAM, VRAM, policy B | `A − m_YF·C` | `max(A, S)` | `A` |
+| CPU, GPU compute, not saturated, known | `A − m_YF×C` | `A` | `A − m_P×C` |
+| CPU saturated | `A − m_YF×C` | `S` | `A − m_P×C` |
+| GPU compute, unknown activity | `0` | `S` | `min(A − m_P×C, S)` |
+| RAM, VRAM, policy A | `A − m_YF×C` | `A` | `A` |
+| RAM, VRAM, policy B | `A − m_YF×C` | `max(A, S)` | `A` |
 
 `YF ≤ N ≤ P` does not hold:
 
-1. Idle compute: N = `A` > P = `A − m_P·C`.
+1. Idle compute: N = `A` > P = `A − m_P×C`.
 2. Saturated CPU with a demanding external principal: N = `S` can exceed P. For example,
    C 8000 and E 6000 give S 4000 and P 1200.
 3. Saturated CPU with little external usage: YF can exceed N. For example, C 8000 and E 1500
    give YF 4500 and S 4000.
-4. Unknown GPU activity: P = `min(A − m_P·C, S)` < N = `S` whenever `A − m_P·C < S`.
+4. Unknown GPU activity: P = `min(A − m_P×C, S)` < N = `S` whenever `A − m_P×C < S`.
 5. Memory under Neutral policy B: N = `max(A, S)` > P = `A`.
 
 **Gap.** Part C replaces the targets (B4) and adds a property test over generated

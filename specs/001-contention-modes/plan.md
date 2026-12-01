@@ -323,7 +323,7 @@ Constitution 2.1.0 adds the work-conserving rule to Principle II. Each item land
   by capacity minus reserve minus external usage, so the idle reserve is the larger of the two.
   `cpu.reserve_physical_cores` defaults to 0.
 - **U3 Margins.** 15/5/2% on compute; Yield First 20% on memory.
-- **U4 Performance.** Contended target `max(S, A − m_P·C)`; unknown activity keeps `S`. A cap
+- **U4 Performance.** Contended target `max(S, A − m_P×C)`; unknown activity keeps `S`. A cap
   whose usage follows its target no longer escalates while the target moves down.
 - **U5 Probing.** `contention::probe_demand` keeps `DemandProbe` and satisfied records per
   compute resource in `PolicyEngine`; `contended()` ignores satisfied principals and

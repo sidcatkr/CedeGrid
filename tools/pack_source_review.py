@@ -213,6 +213,7 @@ ALLOWLIST = (
     'tests/managed_children.rs',
     'tests/managed_supervision.rs',
     'tests/namespace.rs',
+    'tests/no_separator_dots.rs',
     'tests/observability.rs',
     'tests/own_share.rs',
     'tests/own_cost.rs',

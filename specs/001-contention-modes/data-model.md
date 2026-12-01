@@ -293,16 +293,16 @@ as `m_YF ≥ m_N ≥ m_P` (FR-065).
 
 | Resource and state | Yield First | Neutral | Performance |
 |---|---|---|---|
-| CPU, GPU compute, contended | 0 for opportunistic work | `S` | `max(S, A − m_P·C)` |
-| CPU, GPU compute, contended, own usage above `C − m_YF·C` | `min(A − m_YF·C, S)` | `S` | `max(S, A − m_P·C)` |
-| CPU, GPU compute, contended while probing at `p` | `min(A − m_YF·C, p)` | `max(S, p)` | `max(S, A − m_P·C, p)` |
+| CPU, GPU compute, contended | 0 for opportunistic work | `S` | `max(S, A − m_P×C)` |
+| CPU, GPU compute, contended, own usage above `C − m_YF×C` | `min(A − m_YF×C, S)` | `S` | `max(S, A − m_P×C)` |
+| CPU, GPU compute, contended while probing at `p` | `min(A − m_YF×C, p)` | `max(S, p)` | `max(S, A − m_P×C, p)` |
 | CPU, GPU compute, unknown activity | 0 | `S` | `S` |
-| CPU, GPU compute, otherwise | `A − m_YF·C` | `A − m_N·C` | `A − m_P·C` |
-| RAM, GPU memory | `A − m_YF·C` | `A` | `A` |
+| CPU, GPU compute, otherwise | `A − m_YF×C` | `A − m_N×C` | `A − m_P×C` |
+| RAM, GPU memory | `A − m_YF×C` | `A` | `A` |
 
 `C` is the whole capacity for CPU; the explicit physical-core reserve applies as
 `min(target, C − reserve − E)`, so the idle reserve is the larger of the reserve and the margin
-(FR-067). While own work holds more than `C − m_YF·C`, saturation may be its own doing, so
+(FR-067). While own work holds more than `C − m_YF×C`, saturation may be its own doing, so
 Yield First caps to its margin first; activity of unknown amount still takes it to 0. `S`
 counts a satisfied principal at its satisfied demand. Targets never go below 0. Guaranteed CPU
 is never capped below its request. Neutral and Performance differ in idle margin (5% and 2%),

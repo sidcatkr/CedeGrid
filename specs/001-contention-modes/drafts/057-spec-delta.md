@@ -22,9 +22,9 @@ Figures marked *measured* come from the brief's table of 2026-11-13 or from
 
 | Resource and state | Yield First | Neutral | Performance |
 |---|---|---|---|
-| CPU, GPU compute, contended | 0 | `S` | `max(S, A − m_P·C)` |
+| CPU, GPU compute, contended | 0 | `S` | `max(S, A − m_P×C)` |
 | CPU, GPU compute, unknown activity | 0 | `S` | `S` |
-| CPU, GPU compute, otherwise | `A − m_YF·C` | `A − m_N·C` | `A − m_P·C` |
+| CPU, GPU compute, otherwise | `A − m_YF×C` | `A − m_N×C` | `A − m_P×C` |
 | Time-sliced GPU, m × k > E, a principal slice-bound | duty from the target | d0' (Neutral margin) | d0' (Performance margin) |
 | RAM, GPU memory, floor breach others caused | all own memory gives way | all own memory gives way | own memory above `S` gives way |
 | OOM mark (1000) | over-share tasks | over-share tasks | over-share tasks |
@@ -33,9 +33,9 @@ Figures marked *measured* come from the brief's table of 2026-11-13 or from
 
 | Resource and state | Performance running cap | Performance admission |
 |---|---|---|
-| CPU, GPU compute, contended | none | `max(S, A − m_P·C)` (unchanged) |
+| CPU, GPU compute, contended | none | `max(S, A − m_P×C)` (unchanged) |
 | CPU, GPU compute, unknown activity or unknown CPU telemetry | none; steps hold | none admitted (point 2, A) |
-| CPU, GPU compute, otherwise | none | `A − m_P·C` (point 3, A: the margin is admission only) |
+| CPU, GPU compute, otherwise | none | `A − m_P×C` (point 3, A: the margin is admission only) |
 | Time-sliced GPU | none; no duty, no re-measure window (point 4) | one more own process only while (m + 1) × k ≤ E or no counted principal is slice-bound |
 | RAM, GPU memory, floor breach others caused | nothing given up; save-progress to every own task (point 1, B) | nothing admitted while breached (unchanged) |
 | OOM mark (1000) | none, except `ram.prefer_own_oom_victim` (point 1, B) | — |
@@ -128,7 +128,7 @@ feeds the estimate and no re-measure window opens (w = 0)."
 every mode on memory: own memory above its fair share in every mode, and all own memory in Yield
 First and Neutral". New: "Under contention Neutral holds the fair share and Performance takes no
 compute step, so its running target is the whole capacity and its admission target,
-max(S, A − m_P·C), is at least Neutral's S. On memory, Yield First and Neutral give way at the
+max(S, A − m_P×C), is at least Neutral's S. On memory, Yield First and Neutral give way at the
 floors and Performance does not (FR-023), so Yield First ≤ Neutral ≤ Performance still holds."
 Under point 1 A the old memory clause stays.
 
