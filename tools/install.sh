@@ -3,7 +3,10 @@
 #
 # One pinned version: its tarball is checked against the release's SHA256SUMS before anything is
 # unpacked, and a mismatch, a missing checksum or a missing tool stops the install with nothing
-# installed. It needs no root and refuses to run as root.
+# installed. It needs no root and refuses to run as root. Both files come over https only, and a
+# redirect to anything else is refused. The checksums come from the same release as the tarball;
+# to check the release itself, download the tarball and run
+# `gh attestation verify <tarball> --repo sidcatkr/CedeGrid`.
 #
 #   curl -fsSL https://github.com/sidcatkr/CedeGrid/releases/download/v<version>/install.sh | sh
 #
@@ -34,16 +37,25 @@ else
 fi
 
 base=${CEDEGRID_RELEASE_URL:-https://github.com/sidcatkr/CedeGrid/releases/download/v$version}
+# The one protocol the download and every redirect may use: https, or http for a test server on
+# this host's loopback.
 case $base in
-https://*) ;;
-http://127.0.0.1:* | http://localhost:*) ;;
+https://*) scheme=https ;;
+http://127.0.0.1:* | http://localhost:*) scheme=http ;;
 *) fail "the release URL must use https" ;;
 esac
 
 if command -v curl >/dev/null 2>&1; then
-	fetch() { curl -fsSL --proto '=https,http' -o "$2" "$1"; }
+	fetch() { curl -fsSL --proto "=$scheme" --proto-redir "=$scheme" -o "$2" "$1"; }
 elif command -v wget >/dev/null 2>&1; then
-	fetch() { wget -q -O "$2" "$1"; }
+	if [ "$scheme" = https ]; then
+		# Without this option wget would follow a redirect to http.
+		wget --help 2>&1 | grep -q -- '--https-only' ||
+			fail "this wget cannot refuse a redirect to http; install curl"
+		fetch() { wget -q --https-only -O "$2" "$1"; }
+	else
+		fetch() { wget -q -O "$2" "$1"; }
+	fi
 else
 	fail "neither curl nor wget is on PATH"
 fi
@@ -63,7 +75,15 @@ trap 'rm -rf "$work"' EXIT INT TERM
 fetch "$base/SHA256SUMS" "$work/SHA256SUMS" || fail "SHA256SUMS could not be downloaded from $base"
 fetch "$base/$tarball" "$work/$tarball" || fail "$tarball could not be downloaded from $base"
 
-expected=$(grep "  $tarball\$" "$work/SHA256SUMS" | cut -d ' ' -f 1 || true)
+# The line whose name is exactly the tarball's, compared as text, not as a pattern. Two such
+# lines, or a sum that is not hex, count as none.
+expected=
+while read -r sum name; do
+	if [ "$name" = "$tarball" ]; then expected="${expected:+$expected }$sum"; fi
+done <"$work/SHA256SUMS"
+case $expected in
+*[!0-9a-f]*) expected= ;;
+esac
 [ -n "$expected" ] || fail "SHA256SUMS has no line for $tarball"
 actual=$(digest "$work/$tarball")
 [ "$actual" = "$expected" ] || fail "$tarball does not match its SHA256SUMS line"

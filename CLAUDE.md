@@ -99,7 +99,9 @@ The [constitution](.specify/memory/constitution.md) is binding. `docs/guarantees
 the support boundary. In short:
 
 - CedeGrid acts only on processes it launched and verified. It never signals, renices,
-  throttles, pauses, moves or adopts any other process, and never acts on a persisted PID.
+  throttles, pauses, moves or adopts any other process, and never acts on a persisted PID
+  alone: restart recovery re-opens a recorded identity (PID, start time, boot ID, IDs) through
+  a pidfd and signals only through it.
 - Harm is measured against the same own work run without CedeGrid, and Performance must do
   better for own work than that baseline. Yield First and Neutral give capacity back first;
   Performance and Aggressive hold back only at admission. Own priority is never raised above

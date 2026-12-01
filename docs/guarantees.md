@@ -1166,6 +1166,8 @@ process a pidfd first, then its start time and real, effective and saved IDs thr
 equal to the record and its boot unchanged, then alive through the pidfd, then SIGCONT for
 Guaranteed work or SIGKILL for Opportunistic work through that pidfd. A process that fails a
 check is never signalled; the counts go to the run's recovery record and an event (FR-088).
+The record is a file of the run's own account, so these checks guard against a reused PID and
+another account's process, not against that account's own code rewriting it.
 A member the supervisor found and stopped in the instant it died can be missed, and stays
 stopped until an agent runs. The workload leads a session of its own, so no exit orphans its
 process group into SIGHUP, and standalone `supervise` drains its run on SIGINT. Any

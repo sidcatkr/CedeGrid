@@ -117,8 +117,10 @@ downloads the published `cedegrid.rb` and `SHA256SUMS`, checks the formula with
 the release environment: a fine-grained token for that repository alone, with read and write
 access to its contents. It is a job of its own, so it can be re-run alone. crates.io gets this
 commit's crate for `cargo install --locked cedegrid` when the `publish_crate` input is also set,
-after the GitHub Release exists; it needs the `CARGO_REGISTRY_TOKEN` secret in the release
-environment and the crate name on crates.io.
+after the GitHub Release exists, in a job of its own with read-only repository access; it needs
+the `CARGO_REGISTRY_TOKEN` secret in the release environment and the crate name on crates.io.
+The job builds and checks the package first, without the token, and then uploads it without
+building again.
 
 ## Migration and retained limits
 

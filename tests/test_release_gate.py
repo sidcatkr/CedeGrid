@@ -451,14 +451,26 @@ class WorkflowTests(unittest.TestCase):
         # 003 T107: the second channel runs only on the owner's release go, after the release.
         source = (REPOSITORY / '.github/workflows/release.yml').read_text()
         self.assertRegex(source, r'publish_crate:\n(?:\s+\w+: .*\n)*?\s+default: false\n')
-        steps = source.split('\n      - ')
-        crate = [step for step in steps if 'cargo +' in step and ' publish' in step]
-        self.assertEqual(len(crate), 1)
-        self.assertIn('if: inputs.publish && inputs.publish_crate', crate[0])
-        self.assertIn('publish --locked', crate[0])
-        release = [index for index, step in enumerate(steps) if "'gh','release','create'" in step]
-        self.assertEqual(len(release), 1)
-        self.assertGreater(steps.index(crate[0]), release[0])
+        # A job of its own after the release: the registry token never shares a job with the
+        # release's write and signing permissions, and the package is built and checked in a
+        # step without the token, so no dependency build script runs beside it.
+        job = source[source.index('\n  crate:\n'):source.index('\n  # The tap behind')]
+        self.assertIn('    needs: release\n', job)
+        self.assertIn('    if: inputs.publish && inputs.publish_crate\n', job)
+        self.assertIn('    permissions:\n      contents: read\n', job)
+        for forbidden in ('contents: write', 'id-token', 'attestations', 'GH_TOKEN'):
+            self.assertNotIn(forbidden, job)
+        steps = job.split('\n      - ')
+        check = [index for index, step in enumerate(steps) if ' package --locked' in step]
+        upload = [index for index, step in enumerate(steps) if ' publish --locked' in step]
+        self.assertEqual((len(check), len(upload)), (1, 1))
+        self.assertLess(check[0], upload[0])
+        self.assertNotIn('CARGO_REGISTRY_TOKEN', steps[check[0]])
+        self.assertIn('secrets.CARGO_REGISTRY_TOKEN', steps[upload[0]])
+        self.assertIn('publish --locked --no-verify', steps[upload[0]])
+        self.assertEqual(source.count('secrets.CARGO_REGISTRY_TOKEN'), 1)
+        release = source[source.index('\n  release:\n'):source.index('\n  crate:\n')]
+        self.assertNotIn('CARGO_REGISTRY_TOKEN', release)
 
     def test_the_tap_is_updated_after_the_release_and_only_when_publishing(self):
         source = (REPOSITORY / '.github/workflows/release.yml').read_text()

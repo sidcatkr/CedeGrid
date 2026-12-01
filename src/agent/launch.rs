@@ -148,6 +148,16 @@ async fn materialize_cached(
     Ok(())
 }
 
+/// Whether an assignment ID is safe as one path component: letters, digits, `.`, `_` and `-`,
+/// and not a name that means this directory or its parent.
+pub(super) fn safe_assignment_id(id: &str) -> bool {
+    !id.is_empty()
+        && !matches!(id, "." | "..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 async fn download_inputs(
     client: &NodeClient,
     assignment: &Assignment,
@@ -263,14 +273,16 @@ pub(super) async fn start_assignment(
         "this run's environment values were lost when the agent restarted; start it again"
     );
     ensure!(
-        !assignment.request.assignment_id.is_empty()
-            && assignment
-                .request
-                .assignment_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+        safe_assignment_id(&assignment.request.assignment_id),
         "unsafe assignment identity"
     );
+    // Each named input's hash becomes a file name: checked before any path is built from it.
+    for artifact in &assignment.request.input_artifacts {
+        ensure!(
+            artifact.sha256.len() == 64 && artifact.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid named input"
+        );
+    }
     let output = config
         .state_dir
         .join("attempts")
@@ -691,6 +703,18 @@ mod tests {
     use super::*;
     use crate::contention::{ContentionMode, ResourceKind};
     use crate::execution_model::{JobContention, LaunchRequest};
+
+    /// An assignment ID becomes a directory name under the state directory: `.` and `..` pass
+    /// the character check and are refused by name.
+    #[test]
+    fn an_assignment_id_is_one_safe_path_component() {
+        for id in ["0b5e0e9c-6d1f-4c1e-9d0a-1f2e3d4c5b6a", "run-1", "a.b_c"] {
+            assert!(safe_assignment_id(id), "{id}");
+        }
+        for id in ["", ".", "..", "a/b", "a b", "../x", "a\0"] {
+            assert!(!safe_assignment_id(id), "{id:?}");
+        }
+    }
 
     /// `threads = "auto"` fills in the thread counts the run did not set and keeps the ones
     /// it set (003 FR-061).

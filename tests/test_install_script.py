@@ -120,6 +120,21 @@ class InstallScriptTest(unittest.TestCase):
         self.assertIn('no line for', result.stderr)
         self.assertFalse(self.installed().exists())
 
+    def test_two_checksum_lines_for_the_tarball_install_nothing(self):
+        # The name is matched as text, once: a second line, or a name that only matches as a
+        # pattern, gives no checksum to trust.
+        other = hashlib.sha256(b'other').hexdigest()
+        doubled = self.sums + f'{other}  {TARBALL}\n'.encode()
+        result = self.run_script({TARBALL: self.archive, 'SHA256SUMS': doubled}, self.path())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('no line for', result.stderr)
+        self.assertFalse(self.installed().exists())
+        lookalike = self.sums.replace(b'.tar.gz', b'xtarxgz')
+        result = self.run_script({TARBALL: self.archive, 'SHA256SUMS': lookalike}, self.path())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('no line for', result.stderr)
+        self.assertFalse(self.installed().exists())
+
     def test_without_a_checksum_tool_it_installs_nothing(self):
         result = self.run_script({TARBALL: self.archive, 'SHA256SUMS': self.sums},
                                  self.path(leave_out=('sha256sum', 'shasum')))
