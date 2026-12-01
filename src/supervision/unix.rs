@@ -612,7 +612,31 @@ impl Drop for DrainDirectory {
 }
 
 struct OutputCapture {
-    readers: Vec<std::thread::JoinHandle<CaptureEnd>>,
+    /// Each stream's reader, and whether the stream has ended.
+    readers: Vec<(
+        std::thread::JoinHandle<CaptureEnd>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )>,
+}
+
+/// A stream that says, outside its reader's thread, when it has ended.
+struct EndSeen<R> {
+    inner: R,
+    ended: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<R: Read> Read for EndSeen<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buffer);
+        match &read {
+            Ok(0) => self.ended.store(true, std::sync::atomic::Ordering::SeqCst),
+            Err(error) if error.kind() != io::ErrorKind::Interrupted => {
+                self.ended.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            _ => {}
+        }
+        read
+    }
 }
 
 /// How a capture of one stream ended: what its files hold, what it holds in the spool ledger,
@@ -987,7 +1011,12 @@ impl OutputCapture {
         publication: Option<crate::publication::NativePublisherSettings>,
         limits: crate::config::LogsConfig,
     ) -> Result<Self> {
-        let capture = |mut reader: Box<dyn Read + Send>, name: &str| -> Result<_> {
+        let capture = |reader: Box<dyn Read + Send>, name: &str| -> Result<_> {
+            let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut reader = EndSeen {
+                inner: reader,
+                ended: std::sync::Arc::clone(&ended),
+            };
             let mut files = RotatingFiles::create(directory, name, limits.keep)?;
             let guard = guard.clone();
             let mut charge = publication
@@ -1000,7 +1029,7 @@ impl OutputCapture {
                     )
                 })
                 .transpose()?;
-            Ok(std::thread::Builder::new()
+            let handle = std::thread::Builder::new()
                 .name("cedegrid-log-drain".into())
                 .spawn(move || -> CaptureEnd {
                     let _guard = guard;
@@ -1023,7 +1052,8 @@ impl OutputCapture {
                         end.error = Some(format!("{error:#}"));
                     }
                     end
-                })?)
+                })?;
+            Ok((handle, ended))
         };
         Ok(Self {
             readers: vec![
@@ -1032,15 +1062,19 @@ impl OutputCapture {
             ],
         })
     }
-    /// Wait for both readers, at most `wait` in all; their ends combined. Only a reader that
-    /// panicked is an error. A stream's writing end can outlive the run, because its code may
-    /// have handed it to a process outside the run's family: such a reader is left unfinished
-    /// and named, and what it reserved stays charged.
+    /// Wait for both readers; their ends combined. Only a reader that panicked is an error.
+    /// A stream's writing end can outlive the run, because its code may have handed it to a
+    /// process outside the run's family. So a stream that has not ended within `wait` is
+    /// left unfinished and named, and what it reserved stays charged. A stream that has ended
+    /// is always waited for: what is left then is writing its backlog to disk, however slow.
     fn finish(self, wait: Duration) -> Result<CaptureEnd> {
+        use std::sync::atomic::Ordering;
         let deadline = Instant::now() + wait;
         let mut total = CaptureEnd::default();
-        for reader in self.readers {
-            while !reader.is_finished() && Instant::now() < deadline {
+        for (reader, ended) in self.readers {
+            while !reader.is_finished()
+                && (ended.load(Ordering::SeqCst) || Instant::now() < deadline)
+            {
                 std::thread::sleep(Duration::from_millis(5));
             }
             if !reader.is_finished() {
