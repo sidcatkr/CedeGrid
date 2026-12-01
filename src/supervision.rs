@@ -1342,6 +1342,57 @@ pub mod control_socket {
         }
     }
 
+    /// Connects without waiting. A listener whose queue is full is not accepting, and the
+    /// caller is the agent's loop: it gets an error at once and tries again later.
+    fn connect_now(path: &Path) -> std::io::Result<UnixStream> {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        // SAFETY: an all-zero sockaddr_un is a valid value to fill in.
+        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        // One byte stays zero as the path's end.
+        if bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "control socket path does not fit a socket address",
+            ));
+        }
+        for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+            *slot = *byte as libc::c_char;
+        }
+        #[cfg(target_os = "linux")]
+        let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+        #[cfg(not(target_os = "linux"))]
+        let kind = libc::SOCK_STREAM;
+        // SAFETY: plain arguments; the result is checked.
+        let fd = unsafe { libc::socket(libc::AF_UNIX, kind, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: a successful socket returns a new descriptor the stream now owns.
+        let stream = unsafe { UnixStream::from_raw_fd(fd) };
+        #[cfg(not(target_os = "linux"))]
+        // SAFETY: a valid descriptor and a plain flag.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        stream.set_nonblocking(true)?;
+        // SAFETY: a valid descriptor and an initialized address of the given size.
+        let connected = unsafe {
+            libc::connect(
+                fd,
+                (&address as *const libc::sockaddr_un).cast(),
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        if connected != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        stream.set_nonblocking(false)?;
+        Ok(stream)
+    }
+
     /// The longest hello reply read; the supervisor's is a few bytes.
     const HELLO_REPLY_MAX: usize = 4096;
 
@@ -1355,7 +1406,7 @@ pub mod control_socket {
     /// the token goes to it: this account's, and on Linux the supervisor's own process. The
     /// reply is read up to its line end, within one bounded wait.
     pub fn connect_to(path: &Path, token: &str, supervisor: Option<u32>) -> Result<UnixStream> {
-        let mut stream = UnixStream::connect(path)?;
+        let mut stream = connect_now(path)?;
         ensure!(
             peer_is(&stream, supervisor),
             "the control socket's other end is not the supervisor"

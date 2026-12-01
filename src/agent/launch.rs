@@ -528,7 +528,7 @@ pub(super) async fn start_assignment(
     });
     Ok(ChildSlot {
         child: SupervisorProcess::Owned(child),
-        input: input.map(|i| Box::new(i) as Box<dyn Write + Send>),
+        input: input.map(|i| Box::new(i) as Box<dyn ControlLine>),
         events,
         assignment,
         output_dir: output,
@@ -547,6 +547,7 @@ pub(super) async fn start_assignment(
         hint_ready: false,
         observes_drain: false,
         drain_sent_at: None,
+        control_stalled: false,
         drain_unsent: false,
         drain_undelivered: false,
         drain_cause: None,

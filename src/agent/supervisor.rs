@@ -573,7 +573,7 @@ pub fn assignment_supervisor(spec_path: &Path) -> Result<()> {
     // The outcome files are authoritative; an event nobody receives is not an error.
     let result = match result {
         Ok(outcome) => {
-            write_json_new(&spec.output_dir.join("execution-outcome.json"), &outcome)?;
+            write_json_replacing(&spec.output_dir.join("execution-outcome.json"), &outcome)?;
             let _ = control.send_event(&Event::Finished { outcome });
             Ok(())
         }

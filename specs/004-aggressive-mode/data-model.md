@@ -37,9 +37,11 @@ otherwise. Memory, both forms: Performance's.
 | `allowance_set_at_unix_ms` | the allowance record's time at the launch check |
 | `started_unix_ms` | when the run started unprotected |
 
-States: requested → checked at launch → active → ended. Active ends with the run, including its
-retries. A refused request never becomes active. A drained and retried run keeps its grant. A new
-run needs new fields.
+States: requested → checked at launch → active → ended. A grant becomes active when its launch
+is authorized. Active ends with the run, including its retries: when one of its attempts
+finishes with its result taken, and when the allowance is turned off while the run has no
+unreleased attempt on the host. A refused request never becomes active. A drained and retried
+run keeps its grant. A new run needs new fields.
 
 ## Allowance (per host, in the agent's `state.sqlite3`, its own table)
 
@@ -53,7 +55,8 @@ run needs new fields.
 - Reads fail closed. A missing or corrupt database, a missing table, a read error, or a schema
   this build doesn't read all count as off.
 - A restore from backup resets it to off.
-- Turning it off leaves active grants running and refuses new ones.
+- Turning it off leaves a run with an unreleased attempt its grant, ends every other started
+  grant and refuses new ones.
 
 ## Administrator policy (System mode, extended)
 

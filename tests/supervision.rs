@@ -2243,6 +2243,34 @@ mod control_socket {
         assert_eq!(next(&rx), Line::Detached);
         assert!(!sink.write_line("nobody"));
     }
+
+    /// The client checks the socket's other end before it sends the token: this account's,
+    /// and on Linux the process it expects to be listening. A path with no listener fails at
+    /// once.
+    #[test]
+    fn the_client_sends_its_token_only_to_the_supervisor_it_expects() {
+        use cedegrid::supervision::control_socket::connect_to;
+        let token = token().unwrap();
+        let listener = Listener::bind(token.clone()).unwrap();
+        let path = listener.path().to_owned();
+        let (tx, rx) = mpsc::channel();
+        let _sink = listener.serve(move |line| {
+            let _ = tx.send(line);
+        });
+        #[cfg(target_os = "linux")]
+        {
+            let error = connect_to(&path, &token, Some(1)).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("not the supervisor"),
+                "{error:#}"
+            );
+            // The token never went out, so no controller attached.
+            assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        }
+        let _stream = connect_to(&path, &token, Some(std::process::id())).unwrap();
+        assert_eq!(next(&rx), Line::Attached);
+        assert!(connect_to(&path.with_extension("absent"), &token, None).is_err());
+    }
 }
 
 /// OOM order by fault (FR-023): own work launches at its baseline, recorded before EXEC;

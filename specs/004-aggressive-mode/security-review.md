@@ -23,7 +23,11 @@ candidate's commit, and this list is updated at that commit.
 5. A run that started unprotected on this host keeps the allowance it started under for its
    later attempts here, after the allowance is turned off. The cap and the key are still checked
    on every attempt, a database that cannot be read refuses, and a restore forgets every started
-   grant. A new run reads the host's allowance.
+   grant. A new run reads the host's allowance. A started grant is recorded when its launch is
+   authorized. It ends when an attempt of its run finishes with its result taken, and when the
+   allowance is turned off while the run has no unreleased attempt here (2026-12-02 scan, A4).
+   The allowance and the grants are rows in the account's own database: they guard against a
+   mistake, and code already running as the account can write them.
 6. Memory, the floors, unknown activity, the no-priority-raise rule and the operator envelope are
    unchanged by either form (FR-006, FR-010, FR-017). 006's priority over plain users is a
    separate install option with its own policy key and weight; no unprotected field reaches it.

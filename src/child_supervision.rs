@@ -61,6 +61,9 @@ struct ChildServer {
     /// When this stretch of the children's lock refusals began, and whether it was reported.
     records_since: Option<Instant>,
     records_reported: bool,
+    /// Reservations whose gate was never spawned. Each left its request in the journal, so
+    /// they count toward the lifetime limit like a child that ran.
+    failed_spawns: usize,
 }
 impl ChildServer {
     fn new(parent: &LaunchRequest, generation: u64, setup: GateSetup, journal: &dyn ExecutionJournal) -> Result<Option<Self>> {
@@ -105,6 +108,7 @@ impl ChildServer {
             records_retry_at: None,
             records_since: None,
             records_reported: false,
+            failed_spawns: 0,
         }))
     }
     /// Waits for the publisher started with the server; user code never runs before it is open
@@ -415,7 +419,8 @@ impl ChildServer {
                                 return Ok(child_response(&record));
                             }
                             ensure!(
-                                self.children.len() < usize::from(self.parent.managed_child_limit),
+                                self.children.len() + self.failed_spawns
+                                    < usize::from(self.parent.managed_child_limit),
                                 "allocation managed child lifetime limit reached"
                             );
                             authorize(&request)?;
@@ -439,6 +444,7 @@ impl ChildServer {
                                     Ok(child_response(&record))
                                 }
                                 Err(e) => {
+                                    self.failed_spawns += 1;
                                     journal.transition_managed_child(
                                         &record.child_id,
                                         ChildPhase::Released,
@@ -761,7 +767,9 @@ impl MediatedChild {
                 return Ok(());
             }
             if let Some(logs) = self.capture.take()
-                && let Some(error) = logs.finish()?.error
+                && let Some(error) = logs
+                    .finish(Duration::from_millis(options.release_confirm_timeout_ms))?
+                    .error
             {
                 report("log_capture_failed", &self.id, error);
             }

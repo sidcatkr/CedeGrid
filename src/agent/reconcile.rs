@@ -285,6 +285,7 @@ fn reattach_supervisor(config: &Config, record: &ExecutionRecord) -> Result<Chil
         hint_ready: false,
         observes_drain: false,
         drain_sent_at: None,
+        control_stalled: false,
         drain_unsent: false,
         drain_undelivered: false,
         drain_cause: None,

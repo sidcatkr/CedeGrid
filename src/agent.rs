@@ -422,6 +422,23 @@ fn regular_file_or_clear(path: &Path) -> Result<bool> {
         Err(error) => Err(error.into()),
     }
 }
+/// Writes a record over whatever holds its name, through a new file renamed into place. Its
+/// writer is the record's only author: a file a run's code put at the name first neither
+/// stops the write nor stands in for the record.
+fn write_json_replacing(path: &Path, value: &impl Serialize) -> Result<()> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".new");
+    let temporary = PathBuf::from(temporary);
+    if regular_file_or_clear(&temporary)? {
+        fs::remove_file(&temporary)?;
+    }
+    write_json_new(&temporary, value)?;
+    // A rename replaces a file or a link; a directory or FIFO at the name goes first.
+    regular_file_or_clear(path)?;
+    fs::rename(&temporary, path)?;
+    File::open(path.parent().context("missing parent")?)?.sync_all()?;
+    Ok(())
+}
 /// Writes a record once: an existing regular file stays, anything else at the name is replaced.
 fn write_json_once(path: &Path, value: &impl Serialize) -> Result<()> {
     if regular_file_or_clear(path)? {
@@ -757,10 +774,55 @@ impl SupervisorProcess {
         }
     }
 }
+/// A supervisor's control line, as the agent writes it.
+trait ControlLine: Write + Send {
+    /// Whether a write of one pipe buffer's worth would not wait, within `wait`. A writer
+    /// without a descriptor is always ready.
+    fn writable_within(&self, _wait: Duration) -> bool {
+        true
+    }
+}
+
+/// Whether `fd` takes a write without waiting, within `wait`. A closed far end counts as
+/// ready: the write then reports it.
+#[cfg(unix)]
+fn writable_within(fd: std::os::fd::RawFd, wait: Duration) -> bool {
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let millis = libc::c_int::try_from(wait.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: one valid pollfd and a bounded timeout.
+    unsafe { libc::poll(&mut poll, 1, millis) > 0 }
+}
+
+#[cfg(unix)]
+impl ControlLine for std::process::ChildStdin {
+    fn writable_within(&self, wait: Duration) -> bool {
+        use std::os::fd::AsRawFd;
+        writable_within(self.as_raw_fd(), wait)
+    }
+}
+
+#[cfg(unix)]
+impl ControlLine for std::os::unix::net::UnixStream {
+    fn writable_within(&self, wait: Duration) -> bool {
+        use std::os::fd::AsRawFd;
+        writable_within(self.as_raw_fd(), wait)
+    }
+}
+
+#[cfg(not(unix))]
+impl ControlLine for std::process::ChildStdin {}
+
 struct ChildSlot {
     child: SupervisorProcess,
     /// None once closed; closing it without Drain is agent loss, never a drain.
-    input: Option<Box<dyn Write + Send>>,
+    input: Option<Box<dyn ControlLine>>,
+    /// The supervisor did not read its control line in time. While this holds, a line is
+    /// tried only if it can be written at once.
+    control_stalled: bool,
     events: mpsc::Receiver<std::result::Result<Event, String>>,
     assignment: Assignment,
     output_dir: PathBuf,
@@ -989,6 +1051,20 @@ impl Drop for ChildSlot {
         }
     }
 }
+/// The longest one control line waits for its supervisor to read. A supervisor that is
+/// stopped or stuck must not hold the agent's loop, which decides for every other run.
+const CONTROL_LINE_WAIT: Duration = Duration::from_millis(500);
+
+/// The bytes written after each readiness check: what a pipe that reports room always takes.
+#[cfg(unix)]
+const CONTROL_LINE_CHUNK: usize = libc::PIPE_BUF;
+#[cfg(not(unix))]
+const CONTROL_LINE_CHUNK: usize = 512;
+
+/// Writes one control line. The line is sent in pieces, each after the pipe reports room, so
+/// no write waits on a supervisor that stopped reading. A line that cannot start in time is
+/// dropped with an error and the pipe stays open. A line cut off half way has lost the pipe's
+/// framing: the pipe is closed, which the supervisor reads as the agent lost.
 fn send(slot: &mut ChildSlot, message: &Control) -> Result<()> {
     let input = slot.input.as_mut().ok_or_else(|| {
         std::io::Error::new(
@@ -996,10 +1072,45 @@ fn send(slot: &mut ChildSlot, message: &Control) -> Result<()> {
             "supervisor control pipe closed",
         )
     })?;
-    // One write for the whole line: the pipe is unbuffered.
     let mut line = serde_json::to_vec(message)?;
     line.push(b'\n');
-    input.write_all(&line)?;
+    let deadline = Instant::now() + CONTROL_LINE_WAIT;
+    let mut written = 0;
+    let stalled = loop {
+        if written == line.len() {
+            break false;
+        }
+        // After one missed line the next ones do not wait again until the pipe has room.
+        let wait = if slot.control_stalled {
+            Duration::ZERO
+        } else {
+            deadline.saturating_duration_since(Instant::now())
+        };
+        if !input.writable_within(wait) {
+            break true;
+        }
+        let end = line.len().min(written + CONTROL_LINE_CHUNK);
+        match input.write(&line[written..end]) {
+            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()),
+            Ok(count) => {
+                written += count;
+                slot.control_stalled = false;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    };
+    if stalled {
+        slot.control_stalled = true;
+        if written > 0 {
+            slot.input = None;
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the supervisor is not reading its control line",
+        )
+        .into());
+    }
     input.flush()?;
     Ok(())
 }
@@ -2527,6 +2638,7 @@ mod drain_tests {
     #[test]
     fn a_supervisor_message_is_one_write() {
         struct Counter(std::sync::Arc<std::sync::Mutex<Vec<usize>>>);
+        impl ControlLine for Counter {}
         impl Write for Counter {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
                 self.0.lock().unwrap().push(bytes.len());
@@ -2557,6 +2669,49 @@ mod drain_tests {
         assert_eq!(writes.len(), 1, "{writes:?}");
     }
 
+    /// A supervisor that stops reading does not hold the agent's loop. Once its pipe is full a
+    /// line is given up within the bound, later lines are not waited for at all, and the pipe
+    /// stays open because no line was cut off half way.
+    #[test]
+    fn a_control_line_does_not_wait_on_a_supervisor_that_stopped_reading() {
+        // `sleep` never reads its input, as a stopped supervisor never does.
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exec sleep 20")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let mut slot = slot_with(child, input);
+        let line = Control::Drain { cause: None };
+        let mut sent = 0u32;
+        let (error, waited) = loop {
+            let started = Instant::now();
+            match send(&mut slot, &line) {
+                Ok(()) => sent += 1,
+                Err(error) => break (error, started.elapsed()),
+            }
+            assert!(sent < 1_000_000, "the pipe never filled");
+        };
+        assert!(sent > 0);
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(std::io::ErrorKind::TimedOut),
+            "{error:#}"
+        );
+        assert!(waited >= CONTROL_LINE_WAIT, "{waited:?}");
+        assert!(waited < CONTROL_LINE_WAIT * 4, "{waited:?}");
+        assert!(slot.control_stalled);
+        let started = Instant::now();
+        assert!(send(&mut slot, &line).is_err());
+        assert!(started.elapsed() < CONTROL_LINE_WAIT / 2);
+        assert!(slot.input.is_some());
+        if let SupervisorProcess::Owned(child) = &mut slot.child {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+    }
+
     /// A drain to a closed pipe is left alone: the supervisor is gone or handles agent loss
     /// itself, so nothing is sent again and no failed send is reported; a launch burst once
     /// reported 40 such drains.
@@ -2566,6 +2721,7 @@ mod drain_tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct Closed(Arc<AtomicUsize>);
+        impl ControlLine for Closed {}
         impl Write for Closed {
             fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
                 self.0.fetch_add(1, Ordering::SeqCst);
@@ -2632,6 +2788,7 @@ mod drain_tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
         struct Flaky(Arc<AtomicBool>, Arc<Mutex<Vec<String>>>);
+        impl ControlLine for Flaky {}
         impl Write for Flaky {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
                 if self.0.load(Ordering::SeqCst) {
@@ -2719,6 +2876,7 @@ mod drain_tests {
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
         Option<std::io::ErrorKind>,
     );
+    impl ControlLine for Counting {}
     impl Write for Counting {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2900,6 +3058,7 @@ mod drain_tests {
             hint_ready: false,
             observes_drain: false,
             drain_sent_at: None,
+            control_stalled: false,
             drain_unsent: false,
             drain_undelivered: false,
             drain_cause: None,

@@ -688,9 +688,21 @@ impl RotatingFiles {
     /// rotation removed are gone for good before their charge is released. A rotation itself
     /// never waits for the disk.
     fn sync(&self) -> io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
         self.file.sync_all()?;
         for index in 1..=self.rotated {
-            File::open(self.path(index))?.sync_all()?;
+            // A run's code can put a link or a FIFO at a rotated file's name. The open neither
+            // follows the one nor waits on the other, and only a regular file is flushed.
+            let rotated = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(self.path(index));
+            match rotated {
+                Ok(file) if file.metadata()?.is_file() => file.sync_all()?,
+                Ok(_) => {}
+                Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {}
+                Err(error) => return Err(error),
+            }
         }
         File::open(&self.directory)?.sync_all()
     }
@@ -1020,10 +1032,23 @@ impl OutputCapture {
             ],
         })
     }
-    /// Wait for both readers; their ends combined. Only a reader that panicked is an error.
-    fn finish(self) -> Result<CaptureEnd> {
+    /// Wait for both readers, at most `wait` in all; their ends combined. Only a reader that
+    /// panicked is an error. A stream's writing end can outlive the run, because its code may
+    /// have handed it to a process outside the run's family: such a reader is left unfinished
+    /// and named, and what it reserved stays charged.
+    fn finish(self, wait: Duration) -> Result<CaptureEnd> {
+        let deadline = Instant::now() + wait;
         let mut total = CaptureEnd::default();
         for reader in self.readers {
+            while !reader.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if !reader.is_finished() {
+                total.error.get_or_insert_with(|| {
+                    "a captured stream was still open after the run ended; its capture was left unfinished".into()
+                });
+                continue;
+            }
             let end = reader
                 .join()
                 .map_err(|_| anyhow::anyhow!("log drain thread panicked"))?;
@@ -1067,9 +1092,20 @@ fn apply_control_commands(
                     lifecycle.cap_lease_remaining(polled_at, remaining_ms);
                 }
             }
-            SupervisorCommand::Drain => lifecycle.request_drain(elapsed),
-            SupervisorCommand::Terminate => lifecycle.force_terminate(elapsed),
-            SupervisorCommand::AgentLost => lifecycle.agent_failed(elapsed),
+            // A raise is renewed by the agent every interval. It ends with the run's authority
+            // and with the agent, without waiting for a line that may never come (006 FR-018).
+            SupervisorCommand::Drain => {
+                lifecycle.request_drain(elapsed);
+                runtime.push(SupervisorCommand::Nice { value: None });
+            }
+            SupervisorCommand::Terminate => {
+                lifecycle.force_terminate(elapsed);
+                runtime.push(SupervisorCommand::Nice { value: None });
+            }
+            SupervisorCommand::AgentLost => {
+                lifecycle.agent_failed(elapsed);
+                runtime.push(SupervisorCommand::Nice { value: None });
+            }
             command @ (SupervisorCommand::Adjust { .. }
             | SupervisorCommand::Query
             | SupervisorCommand::Allowance { .. }
@@ -1507,6 +1543,10 @@ fn apply_runtime_commands(
                 });
             }
             SupervisorCommand::Nice { value } => {
+                // Nothing is raised and nothing is asked: no baseline is taken.
+                if value.is_none() && nice.raised.is_none() {
+                    continue;
+                }
                 // The launch value is every member's baseline: the one the gate verified, else
                 // the leader's main thread at the first raise, which the gate left as inherited
                 // (006 FR-016).
@@ -2262,7 +2302,6 @@ pub(super) fn supervise(
         record.detail =
             "Durable authorization committed before sending EXEC to the blocked gate".into();
         journal.transition(&record)?;
-        exec_sent = true;
         // Every descendant starts after this, and no child the supervisor has now is one.
         #[cfg(target_os = "linux")]
         {
@@ -2283,6 +2322,9 @@ pub(super) fn supervise(
             exec_line(start_cores.as_deref())?.as_bytes(),
             deadline,
         )?;
+        // Set only once the whole line is written: a write that fails leaves the gate without
+        // its line end, so it never runs user code and the error path may kill it.
+        exec_sent = true;
         crate::supervision::launch_trace("exec_sent", &request.assignment_id);
         if let Some(cpus) = start_cores {
             // The supervisor's own mask stays one of the lever's: managed children inherit it,
@@ -2443,7 +2485,9 @@ pub(super) fn supervise(
                 && descendants.members().next().is_none()
             {
                 let logs = match capture.take() {
-                    Some(logs) => logs.finish()?,
+                    Some(logs) => {
+                        logs.finish(Duration::from_millis(options.release_confirm_timeout_ms))?
+                    }
                     None => CaptureEnd::default(),
                 };
                 if let Some(error) = &logs.error {
@@ -2513,6 +2557,10 @@ pub(super) fn supervise(
                 lifecycle.request_drain(elapsed);
             }
             let phase = lifecycle.tick(elapsed);
+            // A drain that began on its own, as at lease expiry, ends a raise too.
+            if phase != LifecyclePhase::Running && nice.raised.is_some() {
+                runtime.push(SupervisorCommand::Nice { value: None });
+            }
             if let Some(server) = &mut children {
                 let accepting = phase == LifecyclePhase::Running && leader_status.is_none();
                 let mut authorize_child = |request: &LaunchRequest| -> Result<()> {
@@ -2996,6 +3044,16 @@ pub(super) fn supervise(
                             break;
                         }
                     }
+                }
+                // Never leave a family at a raise either: no agent line reaches it after this.
+                if let (Some(from), Some(baseline)) = (nice.raised.take(), nice.baseline) {
+                    let change =
+                        renice_family(&family.identities(), from, baseline, &mut nice.misdirected);
+                    report(
+                        "nice_restored",
+                        &request.assignment_id,
+                        change.describe(baseline),
+                    );
                 }
             }
             let guaranteed_running = exec_sent

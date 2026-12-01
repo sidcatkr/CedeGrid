@@ -272,13 +272,18 @@ and for own work, its arrival and the options in force.
 - **FR-001**: Each own task supervisor's command line MUST carry a CedeGrid marker with the
   task's mode on each compute resource and its run's arrival on the node, in milliseconds since
   the epoch. The marker carries nothing that names the account, the run or the task's arguments.
+  A marker read from another account's process is that account's own claim and is not
+  authenticated: its arrival MUST be taken no earlier than the host's boot and no later than
+  the time it is read.
 - **FR-002**: Another account MUST count as a CedeGrid principal on a resource while it has
   CedeGrid work there: on the CPU, a live process that is a marked supervisor of that account or
   descends from one; on a GPU device, such a process listed on the device. The agent reads command
   lines, parent chains and cgroups from `/proc`, and GPU process lists, read-only, and acts on
   none of them (Principle I).
 - **FR-003**: On a host with System mode installed, only processes inside units the broker
-  made MUST count as CedeGrid work.
+  made MUST count as CedeGrid work: a unit directly below the slice the broker puts it in. A
+  cgroup with a unit's name anywhere else, such as inside an account's own delegated subtree,
+  MUST NOT count.
 - **FR-004**: Every other account, including usage CedeGrid cannot attribute and processes whose
   command line or parent chain cannot be read, MUST count as a plain principal.
 - **FR-005**: A CedeGrid principal's arrival on a resource MUST be the earliest arrival among its

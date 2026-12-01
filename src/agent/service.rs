@@ -4813,6 +4813,38 @@ mod coordinator_input_tests {
         );
     }
 
+    /// A supervisor's outcome replaces whatever a run's code put at its name first: a forged
+    /// file, a link, a FIFO or an empty directory. The link's target is not written.
+    #[cfg(unix)]
+    #[test]
+    fn an_outcome_replaces_what_the_run_put_at_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = dir.path().join("execution-outcome.json");
+        let target = dir.path().join("target");
+        let written = |path: &Path| fs::read(path).unwrap();
+        fs::write(&outcome, b"{\"exit_code\":0}").unwrap();
+        write_json_replacing(&outcome, &serde_json::json!({"n": 1})).unwrap();
+        assert_eq!(written(&outcome), b"{\"n\":1}\n");
+        fs::remove_file(&outcome).unwrap();
+        fs::write(&target, b"kept").unwrap();
+        std::os::unix::fs::symlink(&target, &outcome).unwrap();
+        write_json_replacing(&outcome, &serde_json::json!({"n": 2})).unwrap();
+        assert!(
+            fs::symlink_metadata(&outcome)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(written(&target), b"kept");
+        fs::remove_file(&outcome).unwrap();
+        fs::create_dir(&outcome).unwrap();
+        // A file left at the temporary name is replaced too.
+        fs::write(dir.path().join("execution-outcome.json.new"), b"stale").unwrap();
+        write_json_replacing(&outcome, &serde_json::json!({"n": 3})).unwrap();
+        assert_eq!(written(&outcome), b"{\"n\":3}\n");
+        assert!(!dir.path().join("execution-outcome.json.new").exists());
+    }
+
     /// A directory in the spool that cannot be read makes the size unknown, an error the loop
     /// reads as no room. Removing an attempt's tree opens such a directory up first.
     #[cfg(unix)]

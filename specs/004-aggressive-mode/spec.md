@@ -230,7 +230,8 @@ Only the permitted path starts an unprotected run.
   the new cap's mode from the next interval, running tasks are not stopped for it, and an
   unprotected grant ends.
 - The allowance is turned off while an unprotected run is active: that run keeps its grant until
-  it ends; new submissions are refused.
+  it ends; new submissions are refused. A run with no unreleased attempt on the host at that
+  moment does not keep its grant.
 - An unprotected run is drained and retried: its attempts keep the grant; a new run needs new
   fields.
 - An upgrade or a migrated configuration contains a key that would enable unprotected

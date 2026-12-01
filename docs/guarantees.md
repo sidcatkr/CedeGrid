@@ -420,8 +420,15 @@ split beside the same work. It holds
 back at admission only, and only for another account whose CedeGrid work arrived first on the
 resource (feature 006). Another account is a CedeGrid principal on a resource while the agent
 identifies, read-only, that its work running there runs under CedeGrid; every other account,
-and usage CedeGrid cannot attribute or identify, is a plain principal. Own work's arrival on a
-resource is the earliest among its running allocations there. A CedeGrid principal is a
+and usage CedeGrid cannot attribute or identify, is a plain principal. Without System mode the
+agent reads this from a marker on the other account's supervisor command line. That account
+writes its own command line, so a marker is not authenticated: any account can show one, and an
+arrival it claims is taken only between the host's boot and now. On such a host any account
+can therefore stand as a protected first-comer, and other accounts' new Performance and
+Aggressive work then waits at admission for it. Running work is never stepped for a marker, and
+Yield First and Neutral do not read one. With System mode a marker counts only inside the unit
+the broker made for that account, directly below the slice the broker puts it in. Own work's
+arrival on a resource is the earliest among its running allocations there. A CedeGrid principal is a
 first-comer when its work there arrived before own work's, at the same time, or when either
 time is unknown or own work runs nothing there; it is a protected first-comer when it runs
 Performance or Aggressive work there. Beside plain principals and CedeGrid work that arrived
@@ -735,7 +742,12 @@ Unprotected starts only when all of these hold:
 - on a System mode host, the administrator policy sets `modes.unprotected = true`.
 
 The allowance lives in the agent's state database. It counts as off whenever that database
-cannot be read, and a restore resets it. No configuration file, environment variable,
+cannot be read, and a restore resets it. The database is the account's own file, so the
+allowance guards against a mistake and not against the account itself: code that already runs
+as the account, a job included, can change it. A run that started unprotected keeps the
+allowance it began under for its later attempts on the host. That ends when one of its attempts
+finishes with its result taken, and when the allowance is turned off while the run has no
+attempt on the host. No configuration file, environment variable,
 migration or saved setting can turn it on, and a file that tries fails to load. Neither option
 starts work past the floors or uses real-time scheduling classes, and neither changes anything
 about memory. A refusal names every missing condition. A run that starts logs one line: a
@@ -1167,7 +1179,9 @@ equal to the record and its boot unchanged, then alive through the pidfd, then S
 Guaranteed work or SIGKILL for Opportunistic work through that pidfd. A process that fails a
 check is never signalled; the counts go to the run's recovery record and an event (FR-088).
 The record is a file of the run's own account, so these checks guard against a reused PID and
-another account's process, not against that account's own code rewriting it.
+another account's process, not against that account's own code rewriting it. A record that is
+there and cannot be read keeps the run's reservation; one the run's code removed reads as a
+run whose supervisor saw no descendants.
 A member the supervisor found and stopped in the instant it died can be missed, and stays
 stopped until an agent runs. The workload leads a session of its own, so no exit orphans its
 process group into SIGHUP, and standalone `supervise` drains its run on SIGINT. Any
