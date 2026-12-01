@@ -3977,9 +3977,20 @@ mod container {
         String::from_utf8_lossy(&output.stderr).into_owned()
     }
 
+    /// A job's process, ended and reaped when the test lets go of it.
+    struct Job(std::process::Child);
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // Already ended where its unit stopped; either way it is reaped here.
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     /// Puts one process in a job leaf of the ordinary unit of `uid`, as the broker sees a running
     /// job: a raise is given only while there is one. The unit's stop ends the process.
-    fn job_in_unit(uid: u32) -> std::process::Child {
+    fn job_in_unit(uid: u32) -> Job {
         let cgroup = show(&ordinary(uid), "ControlGroup")["ControlGroup"].clone();
         let jobs = format!("/sys/fs/cgroup{cgroup}/jobs");
         assert!(
@@ -3993,8 +4004,9 @@ mod container {
             .arg("600")
             .spawn()
             .unwrap();
-        std::fs::write(format!("{leaf}/cgroup.procs"), child.id().to_string()).unwrap();
-        child
+        let job = Job(child);
+        std::fs::write(format!("{leaf}/cgroup.procs"), job.0.id().to_string()).unwrap();
+        job
     }
 
     fn ordinary(uid: u32) -> String {
@@ -4559,12 +4571,11 @@ c.submit('{job}', 'pool', [t])
             assert_eq!(raise(true), "raise_refused");
             assert_eq!(weight(), unset);
             // Permitted: the account slice, and no other, at the default weight, read back.
-            let mut job = job_in_unit(MEMBER_UID);
+            let job = job_in_unit(MEMBER_UID);
             assert_eq!(raise(true), "ok");
             assert_eq!(weight(), "400");
             // The unit's last job ending ends it at the broker's next check, within 5 s.
-            job.kill().unwrap();
-            job.wait().unwrap();
+            drop(job);
             assert!(
                 wait_until(Duration::from_secs(8), || weight() == unset),
                 "{}",
