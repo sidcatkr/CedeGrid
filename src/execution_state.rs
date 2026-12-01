@@ -230,6 +230,11 @@ impl StateStore {
             !request.task_id.is_empty() && !request.assignment_id.is_empty(),
             "recovery task and assignment identity required"
         );
+        // The ID names this attempt's directory in every later stage, as a launched one's does.
+        ensure!(
+            crate::protocol::safe_assignment_id(&request.assignment_id),
+            "recovery assignment identity is not one safe file name"
+        );
         let generation = i64::try_from(assignment.generation)?;
         ensure!(
             generation > 0,
@@ -315,7 +320,9 @@ impl StateStore {
         if recovery.lease_sequence == 0 {
             record.evidence.push(recovery_marker("recovery.unauthorized", "No recorded authorization lease; unacknowledged preparation or descendants remain unknown", None));
         }
-        if request.managed_child_limit > 0 {
+        // A run that may have more than one process lost its children's records and its
+        // family record with the journal.
+        if request.managed_child_limit > 0 || !request.single_process {
             record.evidence.push(recovery_marker("recovery.unknown_children", "Local managed-child journal was lost; parent absence cannot prove same-boot family release", None));
         }
         if let Some(boot) = &recovery.previous_boot_id {

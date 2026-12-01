@@ -168,6 +168,45 @@ fn upgrade_requires_confirmation_and_refuses_symlink_members() {
     assert!(!temp.path().join("bundle").exists());
 }
 
+/// The bundle holds the state's secrets and is filled by path, so it is refused under a
+/// directory another user can change; a sticky directory keeps other users' hands off it.
+#[test]
+fn upgrade_refuses_a_bundle_under_a_directory_others_can_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = StateDir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
+    let state = temp.path().join("state");
+    drop(StateStore::open(&state).unwrap());
+    mark_legacy(&state, 2);
+    let shared = temp.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+    let error = upgrade::upgrade(
+        &state,
+        &shared.join("bundle"),
+        StorageProfile::WalFull,
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("only this account or root can change"),
+        "{error:#}"
+    );
+    assert!(!shared.join("bundle").exists());
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+    upgrade::upgrade(
+        &state,
+        &shared.join("bundle"),
+        StorageProfile::WalFull,
+        true,
+    )
+    .unwrap();
+    let mode = fs::metadata(shared.join("bundle"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
 #[test]
 fn upgrade_indexes_valid_receipts_and_preserves_unresolved_outboxes() {
     use cedegrid::protocol::{Receipt, Response, ResultSubmission};

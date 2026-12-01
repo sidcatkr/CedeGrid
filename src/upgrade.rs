@@ -68,6 +68,7 @@ pub fn upgrade(
         !backup.starts_with(state_dir) && !state_dir.starts_with(backup),
         "upgrade bundle and state must be separate trees"
     );
+    private_ancestors(backup)?;
     let namespace = Namespace::new(state_dir)?;
     let maintenance = namespace.begin_maintenance(Duration::ZERO)?;
     let guard = maintenance.exclusive(Duration::ZERO)?;
@@ -166,8 +167,7 @@ pub fn upgrade(
     let mut report = if let Some(report) = resumed {
         report
     } else {
-        fs::create_dir(backup)?;
-        private_permissions(backup, true)?;
+        create_private_dir(backup)?;
         let files = copy_tree(state_dir, backup)?;
         let report = UpgradeReport {
             format_version: 2,
@@ -601,6 +601,46 @@ fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>> {
     f.take(limit + 1).read_to_end(&mut b)?;
     ensure!(b.len() as u64 <= limit, "metadata exceeds bound");
     Ok(b)
+}
+/// The bundle holds the state's secrets, and it is filled by path. Every directory above it
+/// must be one only this account or root can change, or a sticky one: in any other, another
+/// user could swap the new directory for a link while it is filled.
+fn private_ancestors(backup: &Path) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = backup;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let parent = backup
+            .parent()
+            .context("upgrade bundle has no parent directory")?
+            .canonicalize()
+            .context("upgrade bundle's parent directory cannot be resolved")?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let own = unsafe { libc::geteuid() };
+        for directory in parent.ancestors() {
+            let metadata = fs::metadata(directory)?;
+            ensure!(
+                (metadata.uid() == own || metadata.uid() == 0)
+                    && (metadata.mode() & 0o022 == 0 || metadata.mode() & 0o1000 != 0),
+                "upgrade bundle must be under directories only this account or root can change; {} is not",
+                directory.display()
+            );
+        }
+    }
+    Ok(())
+}
+/// Creates the bundle's directory with its mode set at creation, never through a link.
+fn create_private_dir(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    // The mode again, for a process umask that took owner bits away.
+    private_permissions(path, true)
 }
 fn private_permissions(path: &Path, _directory: bool) -> Result<()> {
     #[cfg(not(unix))]

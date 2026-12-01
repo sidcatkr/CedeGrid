@@ -1242,12 +1242,23 @@ pub enum Allowance {
 const ALLOWANCE_SET_BY: &str = "interactive_setup";
 
 /// Opens the existing database for the allowance only: a regular file, never through a link, on
-/// a schema this build reads.
-fn allowance_connection(state_dir: &Path) -> Result<Connection> {
+/// a schema this build reads. A read opens it read-only, so it never rolls a journal back
+/// before the schema is checked.
+fn allowance_connection(state_dir: &Path, write: bool) -> Result<Connection> {
     ensure_existing_state(state_dir)?;
+    // SQLite's no-follow refuses a link anywhere in the path, so the directory is resolved
+    // first and only the database's own name is left to check.
+    let directory = state_dir
+        .canonicalize()
+        .context("existing state directory cannot be resolved")?;
+    let access = if write {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
     let connection = Connection::open_with_flags(
-        state_dir.join(DATABASE_FILENAME),
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        directory.join(DATABASE_FILENAME),
+        access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     connection.busy_timeout(Duration::from_secs(2))?;
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -1262,7 +1273,7 @@ fn allowance_connection(state_dir: &Path) -> Result<Connection> {
 /// schema this build does not read, or a row not set by interactive setup all read as off.
 pub fn read_allowance(state_dir: &Path) -> Allowance {
     let read = || -> Result<Option<u64>> {
-        let connection = allowance_connection(state_dir)?;
+        let connection = allowance_connection(state_dir, false)?;
         let exists: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='unprotected_allowance')",
             [],
@@ -1300,7 +1311,7 @@ pub fn read_allowance(state_dir: &Path) -> Allowance {
 
 /// Turns the allowance on. Only interactive setup calls this, after its two steps.
 pub fn set_allowance(state_dir: &Path, at_unix_ms: u64) -> Result<()> {
-    let mut connection = allowance_connection(state_dir)?;
+    let mut connection = allowance_connection(state_dir, true)?;
     let at = i64::try_from(at_unix_ms).context("allowance time out of range")?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute_batch(
@@ -1320,7 +1331,9 @@ pub fn set_allowance(state_dir: &Path, at_unix_ms: u64) -> Result<()> {
 }
 
 /// An unprotected grant that started on this host (004 data model). Later attempts of the same
-/// run keep it, even once the allowance is off.
+/// run keep it, even once the allowance is off. It ends when an attempt of the run finishes
+/// with its result taken, and when the allowance goes off while the run has nothing unreleased
+/// here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveGrant {
     pub allowance_set_at_unix_ms: u64,
@@ -1336,7 +1349,7 @@ pub fn record_grant(
     allowance_set_at_unix_ms: u64,
     started_unix_ms: u64,
 ) -> Result<()> {
-    let connection = allowance_connection(state_dir)?;
+    let connection = allowance_connection(state_dir, true)?;
     let time = |value: u64| i64::try_from(value).context("grant time out of range");
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS unprotected_grants (
@@ -1366,7 +1379,7 @@ pub fn active_grant(
     requested_unix_ms: u64,
 ) -> Option<ActiveGrant> {
     let read = || -> Result<Option<ActiveGrant>> {
-        let connection = allowance_connection(state_dir)?;
+        let connection = allowance_connection(state_dir, false)?;
         let exists: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='unprotected_grants')",
             [],
@@ -1420,7 +1433,7 @@ pub fn read_unprotected_runs(
     {
         return Ok(Vec::new());
     }
-    crate::execution_state::unprotected_runs_on(&allowance_connection(state_dir)?)
+    crate::execution_state::unprotected_runs_on(&allowance_connection(state_dir, false)?)
 }
 
 /// Forgets every started grant; a restore calls this. A missing database or table has none.
@@ -1430,26 +1443,66 @@ pub fn clear_grants(state_dir: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    let connection = allowance_connection(state_dir)?;
+    let connection = allowance_connection(state_dir, true)?;
     connection.execute_batch("DROP TABLE IF EXISTS unprotected_grants;")?;
     Ok(())
 }
 
-/// Turns the allowance off. Any caller may; a missing database or table is already off.
+fn table_exists(connection: &Connection, name: &str) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get(0),
+    )?)
+}
+
+/// Ends `task_id`'s started grant: an attempt of the run finished and its result was taken, so
+/// a later launch under the same task is a new run and reads the host's allowance (004 data
+/// model). A missing database or table has none.
+pub fn end_grant(state_dir: &Path, task_id: &str) -> Result<()> {
+    if std::fs::symlink_metadata(state_dir.join(DATABASE_FILENAME))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(());
+    }
+    let connection = allowance_connection(state_dir, true)?;
+    if table_exists(&connection, "unprotected_grants")? {
+        connection.execute(
+            "DELETE FROM unprotected_grants WHERE task_id = ?1",
+            [task_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Turns the allowance off. Any caller may; a missing database or table is already off. A
+/// started grant stays only for a run with an attempt the journal has not released: that run
+/// keeps running and keeps its grant for its later attempts, and every other grant ends with
+/// the allowance.
 pub fn clear_allowance(state_dir: &Path) -> Result<()> {
     match std::fs::symlink_metadata(state_dir.join(DATABASE_FILENAME)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         _ => {}
     }
-    let connection = allowance_connection(state_dir)?;
-    let exists: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='unprotected_allowance')",
-        [],
-        |row| row.get(0),
-    )?;
-    if exists {
-        connection.execute("DELETE FROM unprotected_allowance", [])?;
+    let mut connection = allowance_connection(state_dir, true)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if table_exists(&transaction, "unprotected_allowance")? {
+        transaction.execute("DELETE FROM unprotected_allowance", [])?;
     }
+    if table_exists(&transaction, "unprotected_grants")? {
+        if table_exists(&transaction, "executions")? {
+            // An attempt whose phase cannot be read counts as unreleased.
+            transaction.execute(
+                "DELETE FROM unprotected_grants WHERE task_id NOT IN (
+                     SELECT json_extract(record_json, '$.task_id') FROM executions
+                     WHERE json_extract(record_json, '$.phase') IS NOT 'released')",
+                [],
+            )?;
+        } else {
+            transaction.execute("DELETE FROM unprotected_grants", [])?;
+        }
+    }
+    transaction.commit()?;
     Ok(())
 }
 

@@ -338,6 +338,40 @@ fn unacknowledged_or_unknown_child_families_require_verified_boot_change_for_rel
     }
 }
 
+/// An imported ID names an attempt directory in every later stage, so one that is not a single
+/// safe file name is refused and nothing of it is kept.
+#[test]
+fn an_import_with_an_unsafe_assignment_id_is_refused() {
+    let long = "a".repeat(cedegrid::protocol::ASSIGNMENT_ID_MAX + 1);
+    for id in ["y/", "./y", "/tmp/x", "..", "a/../b", long.as_str()] {
+        let (_dir, store) = store();
+        assert!(
+            store
+                .import_replay_reservation(&recovery("task", id, 1))
+                .is_err(),
+            "{id}"
+        );
+        assert!(store.executions().unwrap().is_empty());
+    }
+}
+
+/// A run that may have more than one process lost its family record with the journal: its
+/// import is an unknown family even with no SDK children, and a single-process one is not.
+#[test]
+fn a_multi_process_import_is_an_unknown_family() {
+    for single_process in [true, false] {
+        let (_dir, store) = store();
+        let mut recovery = recovery("task", "attempt", 1);
+        recovery.assignment.request.single_process = single_process;
+        recovery.assignment.request.managed_child_limit = 0;
+        let imported = store.import_replay_reservation(&recovery).unwrap();
+        assert_eq!(
+            marker(&imported, "recovery.unknown_children"),
+            !single_process
+        );
+    }
+}
+
 #[test]
 fn ordinary_weak_family_reconciliation_cannot_treat_lost_child_rows_as_empty() {
     let (_dir, store) = store();

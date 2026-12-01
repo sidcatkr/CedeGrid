@@ -1920,9 +1920,11 @@ mod unprotected_allowance {
         assert_eq!(active_grant(path, "task-a", 10), Some(kept));
         assert_eq!(active_grant(path, "task-a", 11), None);
         assert_eq!(active_grant(path, "task-b", 10), None);
-        // Turning the allowance off leaves started runs their grant (004 edge cases).
+        // Turning the allowance off ends the grant of a run with no attempt in the journal;
+        // `execution_state.rs` covers the run that keeps it.
         clear_allowance(path).unwrap();
-        assert!(active_grant(path, "task-a", 10).is_some());
+        assert_eq!(active_grant(path, "task-a", 10), None);
+        record_grant(path, "task-a", 10, 5, 20).unwrap();
         clear_grants(path).unwrap();
         assert_eq!(active_grant(path, "task-a", 10), None);
         record_grant(path, "task-a", 10, 5, 20).unwrap();
@@ -1946,7 +1948,12 @@ mod unprotected_allowance {
         let on = Allowance::On { set_at_unix_ms: 5 };
         assert_eq!(allowance_for_run(path, "task-a", 10), on);
         record_grant(path, "task-a", 10, 5, 20).unwrap();
-        clear_allowance(path).unwrap();
+        // The allowance off with the grant kept, as for a run with an unreleased attempt.
+        let connection = rusqlite::Connection::open(path.join(DATABASE_FILENAME)).unwrap();
+        connection
+            .execute("DELETE FROM unprotected_allowance", [])
+            .unwrap();
+        drop(connection);
         assert_eq!(allowance_for_run(path, "task-a", 10), on);
         assert_eq!(allowance_for_run(path, "task-b", 10), off);
         assert_eq!(allowance_for_run(path, "task-a", 11), off);

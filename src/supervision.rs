@@ -1141,6 +1141,12 @@ pub mod control_socket {
     }
 
     fn peer_is_owner(stream: &UnixStream) -> bool {
+        peer_is(stream, None)
+    }
+
+    /// Whether the socket's other end is this account's and, where `pid` is given and the
+    /// platform reports one, that process. For a client this is the process that listened.
+    fn peer_is(stream: &UnixStream, pid: Option<u32>) -> bool {
         #[cfg(target_os = "linux")]
         {
             let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
@@ -1155,10 +1161,13 @@ pub mod control_socket {
                     &mut size,
                 )
             };
-            rc == 0 && credentials.uid == unsafe { libc::geteuid() }
+            rc == 0
+                && credentials.uid == unsafe { libc::geteuid() }
+                && pid.is_none_or(|pid| u32::try_from(credentials.pid) == Ok(pid))
         }
         #[cfg(not(target_os = "linux"))]
         {
+            let _ = pid;
             let (mut uid, mut gid) = (0, 0);
             // SAFETY: a read-only credential query on a connected socket.
             let queried = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } == 0;
@@ -1333,18 +1342,48 @@ pub mod control_socket {
         }
     }
 
+    /// The longest hello reply read; the supervisor's is a few bytes.
+    const HELLO_REPLY_MAX: usize = 4096;
+
     /// Connect as the controller and authenticate with the token.
     pub fn connect(path: &Path, token: &str) -> Result<UnixStream> {
+        connect_to(path, token, None)
+    }
+
+    /// Connect as the controller to the supervisor with process ID `supervisor`, where given.
+    /// The socket's directory is in shared temporary space, so the other end is checked before
+    /// the token goes to it: this account's, and on Linux the supervisor's own process. The
+    /// reply is read up to its line end, within one bounded wait.
+    pub fn connect_to(path: &Path, token: &str, supervisor: Option<u32>) -> Result<UnixStream> {
         let mut stream = UnixStream::connect(path)?;
+        ensure!(
+            peer_is(&stream, supervisor),
+            "the control socket's other end is not the supervisor"
+        );
         writeln!(
             stream,
             "{}",
             serde_json::json!({"kind":"hello","token":token,"version":VERSION})
         )?;
-        stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
-        let mut reply = String::new();
-        BufReader::new(stream.try_clone()?).read_line(&mut reply)?;
-        let reply: serde_json::Value = match serde_json::from_str(&reply) {
+        let deadline = std::time::Instant::now() + HELLO_TIMEOUT;
+        let mut reply = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            ensure!(
+                !remaining.is_zero() && reply.len() < HELLO_REPLY_MAX,
+                "supervisor did not answer the control connection"
+            );
+            stream.set_read_timeout(Some(remaining))?;
+            match stream.read(&mut byte) {
+                Ok(0) => bail!("supervisor refused the control connection"),
+                Ok(_) if byte[0] == b'\n' => break,
+                Ok(_) => reply.push(byte[0]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let reply: serde_json::Value = match serde_json::from_slice(&reply) {
             Ok(reply) => reply,
             Err(_) => bail!("supervisor refused the control connection"),
         };

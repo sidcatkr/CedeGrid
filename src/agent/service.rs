@@ -136,9 +136,44 @@ pub(super) fn item_result(result: LeaseResult) -> Result<Response> {
     }
 }
 
+/// Records an unprotected run's grant once its launch is authorized, so later attempts of the
+/// run keep the allowance it started under (004 data model). A launch refused before that
+/// records nothing, and an allowance turned off since the launch check records nothing: later
+/// attempts then read the host's allowance again, which is the safe side.
+fn record_started_grant(state_dir: &Path, slot: &ChildSlot) -> Result<()> {
+    let request = &slot.assignment.request;
+    let Some(grant) = request
+        .contention
+        .as_ref()
+        .and_then(|contention| contention.unprotected)
+    else {
+        return Ok(());
+    };
+    let crate::state::Allowance::On { set_at_unix_ms } =
+        crate::state::allowance_for_run(state_dir, &request.task_id, grant.requested_unix_ms)
+    else {
+        return Ok(());
+    };
+    if let Err(error) = crate::state::record_grant(
+        state_dir,
+        &request.task_id,
+        grant.requested_unix_ms,
+        set_at_unix_ms,
+        super::reconcile::now_unix_ms(),
+    ) {
+        emit(&serde_json::json!({
+            "event": "unprotected_grant_unrecorded",
+            "assignment_id": request.assignment_id,
+            "detail": format!("later attempts will read the allowance again: {error:#}"),
+        }))?;
+    }
+    Ok(())
+}
+
 /// An initial authorization's reply: the lease goes to the supervisor, anything else is
 /// reported.
 fn authorization_reply(
+    state_dir: &Path,
     slot: &mut ChildSlot,
     requested: Instant,
     result: Result<Response>,
@@ -159,6 +194,7 @@ fn authorization_reply(
                 );
                 slot.sequence = seq;
                 slot.last_renew = Instant::now();
+                record_started_grant(state_dir, slot)?;
             }
         }
         result => {
@@ -1044,6 +1080,23 @@ impl AgentLoop<'_> {
                                 slot.last_checkpoint_at = Some(Instant::now());
                             } else {
                                 slot.reported = true;
+                                // The run ended with its result taken, and so does its grant.
+                                let request = &slot.assignment.request;
+                                if request
+                                    .contention
+                                    .as_ref()
+                                    .is_some_and(|contention| contention.unprotected.is_some())
+                                    && let Err(error) = crate::state::end_grant(
+                                        &self.config.state_dir,
+                                        &request.task_id,
+                                    )
+                                {
+                                    emit(&serde_json::json!({
+                                        "event": "unprotected_grant_kept",
+                                        "assignment_id": id,
+                                        "detail": format!("{error:#}"),
+                                    }))?;
+                                }
                             }
                         }
                     }
@@ -1085,9 +1138,24 @@ impl AgentLoop<'_> {
             while let Ok(event) = slot.events.try_recv() {
                 fresh = true;
                 match event {
-                    Ok(Event::Prepared { record }) => {
+                    // A record for another attempt is not this slot's: its ID would name
+                    // another attempt's files.
+                    Ok(Event::Prepared { record })
+                        if record.assignment_id == slot.assignment.request.assignment_id
+                            && record.generation == slot.assignment.generation =>
+                    {
                         self.collector.prime(std::slice::from_ref(&record));
                         slot.prepared = Some(record);
+                    }
+                    Ok(Event::Prepared { record }) => {
+                        emit(&serde_json::json!({
+                            "event": "prepared_record_ignored",
+                            "assignment_id": id,
+                            "detail": format!(
+                                "the supervisor reported a record for generation {} of another attempt",
+                                record.generation
+                            ),
+                        }))?;
                     }
                     Ok(Event::Finished { .. }) => {}
                     Ok(Event::Adjusted {
@@ -1391,7 +1459,12 @@ impl AgentLoop<'_> {
                                         "authorization_answered",
                                         assignment_id,
                                     );
-                                    authorization_reply(slot, requested, item_result(result))?
+                                    authorization_reply(
+                                        &config.state_dir,
+                                        slot,
+                                        requested,
+                                        item_result(result),
+                                    )?
                                 }
                                 LeaseItem::Renew { .. } => {
                                     renewal_reply(slot, requested, item_result(result))?
@@ -1448,7 +1521,7 @@ impl AgentLoop<'_> {
                         }),
                     )
                     .await;
-                    authorization_reply(slot, requested, result)?;
+                    authorization_reply(&config.state_dir, slot, requested, result)?;
                 } else {
                     let requested = Instant::now();
                     let due = next_control_due(&mut slot.last_renew, interval);
@@ -3265,24 +3338,9 @@ impl AgentLoop<'_> {
                         }
                         continue;
                     }
-                    if let (Some(grant), Some(crate::state::Allowance::On { set_at_unix_ms })) =
-                        (grant, &allowance)
+                    if let (Some(_), Some(crate::state::Allowance::On { .. })) = (grant, &allowance)
                     {
-                        // Recorded so later attempts of this run keep the grant; without the
-                        // record they read the host's allowance again, which is the safe side.
-                        if let Err(error) = crate::state::record_grant(
-                            &config.state_dir,
-                            &assignment.request.task_id,
-                            grant.requested_unix_ms,
-                            *set_at_unix_ms,
-                            super::reconcile::now_unix_ms(),
-                        ) {
-                            emit(&serde_json::json!({
-                                "event": "unprotected_grant_unrecorded",
-                                "assignment_id": id,
-                                "detail": format!("later attempts will read the allowance again: {error:#}"),
-                            }))?;
-                        }
+                        // The grant is recorded once the launch is authorized.
                         emit(&serde_json::json!({
                             "event": "unprotected",
                             "assignment_id": id,

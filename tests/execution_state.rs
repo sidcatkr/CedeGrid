@@ -714,6 +714,54 @@ fn unprotected_runs_are_listed_from_authorization_until_release() {
     assert!(store.unprotected_runs().unwrap().is_empty());
 }
 
+/// 004 edge cases: turning the allowance off leaves a started grant only to a run with an
+/// attempt the journal has not released, which keeps it for its later attempts. A grant also
+/// ends when its run's result is taken.
+#[test]
+fn a_started_grant_ends_with_its_run_or_with_the_allowance() {
+    use cedegrid::state::{
+        Allowance, active_grant, allowance_for_run, clear_allowance, end_grant, record_grant,
+        set_allowance,
+    };
+    let (dir, store) = store();
+    let path = dir.path();
+    let room = Resources {
+        cpu_millicores: 4000,
+        ram_mib: 1024,
+        gpu_memory_mib: BTreeMap::new(),
+    };
+    store.reserve(&request("active", "a1"), &room).unwrap();
+    let mut done = prepared(store.reserve(&request("done", "d1"), &room).unwrap());
+    store.transition(&done).unwrap();
+    for phase in [
+        ExecutionPhase::Authorized,
+        ExecutionPhase::Running,
+        ExecutionPhase::Released,
+    ] {
+        done.phase = phase;
+        store.transition(&done).unwrap();
+    }
+    set_allowance(path, 5).unwrap();
+    for task in ["active", "done", "never"] {
+        record_grant(path, task, 7, 5, 20).unwrap();
+    }
+    clear_allowance(path).unwrap();
+    assert!(active_grant(path, "active", 7).is_some());
+    assert_eq!(active_grant(path, "done", 7), None);
+    assert_eq!(active_grant(path, "never", 7), None);
+    let off = Allowance::Off { reason: None };
+    assert_eq!(
+        allowance_for_run(path, "active", 7),
+        Allowance::On { set_at_unix_ms: 5 }
+    );
+    assert_eq!(allowance_for_run(path, "done", 7), off);
+    // The run's result was taken: a later launch under the same task reads the host's.
+    end_grant(path, "active").unwrap();
+    assert_eq!(active_grant(path, "active", 7), None);
+    assert_eq!(allowance_for_run(path, "active", 7), off);
+    end_grant(path, "active").unwrap();
+}
+
 /// A run's arrival stays with its unreleased work across a reopen. A launch beside unreleased
 /// work takes the earliest arrival there, a GPU launch counting only work on its devices, and a
 /// launch beside none takes its own time (006 FR-005).

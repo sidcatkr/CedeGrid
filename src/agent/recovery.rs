@@ -163,10 +163,26 @@ pub(crate) fn record_family(
     )
 }
 
-/// The run's recorded descendants, if its supervisor reported any.
+/// The run's recorded descendants: `None` when its supervisor never reported a family, and an
+/// error when a record is there and cannot be read, which says nothing about its members.
+pub(crate) fn family_record(attempt: &Path) -> Result<Option<FamilyRecord>> {
+    match crate::publication::read_bounded(&attempt.join(FAMILY_FILE), 256 * 1024) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The run's recorded descendants, if its supervisor reported any that can be read.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn recorded_family(attempt: &Path) -> Option<FamilyRecord> {
-    let bytes = crate::publication::read_bounded(&attempt.join(FAMILY_FILE), 256 * 1024).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    family_record(attempt).ok().flatten()
 }
 
 /// Recover a dead Tracked supervisor's members once: Guaranteed members are continued and left

@@ -139,8 +139,9 @@ fn live_supervisor(config: &Config, record: &ExecutionRecord) -> Option<ProcessI
     .then_some(identity)
 }
 
-/// Whether the attempt's supervisor is verifiably gone: its recorded identity no longer names a
-/// live process. A missing record proves nothing, so nothing is recovered on it (FR-088).
+/// Whether the attempt's supervisor is verifiably gone: its recorded identity, for this
+/// attempt and generation, no longer names a live process. A missing record or another
+/// attempt's proves nothing, so nothing is recovered on it (FR-088).
 fn supervisor_gone(config: &Config, record: &ExecutionRecord) -> bool {
     let output = config
         .state_dir
@@ -149,7 +150,11 @@ fn supervisor_gone(config: &Config, record: &ExecutionRecord) -> bool {
     crate::publication::read_bounded(&output.join("supervisor-identity.json"), 64 * 1024)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<ProcessIdentity>(&bytes).ok())
-        .is_some_and(|identity| identity_absent(&identity))
+        .is_some_and(|identity| {
+            identity.assignment_id == record.assignment_id
+                && identity.generation == record.generation
+                && identity_absent(&identity)
+        })
 }
 
 /// Reconnect to live supervisors after an agent restart (research R2). Each one is
@@ -240,7 +245,7 @@ fn reattach_supervisor(config: &Config, record: &ExecutionRecord) -> Result<Chil
             .as_str()
             .context("control socket path missing")?,
     );
-    let stream = supervision::control_socket::connect(&path, &token)?;
+    let stream = supervision::control_socket::connect_to(&path, &token, Some(identity.pid))?;
     let reader = stream.try_clone()?;
     let (tx, events) = mpsc::channel();
     let events_thread = std::thread::spawn(move || {
@@ -413,7 +418,7 @@ pub(super) fn reconcile_guarded(
         }
         let request = store.execution_request(&record.assignment_id)?;
         if config.storage_profile.is_replayable()
-            && request.managed_child_limit > 0
+            && (request.managed_child_limit > 0 || !request.single_process)
             && !record
                 .evidence
                 .iter()
@@ -427,8 +432,14 @@ pub(super) fn reconcile_guarded(
             });
         }
         // A Tracked run whose supervisor is verifiably gone has its members recovered by
-        // identity first (FR-088).
-        if supervisor_gone(config, &record)
+        // identity first (FR-088). An imported record's identity came from the coordinator, not
+        // from a supervisor this node verified, so nothing is signalled on it.
+        let imported = record
+            .evidence
+            .iter()
+            .any(|e| e.control == "recovery.imported");
+        if !imported
+            && supervisor_gone(config, &record)
             && let Err(error) = super::recovery::recover(&config.state_dir, &store, &record)
         {
             let _ = emit(&serde_json::json!({
@@ -448,18 +459,21 @@ pub(super) fn reconcile_guarded(
                 .state_dir
                 .join("attempts")
                 .join(&record.assignment_id);
-            let descendants_absent =
-                super::recovery::recorded_family(&attempt).is_none_or(|family| {
-                    family.descendants.iter().all(|member| {
-                        identity_absent(&ProcessIdentity {
-                            pid: member.pid,
-                            boot_id: id.boot_id.clone(),
-                            start_time: member.start_time,
-                            assignment_id: record.assignment_id.clone(),
-                            generation: record.generation,
-                        })
+            let descendants_absent = match super::recovery::family_record(&attempt) {
+                // No report was ever kept: the run had no descendants its supervisor saw.
+                Ok(None) => true,
+                Ok(Some(family)) => family.descendants.iter().all(|member| {
+                    identity_absent(&ProcessIdentity {
+                        pid: member.pid,
+                        boot_id: id.boot_id.clone(),
+                        start_time: member.start_time,
+                        assignment_id: record.assignment_id.clone(),
+                        generation: record.generation,
                     })
-                });
+                }),
+                // A record that is there and cannot be read proves nothing about its members.
+                Err(_) => false,
+            };
             let absent = identity_absent(id) && descendants_absent;
             if absent && recovery_allows_release(&record) {
                 released = gpu_released_now(&record.resources, id.pid);
