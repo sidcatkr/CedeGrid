@@ -965,14 +965,14 @@ pub fn ps(json: bool) -> Result<i32> {
             let ram = usage["ram_mib"]
                 .as_u64()
                 .map_or_else(|| "-".to_owned(), |mib| format!("{mib} MiB"));
-            // The first step in force, with its resource.
+            // The first step in force, with its resource; "none" as top shows it.
             let step = run["steps"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .find(|step| step["step"].as_str().is_some_and(|name| name != "none"))
                 .map_or_else(
-                    || "-".to_owned(),
+                    || "none".to_owned(),
                     |step| {
                         format!(
                             "{} {}",

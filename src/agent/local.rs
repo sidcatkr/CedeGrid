@@ -345,6 +345,18 @@ impl LocalCoordinator {
                 (allocation.id.clone(), detail)
             })
             .collect();
+        // The catalog's coded reasons, else the decision's plain ones, such as an admission
+        // hold, which may carry no code.
+        let mut reasons = if decision.reason_codes.is_empty() {
+            decision
+                .reasons
+                .iter()
+                .map(|text| crate::model::ReasonCode::new("", text.clone()))
+                .collect()
+        } else {
+            decision.reason_codes.clone()
+        };
+        reasons.extend(admission_holds(decision));
         *self
             .seen
             .lock()
@@ -357,17 +369,7 @@ impl LocalCoordinator {
             observed_at_unix_ms: Some(snapshot.observed_at_unix_ms),
             host,
             runs,
-            // The catalog's coded reasons, else the decision's plain ones, such as an
-            // admission hold, which may carry no code.
-            reasons: if decision.reason_codes.is_empty() {
-                decision
-                    .reasons
-                    .iter()
-                    .map(|text| crate::model::ReasonCode::new("", text.clone()))
-                    .collect()
-            } else {
-                decision.reason_codes.clone()
-            },
+            reasons,
         };
     }
 
@@ -688,6 +690,35 @@ fn inherited_listener(fd: i32) -> Result<tokio::net::UnixListener> {
     let listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(fd) };
     listener.set_nonblocking(true)?;
     Ok(tokio::net::UnixListener::from_std(listener)?)
+}
+
+/// Each admission hold of the decision as one reason, with the resources it holds, so a run that
+/// waits to start can say why (`ps`, `top`); node-wide reasons do not carry them.
+fn admission_holds(decision: &crate::model::Decision) -> Vec<crate::model::ReasonCode> {
+    let mut holds: BTreeMap<&str, (Vec<String>, &str)> = BTreeMap::new();
+    for (key, status) in &decision.resources {
+        if let Some(admission) = &status.admission
+            && let Some(code) = admission.code()
+        {
+            holds
+                .entry(code)
+                .or_insert_with(|| (Vec::new(), admission.reason().unwrap_or_default()))
+                .0
+                .push(key.to_string());
+        }
+    }
+    holds
+        .into_iter()
+        .filter(|(code, _)| {
+            !decision
+                .reason_codes
+                .iter()
+                .any(|reason| reason.code == *code)
+        })
+        .map(|(code, (resources, text))| {
+            crate::model::ReasonCode::new(code, format!("{}: {text}", resources.join(", ")))
+        })
+        .collect()
 }
 
 /// The configuration a local agent runs with when the user has none: every default, with its
@@ -1204,6 +1235,42 @@ pub fn answer(local: &LocalCoordinator, request: LocalRequest) -> serde_json::Va
 mod tests {
     use super::*;
     use crate::protocol::Response;
+
+    /// Each resource's admission hold reaches `ps` and `top` as one reason naming its resources,
+    /// so a run waiting to start can say why; a code the node reasons already carry is not
+    /// repeated.
+    #[test]
+    fn admission_holds_name_their_resources() {
+        use crate::contention::{Admission, ResourceKey};
+        let mut decision: crate::model::Decision = serde_json::from_value(serde_json::json!({
+            "schema_version": 1, "node_id": "node", "observe_only": false,
+            "managed_budget": {}, "admission_headroom": {}, "expansion_allowed": false,
+            "would_drain": [], "reasons": [],
+            "reason_codes": [{"code": "admission_floor_breached", "text": "node-wide"}],
+        }))
+        .unwrap();
+        for (key, admission) in [
+            (ResourceKey::Cpu, Admission::held("admission_cooling_down")),
+            (ResourceKey::Ram, Admission::held("admission_cooling_down")),
+            (
+                ResourceKey::GpuMemory("GPU-0".into()),
+                Admission::blocked("admission_floor_breached"),
+            ),
+            (ResourceKey::GpuCompute("GPU-0".into()), Admission::Open),
+        ] {
+            decision.resources.insert(
+                key,
+                crate::model::ResourceStatus {
+                    admission: Some(admission),
+                    ..Default::default()
+                },
+            );
+        }
+        let holds = admission_holds(&decision);
+        assert_eq!(holds.len(), 1, "{holds:?}");
+        assert_eq!(holds[0].code, "admission_cooling_down");
+        assert!(holds[0].text.starts_with("cpu, ram: "), "{}", holds[0].text);
+    }
 
     /// A home on mergerfs: the local state follows the one branch that holds the nearest
     /// existing directory, and stays where it is when the directory is on two branches, when

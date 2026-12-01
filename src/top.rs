@@ -406,9 +406,11 @@ fn run_rows(run: &Run, waiting: &str) -> Vec<(Tone, Vec<String>)> {
         _ => Tone::Plain,
     };
     let starting = run.state.as_deref() == Some("starting");
+    let over = matches!(run.state.as_deref(), Some("stopped" | "failed"));
     let (cpu, ram, gpu) = match &run.usage {
-        // A run that has not started uses nothing yet; unknown is for a measurement that failed.
-        None if starting => ("-".to_owned(), "-".to_owned(), "-".to_owned()),
+        // A run that has not started, or is over, uses nothing; unknown is for a measurement that
+        // failed.
+        None if starting || over => ("-".to_owned(), "-".to_owned(), "-".to_owned()),
         None => (UNKNOWN.to_owned(), UNKNOWN.to_owned(), UNKNOWN.to_owned()),
         Some(usage) => (
             known(usage.cpu_millicores, |m| format!("{} cores", cores(m))),
@@ -1580,6 +1582,8 @@ mod tests {
             "observed_at_unix_ms": OBSERVED,
             "host": {"cpu_capacity_millicores": 8000, "ram_total_mib": 16384},
             "runs": [{"run_id": "run-1a2b3c4d5e6f708192a3b4c5d6e7f809", "state": "starting",
+                      "usage": null, "steps": [], "granted_cores": null, "flags": []},
+                     {"run_id": "run-9f8e7d6c5b4a39281706f5e4d3c2b1a0", "state": "stopped",
                       "usage": null, "steps": [], "granted_cores": null, "flags": []}],
             "reasons": [{"code": "cooldown_pending",
                          "text": "New work waits for a short cooldown after the last change on this host, and this sentence is long enough to wrap."}]
@@ -1591,6 +1595,12 @@ mod tests {
             .unwrap();
         assert!(row.contains("waiting for the cooldown"), "{row}");
         assert!(!row.contains("unknown"), "{row}");
+        // A run that is over uses nothing, which is not unknown.
+        let over = wide
+            .lines()
+            .find(|line| line.contains("run-9f8e7d6c"))
+            .unwrap();
+        assert!(!over.contains("unknown"), "{over}");
         let (text, _) = drawn_at(&waiting, false, 60);
         let reason: Vec<&str> = text
             .lines()
