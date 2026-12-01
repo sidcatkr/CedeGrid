@@ -15,12 +15,14 @@ One process, the broker (`cedegrid-broker.service`), started on demand by
   delegated cgroup;
 - moves one of the caller's jobs between those two units on the caller's request (used by a
   later version, in which Yield First work runs in the idle unit);
-- writes `oom_score_adj` for processes inside those units.
+- writes `oom_score_adj` for processes inside those units, limits the size of each unit's
+  cgroup tree, and freezes a member's units for the moment it takes to end a lowering.
 
 The caller is identified by the socket's peer credentials. A request that names a user, unit,
 path, cgroup, program, mount, device or capability is refused. The broker writes no other
-files, changes no PAM, login, sysctl or kernel module setting, and logs every request and every
-score it writes to the journal.
+files, apart from a record of each CPU weight raise it holds in its own runtime directory
+(`/run/cedegrid-broker`), changes no PAM, login, sysctl or kernel module setting, and logs every
+request and every score it writes to the journal.
 
 Group membership is read from the host's group database at each request. Removing a user from
 the group refuses their next request; units already running continue until their work ends, and
@@ -163,9 +165,11 @@ processes for the part of their memory within the member's share, down to -999 a
 wholly above the share are set to 1000 in Yield First and Neutral. When a user's memory cannot be
 read, nothing is lowered, and lowered scores return to 0 after 10 seconds.
 
-A score the broker writes is also the lowest value the user can set afterwards, so when a
-lowering ends the broker writes each process's score once more, even where the process already
-set it back itself. Processes outside the two units are never scored. Inside them, a process
+A score the broker writes is also the lowest value the user can set afterwards, and a child
+inherits it. So when a member's lowering ends, the broker freezes the member's units for a
+moment, writes every process's score in them once, and thaws them. Each unit's cgroup tree is
+limited to 4096 cgroups and 32 levels, by files the member cannot write, so every process in it
+is found. Processes outside the two units are never scored. Inside them, a process
 that no longer runs with the member's own user and group IDs, after `sudo`, `sg` or in a
 rootless container, is not scored either, and a lowered score it still holds is put back to 0.
 The mode in a job's cgroup name counts only where `modes.allowed` lists it; otherwise the job

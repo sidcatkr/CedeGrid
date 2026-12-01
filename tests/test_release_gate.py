@@ -451,25 +451,28 @@ class WorkflowTests(unittest.TestCase):
         # 003 T107: the second channel runs only on the owner's release go, after the release.
         source = (REPOSITORY / '.github/workflows/release.yml').read_text()
         self.assertRegex(source, r'publish_crate:\n(?:\s+\w+: .*\n)*?\s+default: false\n')
-        # A job of its own after the release: the registry token never shares a job with the
-        # release's write and signing permissions, and the package is built and checked in a
-        # step without the token, so no dependency build script runs beside it.
-        job = source[source.index('\n  crate:\n'):source.index('\n  # The tap behind')]
-        self.assertIn('    needs: release\n', job)
-        self.assertIn('    if: inputs.publish && inputs.publish_crate\n', job)
-        self.assertIn('    permissions:\n      contents: read\n', job)
-        for forbidden in ('contents: write', 'id-token', 'attestations', 'GH_TOKEN'):
-            self.assertNotIn(forbidden, job)
-        steps = job.split('\n      - ')
-        check = [index for index, step in enumerate(steps) if ' package --locked' in step]
-        upload = [index for index, step in enumerate(steps) if ' publish --locked' in step]
-        self.assertEqual((len(check), len(upload)), (1, 1))
-        self.assertLess(check[0], upload[0])
-        self.assertNotIn('CARGO_REGISTRY_TOKEN', steps[check[0]])
-        self.assertIn('secrets.CARGO_REGISTRY_TOKEN', steps[upload[0]])
-        self.assertIn('publish --locked --no-verify', steps[upload[0]])
+        # Two jobs of their own after the release. The check builds the package, which runs
+        # dependency build scripts, on a runner with no secret and no release environment; the
+        # upload runs on a fresh runner and builds nothing, so the registry token never shares
+        # a runner with a build script or with the release's write and signing permissions.
+        check = source[source.index('\n  crate-check:\n'):source.index('\n  crate:\n')]
+        upload = source[source.index('\n  crate:\n'):source.index('\n  # The tap behind')]
+        for job in (check, upload):
+            self.assertIn('    if: inputs.publish && inputs.publish_crate\n', job)
+            self.assertIn('    permissions:\n      contents: read\n', job)
+            for forbidden in ('contents: write', 'id-token', 'attestations', 'GH_TOKEN'):
+                self.assertNotIn(forbidden, job)
+        self.assertIn('    needs: release\n', check)
+        self.assertIn(' package --locked', check)
+        self.assertNotIn('environment:', check)
+        self.assertNotIn('secrets.', check)
+        self.assertIn('    needs: [release, crate-check]\n', upload)
+        self.assertIn('secrets.CARGO_REGISTRY_TOKEN', upload)
+        self.assertIn('publish --locked --no-verify', upload)
+        self.assertNotIn(' package --locked', upload)
+        self.assertNotIn('cargo build', upload)
         self.assertEqual(source.count('secrets.CARGO_REGISTRY_TOKEN'), 1)
-        release = source[source.index('\n  release:\n'):source.index('\n  crate:\n')]
+        release = source[source.index('\n  release:\n'):source.index('\n  crate-check:\n')]
         self.assertNotIn('CARGO_REGISTRY_TOKEN', release)
 
     def test_the_tap_is_updated_after_the_release_and_only_when_publishing(self):

@@ -34,6 +34,9 @@ pub const QUEUE: usize = 16;
 pub const RATE_BURST: u32 = 8;
 pub const RATE_PER_SECOND: u32 = 2;
 
+/// How long a caller's request waits for an earlier one of the same caller before it is refused.
+pub const CALLER_WAIT: Duration = Duration::from_millis(400);
+
 /// A token bucket per user ID (FR-008).
 #[derive(Debug)]
 pub struct RateLimiter {
@@ -91,6 +94,77 @@ pub struct BrokerState {
     /// When each raised account slice's lease ends, its level and the weight it set, by caller
     /// (006 FR-018).
     pub raises: Mutex<HashMap<u32, (Instant, RaiseLevel, u64)>>,
+    /// Where each raise is also recorded, one file per caller, so a broker that starts or
+    /// stops later finds a raise left at a weight the policy no longer lists; none in tests
+    /// that do not look at it.
+    pub raise_records: Option<std::path::PathBuf>,
+}
+
+/// The broker's own runtime directory (`RuntimeDirectory=` of its unit), kept across restarts.
+pub const RAISE_RECORDS_DIR: &str = "/run/cedegrid-broker";
+
+/// Records that the account slice of `uid` may carry `weight` from this broker. A record that
+/// cannot be written costs only the later lookup, which the policy's weights still cover.
+fn record_raise(state: &BrokerState, uid: u32, weight: u64) {
+    if let Some(dir) = &state.raise_records
+        && let Err(error) = std::fs::write(dir.join(uid.to_string()), weight.to_string())
+    {
+        journal(&format!("raise of uid={uid} not recorded: {error}"));
+    }
+}
+
+fn forget_raise(state: &BrokerState, uid: u32) {
+    if let Some(dir) = &state.raise_records {
+        // Already gone is the same as removed.
+        let _ = std::fs::remove_file(dir.join(uid.to_string()));
+    }
+}
+
+/// The raises recorded in `dir`: each caller and the weight its slice was given.
+pub fn recorded_raises(dir: &std::path::Path) -> Vec<(u32, u64)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut raises: Vec<(u32, u64)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let uid: u32 = name.parse().ok()?;
+            // Only the canonical spelling is the broker's own file.
+            (uid.to_string() == name).then_some(())?;
+            let weight = std::fs::read_to_string(entry.path())
+                .ok()?
+                .trim()
+                .parse()
+                .ok()?;
+            Some((uid, weight))
+        })
+        .collect();
+    raises.sort_unstable();
+    raises
+}
+
+/// Ends the raises recorded in `dir`: each account slice that still carries its recorded weight
+/// is reset, and the record removed. Returns the user IDs whose record was cleared.
+pub fn end_recorded_raises(systemd: &dyn Systemd, dir: &std::path::Path) -> Vec<u32> {
+    let mut ended = Vec::new();
+    for (uid, weight) in recorded_raises(dir) {
+        let slice = super::systemd::account_slice(uid);
+        match super::systemd::reset_account_slice(systemd, &slice, &[weight]) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(dir.join(uid.to_string()));
+                journal(&format!(
+                    "raise ended: uid={uid} recorded by a stopped broker"
+                ));
+                ended.push(uid);
+            }
+            Err(refusal) => journal(&format!(
+                "raise of uid={uid} not reset: {}",
+                refusal.message
+            )),
+        }
+    }
+    ended
 }
 
 /// How long a raise lasts without the caller renewing it (006 FR-018).
@@ -139,11 +213,15 @@ pub fn expire_raises(state: &BrokerState, now: Instant) {
         }
         match super::systemd::reset_account_slice(state.systemd.as_ref(), &slice, &weights) {
             Ok(()) => {
-                state
+                // A lease the caller renewed meanwhile is a new raise and stays.
+                let mut raises = state
                     .raises
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&uid);
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if raises.get(&uid) == Some(&(until, level, set)) {
+                    raises.remove(&uid);
+                    forget_raise(state, uid);
+                }
                 journal(&format!("raise ended: uid={uid} {reason}"));
             }
             Err(refusal) => journal(&format!(
@@ -210,8 +288,13 @@ fn left_raise_weights() -> Vec<u64> {
     weights
 }
 
-/// One journal line (FR-011). Losing a log line never stops the broker.
+/// One journal line (FR-011). Losing a log line never stops the broker. Names a member chose,
+/// such as a cgroup's, can be part of a line, so control characters are replaced.
 pub fn journal(line: &str) {
+    let line: String = line
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
     let mut stderr = std::io::stderr().lock();
     let _ = writeln!(stderr, "cedegrid-broker: {line}");
 }
@@ -290,10 +373,28 @@ pub fn handle(state: &BrokerState, peer: PeerCredentials, frame: &[u8]) -> Handl
             .entry(caller.uid)
             .or_default(),
     );
-    let _serialized = caller_lock
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let kind = request.kind();
+    // A second request waits for the caller's first only this long. Waiting holds a worker, so
+    // with the rate limit this bounds how many workers one caller's slow requests can hold.
+    let waited = Instant::now();
+    let _serialized = loop {
+        match caller_lock.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if waited.elapsed() < CALLER_WAIT => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return refused(
+                    Refusal::new(
+                        RefusalCode::RateLimited,
+                        "another request of yours is still running; retry when it has finished",
+                    ),
+                    kind,
+                );
+            }
+        }
+    };
     let policy = match (state.load_policy)() {
         Ok(policy) => policy,
         Err(error) => {
@@ -357,16 +458,34 @@ pub fn handle(state: &BrokerState, peer: PeerCredentials, frame: &[u8]) -> Handl
                     ));
                     return Err(refusal);
                 }
+                // The unit's user owns the tree below it; these limits, which it cannot lift,
+                // keep that tree within what the OOM pass reads.
+                for unit in units.iter().filter(|unit| unit.cgroup.starts_with('/')) {
+                    if let Err(error) =
+                        super::oom::limit_unit_tree(state.cgroups.as_ref(), &unit.cgroup)
+                    {
+                        journal(&format!(
+                            "the cgroup tree of {} is not limited: {error:#}",
+                            unit.cgroup
+                        ));
+                        return Err(Refusal::new(
+                            RefusalCode::SystemdFailed,
+                            "cannot limit your unit's cgroup tree; ask an administrator to check the broker journal",
+                        ));
+                    }
+                }
                 Ok(units)
             })
         }
         Request::Stop => stop_units(systemd, caller).and_then(|units| {
-            // A stopped unit's raise ends with it (006 FR-018).
+            // A stopped unit's raise ends with it (006 FR-018). The lease goes only once the
+            // reset went through; until then the expiry check tries again.
             let lease = state
                 .raises
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&caller.uid);
+                .get(&caller.uid)
+                .copied();
             if let Some((_, _, set)) = lease {
                 super::systemd::reset_account_slice(
                     systemd,
@@ -377,28 +496,75 @@ pub fn handle(state: &BrokerState, peer: PeerCredentials, frame: &[u8]) -> Handl
                         policy.plain_priority_cpu_weight.value,
                     ],
                 )?;
+                state
+                    .raises
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&caller.uid);
+                forget_raise(state, caller.uid);
             }
             Ok(units)
         }),
-        Request::Raise { on, level } => {
+        Request::Raise { on: true, level } => {
+            let weight = match level {
+                RaiseLevel::Unprotected => policy.unprotected_cpu_weight.value,
+                RaiseLevel::Plain => policy.plain_priority_cpu_weight.value,
+            };
+            // The lease and its record are there before the weight is written, so a raise whose
+            // write went through but whose answer was lost still ends.
+            let earlier = state
+                .raises
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(caller.uid, (Instant::now() + RAISE_LEASE, level, weight));
+            record_raise(state, caller.uid, weight);
             super::systemd::raise_account_slice(
                 systemd,
                 state.cgroups.as_ref(),
                 caller,
                 &policy,
-                on,
+                true,
+                level,
+            )
+            .inspect_err(|refusal| {
+                // Refused before any write: the caller's earlier lease, if any, stands as it was.
+                if refusal.code == RefusalCode::RaiseRefused {
+                    let mut raises = state
+                        .raises
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match earlier {
+                        Some(lease) => {
+                            raises.insert(caller.uid, lease);
+                            record_raise(state, caller.uid, lease.2);
+                        }
+                        None => {
+                            raises.remove(&caller.uid);
+                            forget_raise(state, caller.uid);
+                        }
+                    }
+                }
+            })
+        }
+        Request::Raise { on: false, level } => {
+            // A withdrawal also resets the weight this caller's lease set, where the policy's
+            // weight changed since. The lease goes only once the reset went through.
+            let set = state
+                .raises
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&caller.uid)
+                .map(|(_, _, set)| *set);
+            super::systemd::raise_account_slice(
+                systemd,
+                state.cgroups.as_ref(),
+                caller,
+                &policy,
+                false,
                 level,
             )
             .and_then(|units| {
-                // A withdrawal also resets the weight this caller's lease set, where the
-                // policy's weight changed since.
-                let set = state
-                    .raises
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .get(&caller.uid)
-                    .map(|(_, _, set)| *set);
-                if let (false, Some(set)) = (on, set) {
+                if let Some(set) = set {
                     super::systemd::reset_account_slice(
                         systemd,
                         &super::systemd::account_slice(caller.uid),
@@ -408,19 +574,12 @@ pub fn handle(state: &BrokerState, peer: PeerCredentials, frame: &[u8]) -> Handl
                 Ok(units)
             })
             .inspect(|_| {
-                let mut raises = state
+                state
                     .raises
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if on {
-                    let weight = match level {
-                        RaiseLevel::Unprotected => policy.unprotected_cpu_weight.value,
-                        RaiseLevel::Plain => policy.plain_priority_cpu_weight.value,
-                    };
-                    raises.insert(caller.uid, (Instant::now() + RAISE_LEASE, level, weight));
-                } else {
-                    raises.remove(&caller.uid);
-                }
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&caller.uid);
+                forget_raise(state, caller.uid);
             })
         }
         Request::Status => status_units(systemd, caller),
@@ -624,6 +783,10 @@ pub fn run() -> anyhow::Result<()> {
         for weight in left_raise_weights() {
             end_left_raises(&SystemctlRunner::default(), weight, control);
         }
+        end_recorded_raises(
+            &SystemctlRunner::default(),
+            std::path::Path::new(RAISE_RECORDS_DIR),
+        );
         return Ok(());
     }
     // Socket activation passes the listener as descriptor 3 (sd_listen_fds).
@@ -668,11 +831,16 @@ pub fn run() -> anyhow::Result<()> {
         rate: Mutex::new(RateLimiter::new(RATE_BURST, RATE_PER_SECOND)),
         callers: Mutex::new(HashMap::new()),
         raises: Mutex::new(HashMap::new()),
+        raise_records: Some(std::path::PathBuf::from(RAISE_RECORDS_DIR)),
     });
     // No lease is held yet, so any raise found is one an earlier broker left.
     for weight in left_raise_weights() {
         end_left_raises(state.systemd.as_ref(), weight, control);
     }
+    end_recorded_raises(
+        state.systemd.as_ref(),
+        std::path::Path::new(RAISE_RECORDS_DIR),
+    );
     let expiring = Arc::clone(&state);
     std::thread::Builder::new()
         .name("broker-raise".to_owned())
@@ -702,7 +870,10 @@ const OOM_INTERVAL_AT_REST: Duration = Duration::from_secs(30);
 #[cfg(target_os = "linux")]
 fn oom_loop() {
     use super::admin_policy;
-    use super::oom::{OomLoop, PidfdAccess, ScoredUnit, find_units, read_host, unit_pids};
+    use super::oom::{
+        OomLoop, PidfdAccess, ScoredUnit, find_units, limit_unit_tree, read_host, unit_pids,
+        unit_tree_pids,
+    };
     use super::score::{Lowering, OverShareMarking};
     use super::systemd::SystemctlRunner;
     use super::units::{removed_members_to_stop, unit_name};
@@ -717,6 +888,11 @@ fn oom_loop() {
     let mut subordinate = admin_policy::SubordinateFile::default();
     // A unit's marker and its user's name and group, by cgroup path, checked once per cgroup ID.
     let mut markers: HashMap<String, (u64, Option<(u32, std::ffi::CString)>)> = HashMap::new();
+    // Whether each unit's cgroup tree carries the broker's limits, by cgroup path.
+    let mut limited: HashMap<String, bool> = HashMap::new();
+    let cgroups = super::moves::HostCgroupFs {
+        root: cgroup_root.to_path_buf(),
+    };
     let mut last_error: Option<Instant> = None;
     let mut report = |message: String| {
         if last_error.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
@@ -745,6 +921,7 @@ fn oom_loop() {
                 }
                 let found = find_units(cgroup_root);
                 markers.retain(|cgroup, _| found.iter().any(|unit| &unit.cgroup == cgroup));
+                limited.retain(|cgroup, _| markers.contains_key(cgroup));
                 let mut units = Vec::new();
                 for unit in found {
                     let known = markers
@@ -766,6 +943,26 @@ fn oom_loop() {
                             None
                         };
                         markers.insert(unit.cgroup.clone(), (unit.id, account));
+                        limited.remove(&unit.cgroup);
+                    }
+                    // The limits that keep a unit's tree within what one pass reads; tried again
+                    // each pass until they hold.
+                    if markers
+                        .get(&unit.cgroup)
+                        .is_some_and(|(_, account)| account.is_some())
+                        && limited.get(&unit.cgroup) != Some(&true)
+                    {
+                        let held = match limit_unit_tree(&cgroups, &unit.cgroup) {
+                            Ok(()) => true,
+                            Err(error) => {
+                                report(format!(
+                                    "the cgroup tree of {} is not limited: {error:#}",
+                                    unit.cgroup
+                                ));
+                                false
+                            }
+                        };
+                        limited.insert(unit.cgroup.clone(), held);
                     }
                     if let Some((_, Some((gid, _)))) = markers.get(&unit.cgroup) {
                         let gid = *gid;
@@ -811,11 +1008,25 @@ fn oom_loop() {
                     }
                 }
                 oom.allow_modes(&policy.allowed_modes.value);
-                let writes = oom.pass(
+                // Each unit's processes, and the users whose tree is not limited or was not
+                // read whole: nothing of theirs is lowered.
+                let mut listed: HashMap<String, Vec<u32>> = HashMap::new();
+                let mut unlisted = std::collections::BTreeSet::new();
+                for scored in &units {
+                    let (pids, complete) = unit_tree_pids(cgroup_root, &scored.unit.cgroup);
+                    if !complete || limited.get(&scored.unit.cgroup) != Some(&true) {
+                        unlisted.insert(scored.unit.uid);
+                    }
+                    listed.insert(scored.unit.cgroup.clone(), pids);
+                }
+                oom.distrust(unlisted);
+                let mut writes = oom.pass(
                     Instant::now(),
                     &host,
                     &units,
-                    &|scored: &ScoredUnit| unit_pids(cgroup_root, &scored.unit.cgroup),
+                    &|scored: &ScoredUnit| {
+                        listed.get(&scored.unit.cgroup).cloned().unwrap_or_default()
+                    },
                     &PidfdAccess,
                     &|uid| policy.is_user_uid(uid),
                     &|uid| subordinate.owner(uid),
@@ -823,6 +1034,16 @@ fn oom_loop() {
                     Lowering::WhileAnotherOverShare,
                     OverShareMarking::YieldFirstAndNeutral,
                 );
+                // A lowering that ended is closed with the user's units frozen, listed afresh.
+                for uid in oom.ending() {
+                    writes.extend(oom.close_lowering(
+                        uid,
+                        &units,
+                        &cgroups,
+                        &|scored: &ScoredUnit| unit_pids(cgroup_root, &scored.unit.cgroup),
+                        &PidfdAccess,
+                    ));
+                }
                 for write in writes {
                     let result = match &write.result {
                         Ok(()) => "ok".to_owned(),

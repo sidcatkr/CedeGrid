@@ -462,13 +462,18 @@ it, but the feature can be tested before packaging exists.
   (decision N6: under A, processes inside cedegrid units it made, with the unit's user and group
   IDs; under B, those of them the agent also lists), each identified by a pidfd held across the
   read and the write, and MUST NOT write it for any other process. It MUST read each value back.
-  One write reaches past that set (constitution 9.4.0): a process inside such a unit whose IDs
-  no longer match and that holds a score below 0 gets 0 written, so a lowered score cannot be
-  carried out of the pass's reach through a setuid or setgid program or a user namespace. A
-  process the broker lowered also gets its score of 0 or above written once more when the
-  lowering ends, even where it already reads that value, because the write is what takes away
-  the floor the lowering left. A leaf's mode name is the user's own: a mode `modes.allowed` does
-  not list counts as Neutral.
+  Two writes reach past that set (constitution 9.4.0), both only inside such a unit. A process
+  whose IDs no longer match and that holds a score below 0 gets 0 written, so a lowered score
+  cannot be carried out of the pass's reach through a setuid or setgid program or a user
+  namespace. And when a user's lowering ends, the broker freezes each of the user's units,
+  writes every process's score in it once, at its own value or at 0 where it is lower, and
+  thaws it: a capable write is what takes away the floor a lowering leaves on a process and on
+  each child forked meanwhile, and a frozen unit cannot fork past the list. A lowering stays
+  open, and its user in every pass, until that went through. The broker sets
+  `cgroup.max.descendants` (4096) and `cgroup.max.depth` (32) on each unit, files the unit's
+  user cannot write, and reads the unit's whole tree with no depth limit; a user whose tree is
+  not limited or not read whole is not lowered. A leaf's mode name is the user's own: a mode
+  `modes.allowed` does not list counts as Neutral.
 - **FR-024**: For each user's processes inside the cedegrid units, the broker MUST score down the
   part of the user's memory within the user's fair share, so that what is left of the kernel's
   score is the part above the share. When it does so is pending decision N1: at all times (N1 A),

@@ -558,35 +558,76 @@ pub fn find_units(cgroup_root: &std::path::Path) -> Vec<FoundUnit> {
     units
 }
 
+/// The most cgroups a unit may hold below its own, which the broker sets on each unit as
+/// `cgroup.max.descendants`. The unit's user owns the tree below the unit but not this file,
+/// so the walk in `unit_pids` always ends.
+pub const UNIT_MAX_CGROUPS: usize = 4096;
+
+/// The deepest a unit's tree may go, set on each unit as `cgroup.max.depth`.
+pub const UNIT_MAX_DEPTH: usize = 32;
+
 /// Every PID in a unit's cgroup and the cgroups below it, read from `cgroup.procs`.
 pub fn unit_pids(cgroup_root: &std::path::Path, unit_cgroup: &str) -> Vec<u32> {
+    unit_tree_pids(cgroup_root, unit_cgroup).0
+}
+
+/// As `unit_pids`, and whether the whole tree was read. The walk has no depth limit: a process
+/// the unit's user put many cgroups down is found like any other. It stops only past twice
+/// `UNIT_MAX_CGROUPS` directories, which a unit under the broker's limit cannot reach; then
+/// the list is incomplete and says so.
+pub fn unit_tree_pids(cgroup_root: &std::path::Path, unit_cgroup: &str) -> (Vec<u32>, bool) {
     let mut pids = Vec::new();
-    let mut stack = vec![(
-        cgroup_root.join(unit_cgroup.trim_start_matches('/')),
-        0usize,
-    )];
-    while let Some((dir, depth)) = stack.pop() {
+    let mut stack = vec![cgroup_root.join(unit_cgroup.trim_start_matches('/'))];
+    let (mut read, mut complete) = (0usize, true);
+    while let Some(dir) = stack.pop() {
+        read += 1;
+        if read > UNIT_MAX_CGROUPS * 2 {
+            complete = false;
+            break;
+        }
         if let Ok(text) = std::fs::read_to_string(dir.join("cgroup.procs")) {
             pids.extend(
                 text.lines()
                     .filter_map(|line| line.trim().parse::<u32>().ok()),
             );
         }
-        if depth >= 16 {
-            continue;
-        }
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.filter_map(Result::ok) {
                 // Directories only, never through a link.
                 if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    stack.push((entry.path(), depth + 1));
+                    stack.push(entry.path());
                 }
             }
         }
     }
     pids.sort_unstable();
     pids.dedup();
-    pids
+    (pids, complete)
+}
+
+/// Sets and reads back the limits on a unit's cgroup tree. The files belong to root in a
+/// delegated unit, so the unit's user cannot lift them.
+pub fn limit_unit_tree(
+    cgroups: &dyn super::moves::CgroupFs,
+    unit_cgroup: &str,
+) -> anyhow::Result<()> {
+    for (file, value) in [
+        ("cgroup.max.descendants", UNIT_MAX_CGROUPS.to_string()),
+        ("cgroup.max.depth", UNIT_MAX_DEPTH.to_string()),
+    ] {
+        if cgroups
+            .read(unit_cgroup, file)
+            .is_ok_and(|now| now.trim() == value)
+        {
+            continue;
+        }
+        cgroups.write(unit_cgroup, file, &value)?;
+        anyhow::ensure!(
+            cgroups.read(unit_cgroup, file)?.trim() == value,
+            "{file} on {unit_cgroup} did not take the value written"
+        );
+    }
+    Ok(())
 }
 
 /// A unit the pass may score: found in the tree, carrying the broker's marker, with the user's
@@ -617,10 +658,14 @@ pub struct OomLoop {
     dirty: BTreeSet<u32>,
     /// Whether the last pass found a principal over its share.
     anyone_over: bool,
-    /// Processes this loop lowered below 0, by the unit's user. A capable write also sets the
-    /// floor the process may return to by itself, so each gets one write at 0 or above before
-    /// it is forgotten, even where it already reads that value.
-    lowered: BTreeMap<u32, BTreeSet<ProcessKey>>,
+    /// Users with a lowering not yet closed: the loop tried to write a score below 0 in one of
+    /// their units. A capable write also sets the floor a process may return to by itself, and
+    /// a child inherits both, so the lowering is closed only by `close_lowering`.
+    lowered: BTreeSet<u32>,
+    /// Of those, the users whose last pass wanted no score below 0 any more.
+    ending: BTreeSet<u32>,
+    /// Users whose unit tree could not be read whole or limited; nothing of theirs is lowered.
+    unlisted: BTreeSet<u32>,
     /// The modes the administrator policy allows; every mode until it is set.
     allowed_modes: Option<Vec<ModeName>>,
 }
@@ -631,10 +676,85 @@ impl OomLoop {
         self.allowed_modes = Some(modes.to_vec());
     }
 
-    /// Whether the last pass found nothing to hold: nobody over its share and no value other
-    /// than 0 left on any unit process.
+    /// Sets the users whose unit tree could not be read whole or limited in this pass. Nothing
+    /// of theirs is lowered: a score the pass could not find again would stay.
+    pub fn distrust(&mut self, users: BTreeSet<u32>) {
+        self.unlisted = users;
+    }
+
+    /// Whether the last pass found nothing to hold: nobody over its share, no value other than
+    /// 0 left on any unit process and no lowering left to close.
     pub fn quiet(&self) -> bool {
         !self.anyone_over && self.dirty.is_empty() && self.lowered.is_empty()
+    }
+
+    /// The users whose lowering ended in the last pass and now needs `close_lowering`.
+    pub fn ending(&self) -> Vec<u32> {
+        self.ending.iter().copied().collect()
+    }
+
+    /// Closes a user's lowering: each of the user's units is frozen, every process in it gets
+    /// its score written once, at its own value or at 0 where it is lower, and the unit is
+    /// thawed. The write is what takes away the floor a lowering leaves on a process and on
+    /// every child it forked meanwhile, whatever IDs they have taken since; frozen, the unit
+    /// cannot fork past the list. Until every unit froze and every write and thaw went through,
+    /// the lowering stays open and is closed again after the next pass. Returns the writes that
+    /// changed a value or failed.
+    pub fn close_lowering(
+        &mut self,
+        uid: u32,
+        units: &[ScoredUnit],
+        cgroups: &dyn super::moves::CgroupFs,
+        pids_of: &dyn Fn(&ScoredUnit) -> Vec<u32>,
+        access: &dyn ProcessAccess,
+    ) -> Vec<PassWrite> {
+        let mut writes = Vec::new();
+        let mut closed = true;
+        for scored in units.iter().filter(|scored| scored.unit.uid == uid) {
+            let cgroup = &scored.unit.cgroup;
+            let frozen = cgroups.write(cgroup, "cgroup.freeze", "1").is_ok()
+                && super::moves::wait_frozen(cgroups, cgroup);
+            closed &= frozen;
+            // Written even where the unit did not freeze in time: what is there now is covered,
+            // and the next close finds the rest.
+            for pid in pids_of(scored) {
+                // A process that exited since the list holds no score.
+                let Ok(process) = access.open(pid, None) else {
+                    continue;
+                };
+                if !process
+                    .cgroup()
+                    .is_ok_and(|inside| leaf_in_unit(cgroup, &inside).is_some())
+                {
+                    continue;
+                }
+                let Ok(current) = process.oom_score_adj() else {
+                    closed = false;
+                    continue;
+                };
+                let value = current.max(0);
+                let result = process.set_oom_score_adj(value);
+                closed &= result.is_ok();
+                if value != current || result.is_err() {
+                    writes.push(PassWrite {
+                        uid,
+                        key: ProcessKey {
+                            pid,
+                            start_time: process.start_time(),
+                        },
+                        old: current,
+                        new: value,
+                        result,
+                    });
+                }
+            }
+            closed &= cgroups.write(cgroup, "cgroup.freeze", "0").is_ok();
+        }
+        if closed {
+            self.lowered.remove(&uid);
+            self.ending.remove(&uid);
+        }
+        writes
     }
 
     /// One pass: computes each unit user's writes and makes them through `access`.
@@ -695,7 +815,8 @@ impl OomLoop {
         let users: BTreeSet<u32> = units.iter().map(|unit| unit.unit.uid).collect();
         self.unknown_since.retain(|uid, _| users.contains(uid));
         self.dirty.retain(|uid| users.contains(uid));
-        self.lowered.retain(|uid, _| users.contains(uid));
+        self.lowered.retain(|uid| users.contains(uid));
+        self.ending.retain(|uid| users.contains(uid));
         // While no principal is over its share every target is 0, so only users who may still
         // hold another value need their processes read.
         let anyone_over = shares.iter().any(|(uid, &share)| {
@@ -720,7 +841,7 @@ impl OomLoop {
                     None
                 }
             };
-            if !anyone_over && !self.dirty.contains(&uid) {
+            if !anyone_over && !self.dirty.contains(&uid) && !self.lowered.contains(&uid) {
                 continue;
             }
             let mut held: BTreeMap<ProcessKey, Box<dyn HeldProcess>> = BTreeMap::new();
@@ -754,11 +875,6 @@ impl OomLoop {
                         if current < 0 {
                             unverified_lowered = true;
                             let result = process.set_oom_score_adj(0);
-                            if result.is_ok()
-                                && let Some(keys) = self.lowered.get_mut(&uid)
-                            {
-                                keys.remove(&key);
-                            }
                             writes.push(PassWrite {
                                 uid,
                                 key,
@@ -780,29 +896,27 @@ impl OomLoop {
                     held.insert(key, process);
                 }
             }
-            let mut planned = user_writes(&view, uid, &processes, unknown_for);
+            // A user whose unit tree is not read whole is not lowered: the pass could not find
+            // every process again to put its score back.
+            let user_view = PassView {
+                lowering: if self.unlisted.contains(&uid) {
+                    Lowering::Never
+                } else {
+                    view.lowering
+                },
+                ..view.clone()
+            };
+            let planned = user_writes(&user_view, uid, &processes, unknown_for);
             let mut settled_zero = !unverified_lowered;
-            let lowered = self.lowered.entry(uid).or_default();
-            // A process that is gone, or left the unit, keeps nothing to put back.
-            lowered.retain(|key| held.contains_key(key));
+            // Whether any process is still to hold a score below 0 after this pass.
+            let mut wanted_lower = false;
             for process in &processes {
                 let target = planned
                     .iter()
                     .find(|write| write.key == process.key)
                     .map_or(process.current, |write| write.value);
                 settled_zero &= target == 0;
-                // A process this loop lowered that already reads its target of 0 or above still
-                // gets that value written once: the write is what takes its lower floor away.
-                if target >= 0
-                    && target == process.current
-                    && lowered.contains(&process.key)
-                    && !planned.iter().any(|write| write.key == process.key)
-                {
-                    planned.push(ScoreWrite {
-                        key: process.key,
-                        value: target,
-                    });
-                }
+                wanted_lower |= target < 0;
             }
             for write in planned {
                 let Some(process) = held.get(&write.key) else {
@@ -812,17 +926,13 @@ impl OomLoop {
                     .iter()
                     .find(|process| process.key == write.key)
                     .map_or(0, |process| process.current);
-                let result = process.set_oom_score_adj(write.value);
-                match (&result, write.value < 0) {
-                    (Ok(()), true) => {
-                        lowered.insert(write.key);
-                    }
-                    (Ok(()), false) => {
-                        lowered.remove(&write.key);
-                    }
-                    // A failed write leaves the process as it was; it is tried again.
-                    (Err(_), _) => settled_zero = false,
+                // Tried is enough to open a lowering: a write whose readback fails may have landed.
+                if write.value < 0 {
+                    self.lowered.insert(uid);
                 }
+                let result = process.set_oom_score_adj(write.value);
+                // A failed write leaves the process as it was; it is tried again.
+                settled_zero &= result.is_ok();
                 writes.push(PassWrite {
                     uid,
                     key: write.key,
@@ -831,10 +941,15 @@ impl OomLoop {
                     result,
                 });
             }
-            if lowered.is_empty() {
-                self.lowered.remove(&uid);
-            } else {
+            // An open lowering ends once no process is to stay below 0; `close_lowering` then
+            // closes it, and until it has, the user is read on every pass.
+            if self.lowered.contains(&uid) {
                 settled_zero = false;
+                if wanted_lower {
+                    self.ending.remove(&uid);
+                } else {
+                    self.ending.insert(uid);
+                }
             }
             if settled_zero {
                 self.dirty.remove(&uid);

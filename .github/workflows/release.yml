@@ -117,12 +117,26 @@ jobs:
           subprocess.run(['gh','release','create',tag,'--target',os.environ['GITHUB_SHA'],'--title','CedeGrid '+version,'--notes-file','docs/release.md',*artifacts,str(root/'SHA256SUMS')],check=True)
           PY
   # The second channel for `cargo install --locked cedegrid` (003 T107). It packages this
-  # verified commit's source; the release files above are untouched. A job of its own, so the
-  # registry token never shares a job with the release's write and signing permissions, and the
-  # package is built and checked before the token is in any step's environment: dependency build
-  # scripts run in that check, not in the upload.
-  crate:
+  # verified commit's source; the release files above are untouched. Two jobs of their own, so
+  # the registry token never shares a runner with the release's write and signing permissions
+  # or with any dependency's build script: the first builds and checks the package with no
+  # secret and no release environment, the second uploads from a fresh checkout without building.
+  crate-check:
     needs: release
+    if: inputs.publish && inputs.publish_crate
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build and check the package
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal
+          cargo +1.98.1 package --locked
+  crate:
+    needs: [release, crate-check]
     if: inputs.publish && inputs.publish_crate
     runs-on: ubuntu-22.04
     environment: cedegrid-release
@@ -132,15 +146,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Build and check the package without the registry token
-        run: |
-          rustup toolchain install 1.98.1 --profile minimal
-          cargo +1.98.1 package --locked
       - name: Publish the crate to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           test -n "$CARGO_REGISTRY_TOKEN" || { echo 'CARGO_REGISTRY_TOKEN is not set for the release environment' >&2; exit 1; }
+          rustup toolchain install 1.98.1 --profile minimal
           cargo +1.98.1 publish --locked --no-verify
   # The tap behind `brew install sidcatkr/cedegrid/cedegrid` (003 T107). It is a job of its own,
   # so a failed tap update can be re-run without touching the release.

@@ -10,6 +10,11 @@ Type=simple
 ExecStart=/usr/bin/cedegrid __system-broker
 # A raise ends with the broker that set it, however the broker stopped (006 FR-018).
 ExecStopPost=/usr/bin/cedegrid __system-broker end-raises
+# Where the broker records the raises it holds, so one left at a weight the policy has since
+# dropped is still found and ended by the next start or stop; kept across restarts for that.
+RuntimeDirectory=cedegrid-broker
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

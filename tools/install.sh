@@ -48,16 +48,12 @@ esac
 if command -v curl >/dev/null 2>&1; then
 	fetch() { curl -fsSL --proto "=$scheme" --proto-redir "=$scheme" -o "$2" "$1"; }
 elif command -v wget >/dev/null 2>&1; then
-	if [ "$scheme" = https ]; then
-		# Without this option wget would follow a redirect to http.
-		wget --help 2>&1 | grep -q -- '--https-only' ||
-			fail "this wget cannot refuse a redirect to http; install curl"
-		fetch() { wget -q --https-only -O "$2" "$1"; }
-	else
-		fetch() { wget -q -O "$2" "$1"; }
-	fi
+	# wget has no option that refuses a redirect to another protocol for one file, so it is
+	# used only for a test server on this host's loopback.
+	[ "$scheme" = http ] || fail "curl is not on PATH; it is needed to download over https"
+	fetch() { wget -q -O "$2" "$1"; }
 else
-	fail "neither curl nor wget is on PATH"
+	fail "curl is not on PATH"
 fi
 
 if command -v sha256sum >/dev/null 2>&1; then

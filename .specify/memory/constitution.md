@@ -39,9 +39,12 @@ and never worse.
   workload's process can be there. This is the one exception to the parent-chain rule above, and
   it reaches no process outside those units. A process inside such a unit that no longer runs
   with the unit's IDs, for example after a setuid program or in a user namespace, is not scored
-  or moved; where it still holds a score below the default, which is the broker's own earlier
-  write or inherited from one, the broker MAY write that score back to the default through a
-  pidfd checked against its start time, and makes no other write to it.
+  or moved. Two writes still reach it, each through a pidfd and only inside the unit: where it
+  holds a score below the default, which is the broker's own earlier write or inherited from
+  one, the broker MAY write that score back to the default; and when a lowering in that unit
+  ends, the broker MAY freeze the unit for the moment it takes to write every process's score
+  once, at its own value or at the default where it is lower, which takes away the floor the
+  lowering left. The broker makes no other write to such a process.
 - **Calls that take only a thread ID.** A call that accepts only a thread ID, such as CPU
   affinity, MAY be made on a thread of a verified member only when all of these hold:
   - the member's pidfd shows it alive before the call;

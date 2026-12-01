@@ -80,7 +80,7 @@ fn refused(message: impl Into<String>) -> Refusal {
     Refusal::new(RefusalCode::MoveRefused, message)
 }
 
-fn wait_frozen(fs: &dyn CgroupFs, leaf: &str) -> bool {
+pub(super) fn wait_frozen(fs: &dyn CgroupFs, leaf: &str) -> bool {
     let deadline = Instant::now() + FREEZE_TIMEOUT;
     loop {
         let frozen = fs
@@ -215,9 +215,17 @@ fn move_frozen(
     }
     let mut moved: Vec<u32> = Vec::with_capacity(held.len());
     let put_back = |moved: &[u32]| {
-        // Put back what already moved, so the job stays whole in its unit.
+        // Put back what already moved, so the job stays whole in its unit. The destination is
+        // not frozen, so a moved process may have ended since: each is read through its handle
+        // again, and one that is no longer there is not written by its bare PID.
         for back in moved {
-            let _restored = fs.write(source, "cgroup.procs", &back.to_string());
+            let still_there = held
+                .iter()
+                .find(|(pid, _)| pid == back)
+                .is_some_and(|(_, process)| process.cgroup().is_ok_and(|cgroup| cgroup == target));
+            if still_there {
+                let _restored = fs.write(source, "cgroup.procs", &back.to_string());
+            }
         }
     };
     for (pid, process) in &held {

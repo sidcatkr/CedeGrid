@@ -24,6 +24,7 @@ service and the group, and leaves `/etc/cedegrid/` only if the administrator add
 | slice | per N4: `user-U.slice` or `cedegrid.slice` | `cedegrid_idle.slice` |
 | `User=`, `Group=` | `U`, `G` | `U`, `G` |
 | `Delegate=` | `yes` | `yes` |
+| `cgroup.max.descendants`, `cgroup.max.depth` (written by the broker after the start, read back) | 4096, 32 | 4096, 32 |
 | `TasksMax=` and process limits | from the policy | from the policy |
 | command | the installed binary's agent subcommand | the installed binary's idle executor subcommand |
 | marker | the broker's description prefix and marker property | same |
