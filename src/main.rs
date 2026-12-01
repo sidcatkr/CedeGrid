@@ -23,6 +23,9 @@ use std::{
 struct Cli {
     #[arg(long, global = true, default_value = "cedegrid.toml")]
     config: PathBuf,
+    /// Whether `--config` was given, rather than taken from its default.
+    #[arg(skip)]
+    config_given: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -306,6 +309,19 @@ struct ReplayFrame {
     input: PolicyInput,
 }
 
+/// Whether the file holds per-job entries only, `[run."<script>"]` tables and no
+/// `config_version`; unreadable or other TOML is left for the configuration loader to report.
+fn per_job_only(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .is_some_and(|table| !table.is_empty() && table.keys().all(|key| key == "run"))
+}
+
+/// Set when a read-only check takes this account's local agent settings for want of a
+/// configuration file (003 T623).
+static LOCAL_SETTINGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn read_config(path: &Path) -> Result<Config> {
     Ok(read_config_reporting(path)?.0)
 }
@@ -382,10 +398,31 @@ fn main() -> Result<()> {
     {
         return cedegrid::system_mode::hold_unit(cedegrid::broker::units::UnitKind::Idle);
     }
-    let cli = match Cli::try_parse() {
+    let mut cli = match <Cli as clap::CommandFactory>::command()
+        .try_get_matches()
+        .and_then(|matches| {
+            let mut cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches)?;
+            cli.config_given =
+                matches.value_source("config") == Some(clap::parser::ValueSource::CommandLine);
+            Ok(cli)
+        }) {
         Ok(cli) => cli,
         Err(error) => exit_parse_error(error),
     };
+    // Read-only checks with no configuration named or here look at what `run` uses: this
+    // account's local agent settings, or their defaults (003 T623). A `cedegrid.toml` that holds
+    // only per-job entries is a script's settings, not a configuration (003 FR-021).
+    if !cli.config_given
+        && (!cli.config.exists() || per_job_only(&cli.config))
+        && matches!(
+            &cli.command,
+            Command::Doctor { .. } | Command::Observe { .. } | Command::Executions
+        )
+    {
+        cli.config = cedegrid::run::config_path()?;
+        cli.config_given = true;
+        LOCAL_SETTINGS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     #[cfg(windows)]
     ensure!(
         matches!(
@@ -717,7 +754,9 @@ async fn async_main(cli: Cli) -> Result<()> {
         })?,
         // A local agent with no configuration file runs with every default (003 US1); a file
         // it has goes over those defaults.
-        None if matches!(&cli.command, Command::Agent { local: true, .. }) => {
+        None if matches!(&cli.command, Command::Agent { local: true, .. })
+            || LOCAL_SETTINGS.load(std::sync::atomic::Ordering::Relaxed) =>
+        {
             if cli.config.exists() {
                 cedegrid::config::load_for_run_with(
                     &cli.config,

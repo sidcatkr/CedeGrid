@@ -99,7 +99,8 @@ Settings for one script go in `./cedegrid.toml`, written by `cedegrid setup trai
 setup, and the setup over the built-in default. `cedegrid run --explain python3 train.py`
 prints each value the run uses and where it comes from before starting it; `--explain` with no
 command prints them and starts nothing. `cedegrid doctor` checks the host and gives a fix for
-each failed check, including the control level runs get here.
+each failed check, including the control level runs get here; with no configuration file it
+checks the settings `run` uses.
 
 When `ps` or `top` says a run is bottlenecked on one thread, the run keeps one core busy and
 leaves most of its other granted cores idle. `--threads auto` sets `OMP_NUM_THREADS`,

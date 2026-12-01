@@ -85,3 +85,7 @@ error object with code `ERR_CEDEGRID_ROOT`, and exit 3.
   on failure. Checks include the control level and its reason, per-user evidence availability,
   whether contenders can share the run's CPU cgroup, and that it runs as a user other than root
   (FR-082).
+- With no `--config`, and no `./cedegrid.toml` or one that holds only per-job entries, `doctor`,
+  `observe` and `executions` read what `run` uses: this account's local agent settings
+  (`~/.config/cedegrid/cedegrid.toml` over the local defaults), else the defaults. A
+  configuration named with `--config` and missing is still an error (T623).

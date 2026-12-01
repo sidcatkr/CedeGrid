@@ -2197,3 +2197,63 @@ fn doctor_shows_a_checklist_with_fix_hints() {
             .all(|check| check["passed"] == true || check["fix"].is_string())
     );
 }
+
+/// 003 T623: with no `--config` and no `cedegrid.toml` in the working directory, `doctor`,
+/// `observe` and `executions` look at what `run` uses: this account's local agent settings, else
+/// their defaults, and create nothing. A configuration named but missing still fails.
+#[test]
+fn doctor_without_a_configuration_uses_the_local_agent_settings() {
+    let home = StateDir(tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap());
+    let work = home.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let cedegrid = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cedegrid"))
+            .args(args)
+            .current_dir(&work)
+            .env("HOME", home.path())
+            .env_remove("XDG_CONFIG_HOME")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let doctor = success_json(cedegrid(&["doctor"]));
+    let state = home.path().join(".local/state/cedegrid/state");
+    assert_eq!(
+        doctor["storage"]["requested_path"],
+        json!(state.to_str().unwrap()),
+        "{doctor}"
+    );
+    // Before the local agent's first run there is no state to list, and `executions` says so
+    // rather than asking for a configuration.
+    let executions = String::from_utf8_lossy(&cedegrid(&["executions"]).stderr).into_owned();
+    assert!(
+        executions.contains("state directory is missing"),
+        "{executions}"
+    );
+    assert!(
+        !home.path().join(".local").exists(),
+        "a check created state"
+    );
+    // The account's own file goes over the defaults.
+    let file = home.path().join(".config/cedegrid/cedegrid.toml");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "config_version = 1\nnode_id = \"from-the-file\"\n").unwrap();
+    let doctor = success_json(cedegrid(&["doctor"]));
+    assert_eq!(doctor["snapshot"]["node_id"], "from-the-file", "{doctor}");
+    // A `cedegrid.toml` here that holds a script's settings only is no configuration either.
+    fs::write(
+        work.join("cedegrid.toml"),
+        "[run.\"train.py\"]\ncpu_millicores = 2000\n",
+    )
+    .unwrap();
+    let doctor = success_json(cedegrid(&["doctor"]));
+    assert_eq!(doctor["snapshot"]["node_id"], "from-the-file", "{doctor}");
+    // A configuration named but missing is an error, as before.
+    let named = cedegrid(&["doctor", "--config", "missing.toml"]);
+    assert!(!named.status.success());
+    assert!(
+        String::from_utf8_lossy(&named.stderr).contains("missing.toml"),
+        "{}",
+        String::from_utf8_lossy(&named.stderr)
+    );
+}
