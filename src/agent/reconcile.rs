@@ -539,7 +539,8 @@ pub(super) fn restored_times(
     output: &Path,
 ) -> (Instant, Option<(Instant, String)>) {
     let started = launched_at_unix_ms.map_or_else(Instant::now, instant_at);
-    let checkpoint = std::fs::read(output.join(CHECKPOINT_PUBLISHED))
+    // The agent's own small record, read as one: a link or FIFO at its name is no record.
+    let checkpoint = crate::publication::read_bounded(&output.join(CHECKPOINT_PUBLISHED), 4096)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .and_then(|record| {

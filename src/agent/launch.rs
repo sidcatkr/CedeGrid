@@ -148,15 +148,7 @@ async fn materialize_cached(
     Ok(())
 }
 
-/// Whether an assignment ID is safe as one path component: letters, digits, `.`, `_` and `-`,
-/// and not a name that means this directory or its parent.
-pub(super) fn safe_assignment_id(id: &str) -> bool {
-    !id.is_empty()
-        && !matches!(id, "." | "..")
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-}
+pub(super) use crate::protocol::safe_assignment_id;
 
 async fn download_inputs(
     client: &NodeClient,
@@ -714,6 +706,10 @@ mod tests {
         for id in ["", ".", "..", "a/b", "a b", "../x", "a\0"] {
             assert!(!safe_assignment_id(id), "{id:?}");
         }
+        // A name longer than the bound would not fit a file name with its suffix.
+        let longest = "a".repeat(crate::protocol::ASSIGNMENT_ID_MAX);
+        assert!(safe_assignment_id(&longest));
+        assert!(!safe_assignment_id(&format!("{longest}a")));
     }
 
     /// `threads = "auto"` fills in the thread counts the run did not set and keeps the ones

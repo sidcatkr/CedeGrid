@@ -239,6 +239,20 @@ pub struct ResourceContentionReport {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plain_admission: bool,
 }
+/// The longest assignment ID a node takes. The coordinator's are 36 bytes; a file name holds 255.
+pub const ASSIGNMENT_ID_MAX: usize = 128;
+
+/// Whether an assignment ID is safe as one path component: letters, digits, `.`, `_` and `-`,
+/// no longer than `ASSIGNMENT_ID_MAX`, and not a name that means this directory or its parent.
+/// A node checks every ID a coordinator sends before the ID reaches a path.
+pub fn safe_assignment_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= ASSIGNMENT_ID_MAX
+        && !matches!(id, "." | "..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Assignment {
     pub node_id: String,

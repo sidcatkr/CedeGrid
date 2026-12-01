@@ -129,15 +129,40 @@ pub struct ExecutionOutcome {
     pub members_ended: u64,
 }
 
+/// The largest outcome file read; a supervisor's is a few kilobytes.
+const OUTCOME_MAX_BYTES: u64 = 1024 * 1024;
+
 impl ExecutionOutcome {
-    /// Read an attempt's outcome file. A missing or unparsable file is no outcome. Any other
-    /// read failure is an error: it decides nothing, and the caller reads the file again.
+    /// Read an attempt's outcome file. A missing or unparsable file is no outcome, and so is a
+    /// name held by a link, a FIFO, a directory or a file larger than an outcome: a run's code
+    /// can put those there, and the read neither follows nor waits on them. Any other read
+    /// failure is an error: it decides nothing, and the caller reads the file again.
     pub fn read(path: &Path) -> std::io::Result<Option<Self>> {
-        match std::fs::read(path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
+        use std::io::Read;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
+        let file = match options.open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            // The name is a symbolic link.
+            #[cfg(unix)]
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !file.metadata()?.is_file() {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        file.take(OUTCOME_MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > OUTCOME_MAX_BYTES {
+            return Ok(None);
+        }
+        Ok(serde_json::from_slice(&bytes).ok())
     }
 }
 
@@ -869,7 +894,48 @@ mod tests {
         assert!(ExecutionOutcome::read(&path).unwrap().is_none());
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        assert!(ExecutionOutcome::read(&path).is_err());
+        assert!(ExecutionOutcome::read(&path).unwrap().is_none());
+        std::fs::remove_dir(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // A file that cannot be opened decides nothing. Root opens any file.
+            std::fs::write(&path, b"{}").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            if unsafe { libc::geteuid() } != 0 {
+                assert!(ExecutionOutcome::read(&path).is_err());
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    /// A run's code can put a link, a FIFO or a huge file at the outcome's name. None is an
+    /// outcome, and the read neither follows the link nor waits for the FIFO's writer.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_outcome_name_is_not_followed_or_waited_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("execution-outcome.json");
+        let real = dir.path().join("elsewhere.json");
+        std::fs::write(
+            &real,
+            r#"{"record":{"task_id":"run-1","assignment_id":"a","generation":1,"class":"guaranteed","phase":"released","resources":{"cpu_millicores":1000,"ram_mib":512,"gpu_memory_mib":{}},"identity":{"pid":1234,"boot_id":"00000000-0000-0000-0000-000000000000","start_time":1,"assignment_id":"a","generation":1},"backend":"rootless","evidence":[],"detail":""},"exit_code":0,"termination_signal":null,"yielded":false,"process_handle":"","drain_started_ms":null,"termination_started_ms":null,"process_exit_ms":1,"release_confirmed_ms":2}"#,
+        )
+        .unwrap();
+        assert!(ExecutionOutcome::read(&real).unwrap().is_some());
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        assert!(ExecutionOutcome::read(&path).unwrap().is_none());
+        std::fs::remove_file(&path).unwrap();
+        let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path and a plain mode.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        // No writer ever opens the FIFO: a blocking open would hang this test.
+        assert!(ExecutionOutcome::read(&path).unwrap().is_none());
+        std::fs::remove_file(&path).unwrap();
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(OUTCOME_MAX_BYTES + 1).unwrap();
+        assert!(ExecutionOutcome::read(&path).unwrap().is_none());
     }
 
     /// Setting affinity acts on the calling thread only: another thread's mask is

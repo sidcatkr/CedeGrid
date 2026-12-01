@@ -6341,17 +6341,36 @@ fn the_raise_is_wanted_only_without_a_protected_first_comer() {
         cpu_millicores: 2000,
         ..PrincipalUsage::default()
     };
-    assert!(!raise_wanted(0, Some(100), &[]));
-    assert!(raise_wanted(1, Some(100), std::slice::from_ref(&plain)));
+    assert!(!raise_wanted(0, Some(100), Some(&[])));
+    assert!(raise_wanted(
+        1,
+        Some(100),
+        Some(std::slice::from_ref(&plain))
+    ));
     // A protected first-comer, or a tie, holds the raise; a later one or one that only yields
     // does not.
-    assert!(!raise_wanted(1, Some(100), &[other(Some(50), Some(50))]));
-    assert!(!raise_wanted(1, Some(100), &[other(Some(100), Some(100))]));
-    assert!(raise_wanted(1, Some(100), &[other(Some(50), None)]));
-    assert!(raise_wanted(1, Some(100), &[other(Some(50), Some(150))]));
+    assert!(!raise_wanted(
+        1,
+        Some(100),
+        Some(&[other(Some(50), Some(50))])
+    ));
+    assert!(!raise_wanted(
+        1,
+        Some(100),
+        Some(&[other(Some(100), Some(100))])
+    ));
+    assert!(raise_wanted(1, Some(100), Some(&[other(Some(50), None)])));
+    assert!(raise_wanted(
+        1,
+        Some(100),
+        Some(&[other(Some(50), Some(150))])
+    ));
     // Without own arrival, any protected CedeGrid work holds it.
-    assert!(!raise_wanted(1, None, &[other(Some(500), Some(500))]));
-    assert!(raise_wanted(1, None, &[plain]));
+    assert!(!raise_wanted(1, None, Some(&[other(Some(500), Some(500))])));
+    assert!(raise_wanted(1, None, Some(std::slice::from_ref(&plain))));
+    // Accounts that could not be read may hold a first-comer: nothing is raised.
+    assert!(!raise_wanted(1, Some(100), None));
+    assert!(!raise_wanted(1, None, None));
 }
 
 /// 006 FR-026: the accounts that keep priority over plain users from holding are those with
@@ -6390,14 +6409,16 @@ fn the_plain_raise_waits_for_cedegrid_accounts_below_the_weight() {
         _ => None,
     };
     assert_eq!(
-        below_plain_weight(200, &principals, weights),
+        below_plain_weight(200, Some(&principals), weights),
         [Some(2003), Some(2004)].into()
     );
-    assert!(below_plain_weight(200, &principals[..3], weights).is_empty());
+    assert!(below_plain_weight(200, Some(&principals[..3]), weights).is_empty());
     assert_eq!(
-        below_plain_weight(200, &[cedegrid(None)], weights),
+        below_plain_weight(200, Some(&[cedegrid(None)]), weights),
         [None].into()
     );
+    // Accounts that could not be read count as one unknown owner below.
+    assert_eq!(below_plain_weight(200, None, weights), [None].into());
 }
 
 /// 006 FR-026: the raise is wanted while no CedeGrid account is below the weight. One falling

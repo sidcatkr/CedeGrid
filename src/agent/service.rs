@@ -329,17 +329,189 @@ pub(super) fn withhold_authorized_pending(
 /// Whether one more lease request goes out this iteration: the longest-waiting one always
 /// does, the rest while the budget lasts.
 /// Record a published checkpoint's time and hash for a later agent that re-adopts the run.
+/// The temporary file is made new, so a link a run's code left at its name is never followed.
 fn record_checkpoint(output: &Path, hash: &str) -> Result<()> {
     let path = output.join(super::reconcile::CHECKPOINT_PUBLISHED);
     let temporary = output.join(".checkpoint-published.json.tmp");
-    fs::write(
+    if regular_file_or_clear(&temporary)? {
+        fs::remove_file(&temporary)?;
+    }
+    write_json_new(
         &temporary,
-        serde_json::to_vec(
-            &serde_json::json!({"unix_ms": super::reconcile::now_unix_ms(), "hash": hash}),
-        )?,
+        &serde_json::json!({"unix_ms": super::reconcile::now_unix_ms(), "hash": hash}),
     )?;
     fs::rename(&temporary, &path)?;
     Ok(())
+}
+
+/// The longest refusal detail kept; an error chain is far shorter.
+const REFUSAL_DETAIL_MAX: usize = 4096;
+
+/// The largest refusal record read. 0.2 wrote the whole assignment into the record.
+const REFUSAL_RECORD_MAX: usize = 2 * 1024 * 1024;
+
+/// A launch refused before any user code ran, kept until the coordinator takes its failure.
+/// The record holds what the failure report needs and nothing else of the offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Refusal {
+    assignment_id: String,
+    generation: u64,
+    detail: String,
+}
+
+impl Refusal {
+    fn new(assignment_id: &str, generation: u64, detail: &str) -> Self {
+        let mut end = detail.len().min(REFUSAL_DETAIL_MAX);
+        while !detail.is_char_boundary(end) {
+            end -= 1;
+        }
+        Refusal {
+            assignment_id: assignment_id.to_owned(),
+            generation,
+            detail: detail[..end].to_owned(),
+        }
+    }
+
+    /// Reads a record: this release's object, or 0.2's `[assignment, detail]` pair. An ID that
+    /// is not one safe path component is refused, because the ID names files later.
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let value: serde_json::Value = serde_json::from_slice(bytes)?;
+        let refusal = match &value {
+            serde_json::Value::Array(pair) => {
+                let assignment = pair.first().context("refusal record has no assignment")?;
+                Refusal::new(
+                    assignment["request"]["assignment_id"]
+                        .as_str()
+                        .context("refusal record has no assignment ID")?,
+                    assignment["generation"]
+                        .as_u64()
+                        .context("refusal record has no generation")?,
+                    pair.get(1)
+                        .and_then(serde_json::Value::as_str)
+                        .context("refusal record has no detail")?,
+                )
+            }
+            _ => serde_json::from_value(value)?,
+        };
+        ensure!(
+            crate::protocol::safe_assignment_id(&refusal.assignment_id),
+            "refusal record names an unsafe assignment ID"
+        );
+        Ok(refusal)
+    }
+}
+
+fn refusal_path(state_dir: &Path, id: &str) -> PathBuf {
+    state_dir.join("refusals").join(format!("{id}.json"))
+}
+
+/// Keeps a refusal for the next heartbeats and, on disk, for the next agent. A record that
+/// cannot be written is reported and the refusal is still sent from memory.
+fn keep_refusal(
+    state_dir: &Path,
+    refusals: &mut BTreeMap<String, Refusal>,
+    refusal: Refusal,
+) -> Result<()> {
+    if let Err(error) = write_json_once(&refusal_path(state_dir, &refusal.assignment_id), &refusal)
+    {
+        emit(&serde_json::json!({
+            "event": "refusal_unrecorded",
+            "assignment_id": refusal.assignment_id,
+            "detail": format!("{error:#}"),
+        }))?;
+    }
+    refusals.insert(refusal.assignment_id.clone(), refusal);
+    Ok(())
+}
+
+/// Removes a refusal record whose failure the coordinator took. A record that stays is
+/// removed at the next start, when its receipt is found.
+fn drop_refusal_record(state_dir: &Path, id: &str) -> Result<()> {
+    match fs::remove_file(refusal_path(state_dir, id)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => emit(&serde_json::json!({
+            "event": "refusal_record_kept",
+            "assignment_id": id,
+            "detail": error.to_string(),
+        })),
+    }
+}
+
+/// The refusals an earlier agent left, without those the coordinator already took. A record
+/// that cannot be read is reported and skipped: one bad file never stops the agent.
+fn load_refusals(state_dir: &Path) -> Result<BTreeMap<String, Refusal>> {
+    let mut refusals = BTreeMap::new();
+    for item in fs::read_dir(state_dir.join("refusals"))? {
+        let path = item?.path();
+        let read = fs::symlink_metadata(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|metadata| {
+                ensure!(metadata.file_type().is_file(), "not a regular file");
+                ensure!(
+                    metadata.len() <= REFUSAL_RECORD_MAX as u64,
+                    "larger than a refusal record"
+                );
+                Refusal::parse(&crate::publication::read_bounded(
+                    &path,
+                    REFUSAL_RECORD_MAX,
+                )?)
+            });
+        match read {
+            Ok(refusal) => {
+                let receipt = state_dir
+                    .join("failure-receipts")
+                    .join(format!("{}.json", refusal.assignment_id));
+                if receipt.is_file() {
+                    drop_refusal_record(state_dir, &refusal.assignment_id)?;
+                } else {
+                    refusals.insert(refusal.assignment_id.clone(), refusal);
+                }
+            }
+            Err(error) => emit(&serde_json::json!({
+                "event": "refusal_record_unreadable",
+                "path": path.file_name().map(|name| name.to_string_lossy()),
+                "detail": format!("{error:#}"),
+            }))?,
+        }
+    }
+    Ok(refusals)
+}
+
+/// How much of a refused ID an event shows.
+const SHOWN_ID_CHARS: usize = 64;
+
+/// Drops every offer and drain whose ID is not one safe path component, and returns how many
+/// were dropped with the first one's ID cut short for an event. Nothing after this sees them.
+fn drop_unsafe_ids(reply: &mut crate::protocol::HeartbeatReply) -> Option<(usize, String)> {
+    let mut dropped = 0usize;
+    let mut first = None;
+    let mut note = |id: &str| {
+        dropped += 1;
+        first.get_or_insert_with(|| {
+            id.chars()
+                .take(SHOWN_ID_CHARS)
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect::<String>()
+        });
+    };
+    reply.assignments.retain(|assignment| {
+        let safe = crate::protocol::safe_assignment_id(&assignment.request.assignment_id);
+        if !safe {
+            note(&assignment.request.assignment_id);
+        }
+        safe
+    });
+    for list in [&mut reply.drain, &mut reply.uncertain] {
+        list.retain(|id| {
+            let safe = crate::protocol::safe_assignment_id(id);
+            if !safe {
+                note(id);
+            }
+            safe
+        });
+    }
+    first.map(|id| (dropped, id))
 }
 
 /// A coordinator request bounded by the loop's budget: a hung or slow coordinator never
@@ -667,7 +839,7 @@ struct AgentLoop<'a> {
     /// Own RAM when the current floor breach began, for FR-076's rule in the modes that keep
     /// own memory at a breach.
     ram_breach_start: Option<u64>,
-    refusals: BTreeMap<String, (Assignment, String)>,
+    refusals: BTreeMap<String, Refusal>,
     publications: Vec<Publication>,
     publishing: BTreeSet<(String, bool)>,
     preparations: BTreeMap<String, Preparation>,
@@ -681,6 +853,10 @@ struct AgentLoop<'a> {
     idle_since: Option<Instant>,
     last_spool_check: Instant,
     spool_full: bool,
+    /// The spool's size could not be read; named once per stretch.
+    spool_unknown: Stretch,
+    /// Released attempts whose files this agent could not use: reported once, then left.
+    unusable_attempts: BTreeSet<String>,
     admitted_parallelism: usize,
     last_growth: Instant,
     /// Slots whose drain already reduced the admitted parallelism.
@@ -820,15 +996,15 @@ impl AgentLoop<'_> {
                     self.slots.insert(id, slot);
                 }
                 Err(error) => {
-                    let pair = (
-                        assignment,
-                        format!("launch refused before execution: {error:#}"),
-                    );
-                    let proof = config.state_dir.join("refusals").join(format!("{id}.json"));
-                    if !proof.exists() {
-                        write_json_new(&proof, &pair)?;
-                    }
-                    self.refusals.insert(id.clone(), pair);
+                    keep_refusal(
+                        &config.state_dir,
+                        &mut self.refusals,
+                        Refusal::new(
+                            &id,
+                            assignment.generation,
+                            &format!("launch refused before execution: {error:#}"),
+                        ),
+                    )?;
                     emit(
                         &serde_json::json!({"event":"launch_refused","assignment_id":id,"detail":format!("{error:#}")}),
                     )?;
@@ -855,7 +1031,15 @@ impl AgentLoop<'_> {
                     Ok(()) => {
                         if let Some(slot) = self.slots.get_mut(&id) {
                             if checkpoint {
-                                record_checkpoint(&slot.output_dir, &hash)?;
+                                // Without the record a later agent publishes this checkpoint
+                                // once more, which the coordinator takes as the same one.
+                                if let Err(error) = record_checkpoint(&slot.output_dir, &hash) {
+                                    emit(&serde_json::json!({
+                                        "event": "checkpoint_unrecorded",
+                                        "assignment_id": id,
+                                        "detail": format!("{error:#}"),
+                                    }))?;
+                                }
                                 slot.checkpoint_hash = Some(hash);
                                 slot.last_checkpoint_at = Some(Instant::now());
                             } else {
@@ -1041,16 +1225,15 @@ impl AgentLoop<'_> {
             if supervisor_exited && record.is_none() {
                 // The only route to EXEC first persists an execution row. An
                 // exited owned supervisor with no row could not authorize code.
-                let id = slot.assignment.request.assignment_id.clone();
-                let pair = (
-                    slot.assignment.clone(),
-                    "owned supervisor exited before reservation/authorization".to_string(),
-                );
-                let proof = config.state_dir.join("refusals").join(format!("{id}.json"));
-                if !proof.exists() {
-                    write_json_new(&proof, &pair)?;
-                }
-                self.refusals.insert(id, pair);
+                keep_refusal(
+                    &config.state_dir,
+                    &mut self.refusals,
+                    Refusal::new(
+                        &slot.assignment.request.assignment_id,
+                        slot.assignment.generation,
+                        "owned supervisor exited before reservation/authorization",
+                    ),
+                )?;
                 slot.reported = true;
                 continue;
             }
@@ -1504,12 +1687,17 @@ impl AgentLoop<'_> {
                                 .await,
                                 Ok(Response::Ok)
                             ) {
-                                let receipt = slot.output_dir.join("failure.receipt.json");
-                                if !receipt.exists() {
-                                    write_json_new(
-                                        &receipt,
-                                        &serde_json::json!({"assignment_id":id,"generation":slot.assignment.generation,"accepted_failure":true}),
-                                    )?;
+                                // The coordinator took the failure. Without the receipt a
+                                // later agent sends it once more, which changes nothing there.
+                                if let Err(error) = write_json_once(
+                                    &slot.output_dir.join("failure.receipt.json"),
+                                    &serde_json::json!({"assignment_id":id,"generation":slot.assignment.generation,"accepted_failure":true}),
+                                ) {
+                                    emit(&serde_json::json!({
+                                        "event": "failure_receipt_unwritten",
+                                        "assignment_id": id,
+                                        "detail": format!("{error:#}"),
+                                    }))?;
                                 }
                                 slot.reported = true;
                             }
@@ -1621,6 +1809,7 @@ impl AgentLoop<'_> {
                     .join(format!("{}.json", record.assignment_id))
                     .exists()
                 || output.join("failure.receipt.json").exists()
+                || self.refusals.contains_key(&record.assignment_id)
                 || self
                     .publishing
                     .contains(&(record.assignment_id.clone(), false))
@@ -1637,12 +1826,32 @@ impl AgentLoop<'_> {
                 &output.join("supervisor-spec.json"),
                 3 * 1024 * 1024,
             ) {
-                let spec: SupervisorSpec = serde_json::from_slice(&bytes)?;
-                ensure!(
-                    spec.assignment.request.assignment_id == record.assignment_id
-                        && spec.assignment.generation == record.generation,
-                    "outbox identity mismatch"
-                );
+                // A launch record that does not parse or names another attempt cannot publish
+                // a result. The attempt is reported failed from its journal row, and the loop
+                // goes on: a run's code can write this file.
+                let spec = serde_json::from_slice::<SupervisorSpec>(&bytes)
+                    .ok()
+                    .filter(|spec| {
+                        spec.assignment.request.assignment_id == record.assignment_id
+                            && spec.assignment.generation == record.generation
+                    });
+                let Some(spec) = spec else {
+                    emit(&serde_json::json!({
+                        "event": "outbox_unusable",
+                        "assignment_id": record.assignment_id,
+                        "detail": "the attempt's launch record does not match its journal row; the attempt is reported as failed",
+                    }))?;
+                    keep_refusal(
+                        &config.state_dir,
+                        &mut self.refusals,
+                        Refusal::new(
+                            &record.assignment_id,
+                            record.generation,
+                            "the attempt's launch record was unusable after release; its result was not published",
+                        ),
+                    )?;
+                    continue;
+                };
                 let Ok(outcome) = ExecutionOutcome::read(&output.join("execution-outcome.json"))
                 else {
                     continue;
@@ -1693,15 +1902,11 @@ impl AgentLoop<'_> {
                 } else {
                     // Confirmed released failure after an agent crash still needs
                     // its idempotent Fail acknowledgement, never result publication.
-                    let pair = (spec.assignment, record.detail.clone());
-                    let proof = config
-                        .state_dir
-                        .join("refusals")
-                        .join(format!("{}.json", record.assignment_id));
-                    if !proof.exists() {
-                        write_json_new(&proof, &pair)?;
-                    }
-                    self.refusals.insert(record.assignment_id.clone(), pair);
+                    keep_refusal(
+                        &config.state_dir,
+                        &mut self.refusals,
+                        Refusal::new(&record.assignment_id, record.generation, &record.detail),
+                    )?;
                 }
             }
         }
@@ -1815,8 +2020,23 @@ impl AgentLoop<'_> {
             }
         }
         if self.last_spool_check.elapsed() >= Duration::from_secs(5) {
-            self.spool_full =
-                spool_size(&config.state_dir.join("attempts"))? > agent.max_spool_bytes;
+            // A spool whose size cannot be read is not known to have room: nothing new is
+            // admitted, and running work is still decided on.
+            let size = spool_size(&config.state_dir.join("attempts"));
+            self.spool_full = size
+                .as_ref()
+                .map_or(true, |size| *size > agent.max_spool_bytes);
+            if let Err(error) = &size
+                && self.spool_unknown.starts(true)
+            {
+                emit(&serde_json::json!({
+                    "event": "spool_unreadable",
+                    "detail": format!("no new work is admitted until this is fixed: {error:#}"),
+                }))?;
+            }
+            if size.is_ok() {
+                self.spool_unknown.starts(false);
+            }
             self.last_spool_check = Instant::now();
         }
         for (id, slot) in self.slots.iter_mut() {
@@ -2083,7 +2303,8 @@ impl AgentLoop<'_> {
                 .arrivals()
                 .ok()
                 .and_then(|arrivals| arrivals.into_values().min()),
-            snapshot.principals.as_deref().unwrap_or_default(),
+            // Accounts that could not be read may hold a first-comer: no raise (FR-018).
+            snapshot.principals.as_deref(),
         );
         let mut raised = false;
         for (id, slot) in self.slots.iter_mut() {
@@ -2097,13 +2318,14 @@ impl AgentLoop<'_> {
                 unprotected.contains(id.as_str()),
                 slot.drain_sent_at.is_some(),
             );
-            raised |= target.is_some();
-            if slot.sent_nice == Some(target) {
-                continue;
-            }
-            if send(slot, &Control::Nice { value: target }).is_ok() {
+            if slot.sent_nice != Some(target)
+                && send(slot, &Control::Nice { value: target }).is_ok()
+            {
                 slot.sent_nice = Some(target);
             }
+            // What the supervisor was last told, so a raise it never heard the end of is not
+            // reported as ended.
+            raised |= matches!(slot.sent_nice, Some(Some(_)));
         }
         if raised != self.raise.nice {
             self.raise.nice = raised;
@@ -2180,7 +2402,8 @@ impl AgentLoop<'_> {
         self.raise.last_check = Some(now);
         let account_slice = crate::system_mode::in_unit()
             && crate::actuation::Raise::current() == crate::actuation::Raise::AccountSlice;
-        let principals = snapshot.principals.as_deref().unwrap_or_default();
+        // Accounts that could not be read are unknown, never absent: neither raise goes on.
+        let principals = snapshot.principals.as_deref();
         let unprotected = account_slice
             && crate::system_mode::raise_wanted(
                 self.store
@@ -2643,17 +2866,17 @@ impl AgentLoop<'_> {
         reports.extend(
             self.refusals
                 .values()
-                .filter(|(assignment, _)| {
+                .filter(|refusal| {
                     !reconciled_records
                         .iter()
-                        .any(|record| record.assignment_id == assignment.request.assignment_id)
+                        .any(|record| record.assignment_id == refusal.assignment_id)
                 })
-                .map(|(assignment, detail)| AllocationReport {
-                    assignment_id: assignment.request.assignment_id.clone(),
-                    generation: assignment.generation,
+                .map(|refusal| AllocationReport {
+                    assignment_id: refusal.assignment_id.clone(),
+                    generation: refusal.generation,
                     phase: RemotePhase::Released,
                     observed: None,
-                    detail: detail.clone(),
+                    detail: refusal.detail.clone(),
                     yield_cause: None,
                     hint_ready: None,
                     observes_drain: None,
@@ -2809,8 +3032,18 @@ impl AgentLoop<'_> {
         )
         .await
         {
-            Ok(Response::Heartbeat { reply }) => {
+            Ok(Response::Heartbeat { mut reply }) => {
                 crate::supervision::launch_trace("heartbeat_answered", "-");
+                // An ID becomes a file name below and in every later stage: checked once, here.
+                if let Some((count, first)) = drop_unsafe_ids(&mut reply) {
+                    emit(&serde_json::json!({
+                        "event": "offer_refused",
+                        "code": "unsafe_assignment_id",
+                        "count": count,
+                        "assignment_id": first,
+                        "detail": "the coordinator sent an assignment ID that is not one safe file name; it was dropped",
+                    }))?;
+                }
                 if let Some(mut trace) = trace {
                     trace["offers"] = reply.assignments.len().into();
                     emit(&trace)?;
@@ -2836,7 +3069,7 @@ impl AgentLoop<'_> {
                 let reports_started = Instant::now();
                 let budget = Duration::from_millis(config.monitor.interval_ms / 2);
                 let floor = failure_floor(Duration::from_millis(config.monitor.interval_ms));
-                for (reported, (id, (assignment, detail))) in self.refusals.iter().enumerate() {
+                for (reported, (id, refusal)) in self.refusals.iter().enumerate() {
                     if !failure_turn(
                         reported,
                         reports_started.elapsed(),
@@ -2865,8 +3098,8 @@ impl AgentLoop<'_> {
                             self.rpc_budget,
                             self.client.request(&Request::Fail {
                                 assignment_id: id.clone(),
-                                generation: assignment.generation,
-                                detail: detail.clone(),
+                                generation: refusal.generation,
+                                detail: refusal.detail.clone(),
                                 // The coordinator classifies by its recorded cause;
                                 // the node adds only its journal-backed outcome.
                                 failure_kind: if yielded {
@@ -2884,17 +3117,24 @@ impl AgentLoop<'_> {
                             .state_dir
                             .join("failure-receipts")
                             .join(format!("{id}.json"));
-                        if !receipt.exists() {
-                            write_json_new(
-                                &receipt,
-                                &serde_json::json!({"assignment_id":id,"generation":assignment.generation,"accepted_failure":true}),
-                            )?;
+                        // A receipt that cannot be written leaves the refusal queued: the
+                        // failure is sent again, which changes nothing at the coordinator.
+                        match write_json_once(
+                            &receipt,
+                            &serde_json::json!({"assignment_id":id,"generation":refusal.generation,"accepted_failure":true}),
+                        ) {
+                            Ok(()) => acknowledged.push(id.clone()),
+                            Err(error) => emit(&serde_json::json!({
+                                "event": "failure_receipt_unwritten",
+                                "assignment_id": id,
+                                "detail": format!("{error:#}"),
+                            }))?,
                         }
-                        acknowledged.push(id.clone());
                     }
                 }
                 for id in acknowledged {
                     self.refusals.remove(&id);
+                    drop_refusal_record(&config.state_dir, &id)?;
                 }
                 // A reply that placed work may leave more queued: ask again soon.
                 self.heartbeat_prompt |= !reply.assignments.is_empty();
@@ -2910,12 +3150,15 @@ impl AgentLoop<'_> {
                             !config.storage_profile.is_replayable(),
                             "revoked replayable offer without local identity requires authoritative recovery; absence is not release proof"
                         );
-                        let pair=(assignment,"coordinator revoked never-launched offer; no local execution journal row".to_string());
-                        let proof = config.state_dir.join("refusals").join(format!("{id}.json"));
-                        if !proof.exists() {
-                            write_json_new(&proof, &pair)?;
-                        }
-                        self.refusals.insert(id, pair);
+                        keep_refusal(
+                            &config.state_dir,
+                            &mut self.refusals,
+                            Refusal::new(
+                                &id,
+                                assignment.generation,
+                                "coordinator revoked never-launched offer; no local execution journal row",
+                            ),
+                        )?;
                         continue;
                     }
                     if self.slots.contains_key(&id)
@@ -2986,6 +3229,25 @@ impl AgentLoop<'_> {
                                 "code": code,
                                 "assignment_id": id,
                                 "detail": detail,
+                            }))?;
+                        }
+                        continue;
+                    }
+                    // Admit-immediately needs its own confirmation, as the coordinator requires
+                    // at submission (006 FR-012).
+                    if assignment
+                        .request
+                        .contention
+                        .as_ref()
+                        .and_then(|contention| contention.admit_immediately)
+                        .is_some_and(|grant| !grant.confirmed)
+                    {
+                        if self.policy_refused.insert(id.clone()) {
+                            emit(&serde_json::json!({
+                                "event": "launch_refused",
+                                "code": "admit_immediately_refused",
+                                "assignment_id": id,
+                                "detail": "ERR_CEDEGRID_ADMIT_CONFIRMATION: confirm_admit_immediately is missing",
                             }))?;
                         }
                         continue;
@@ -3271,14 +3533,15 @@ impl AgentLoop<'_> {
                 Ok(Err(_)) | Err(_) => {
                     // No await exists after supervisor spawn, so cancellation either
                     // returns the owned slot or proves the future stopped before spawn.
-                    let pair = (
-                        assignment,
-                        "agent stopped during pre-execution checkpoint preparation".to_string(),
-                    );
-                    let proof = config.state_dir.join("refusals").join(format!("{id}.json"));
-                    if !proof.exists() {
-                        write_json_new(&proof, &pair)?;
-                    }
+                    keep_refusal(
+                        &config.state_dir,
+                        &mut self.refusals,
+                        Refusal::new(
+                            &id,
+                            assignment.generation,
+                            "agent stopped during pre-execution checkpoint preparation",
+                        ),
+                    )?;
                 }
             }
         }
@@ -3455,25 +3718,7 @@ pub async fn run(
         .collector
         .read_gpus(!agent.capacity.gpu_memory_mib.is_empty());
     let policy = PolicyEngine::new();
-    let mut refusals: BTreeMap<String, (Assignment, String)> = BTreeMap::new();
-    for item in fs::read_dir(config.state_dir.join("refusals"))? {
-        let item = item?;
-        ensure!(
-            item.file_type()?.is_file() && item.metadata()?.len() <= 2 * 1024 * 1024,
-            "invalid refusal record"
-        );
-        let pair: (Assignment, String) = serde_json::from_slice(
-            &crate::publication::read_bounded(&item.path(), 3 * 1024 * 1024)?,
-        )?;
-        if !config
-            .state_dir
-            .join("failure-receipts")
-            .join(format!("{}.json", pair.0.request.assignment_id))
-            .is_file()
-        {
-            refusals.insert(pair.0.request.assignment_id.clone(), pair);
-        }
-    }
+    let refusals = load_refusals(&config.state_dir)?;
     let start = Instant::now();
     let observation_interval = Duration::from_millis(config.monitor.interval_ms);
     let mut next_observation = start;
@@ -3509,6 +3754,8 @@ pub async fn run(
         idle_since: None,
         last_spool_check: Instant::now(),
         spool_full: false,
+        spool_unknown: Stretch::default(),
+        unusable_attempts: BTreeSet::new(),
         admitted_parallelism: 0,
         last_growth: start,
         counted_drains: BTreeSet::new(),
@@ -3578,6 +3825,7 @@ pub async fn run(
                 &state.history,
                 &records,
                 &state.publishing,
+                &mut state.unusable_attempts,
             )?;
             // A release recorded after the last heartbeat brings the next one forward.
             let released: BTreeSet<String> = records
@@ -3891,18 +4139,30 @@ async fn shutdown_signal() {
     }
 }
 
+/// Whether an error is the loop's own condition, which its interval handling names: a busy
+/// journal, no descriptors or no disk space. Any other error on an attempt's files is that
+/// attempt's.
+fn loop_condition(error: &anyhow::Error) -> bool {
+    journal_busy(error) || descriptor_exhausted(error) || storage_exhausted(error)
+}
+
+/// Reclaims the spool of released attempts whose result the coordinator took. An attempt whose
+/// own files cannot be used keeps its spool and is named once; a run's code can write those
+/// files, so they never stop the loop or the other attempts.
 fn collect_released_spool(
     config: &Config,
     store: &StateStore,
     history: &super::history::HistoryScope,
     records: &[ExecutionRecord],
     publishing: &BTreeSet<(String, bool)>,
+    unusable: &mut BTreeSet<String>,
 ) -> Result<()> {
     for record in records
         .iter()
         .filter(|r| r.phase == ExecutionPhase::Released)
     {
-        if history.upgrade_held(store, &record.assignment_id)?
+        if unusable.contains(&record.assignment_id)
+            || history.upgrade_held(store, &record.assignment_id)?
             || publishing.iter().any(|(id, _)| id == &record.assignment_id)
         {
             continue;
@@ -3914,13 +4174,29 @@ fn collect_released_spool(
         if output.join("spool-reclaimed.json").exists() {
             continue;
         }
-        let Some(reclaimed) = crate::publication_gc::reclaim_released(store, &output)? else {
-            continue;
-        };
-        write_json_new(
-            &output.join("spool-reclaimed.json"),
-            &serde_json::json!({"assignment_id":record.assignment_id,"generation":record.generation,"logical_unlinked_bytes":reclaimed,"basis":"confirmed Released, exact accepted final receipt/head, absent supervisor and publication pins; coordinator retains published content"}),
-        )?;
+        let reclaimed = crate::publication_gc::reclaim_released(store, &output).and_then(
+            |reclaimed| {
+                let Some(reclaimed) = reclaimed else {
+                    return Ok(());
+                };
+                write_json_once(
+                    &output.join("spool-reclaimed.json"),
+                    &serde_json::json!({"assignment_id":record.assignment_id,"generation":record.generation,"logical_unlinked_bytes":reclaimed,"basis":"confirmed Released, exact accepted final receipt/head, absent supervisor and publication pins; coordinator retains published content"}),
+                )
+            },
+        );
+        match reclaimed {
+            Ok(()) => {}
+            Err(error) if loop_condition(&error) => return Err(error),
+            Err(error) => {
+                unusable.insert(record.assignment_id.clone());
+                emit(&serde_json::json!({
+                    "event": "spool_kept",
+                    "assignment_id": record.assignment_id,
+                    "detail": format!("the attempt's files could not be used: {error:#}"),
+                }))?;
+            }
+        }
     }
     Ok(())
 }
@@ -4295,5 +4571,211 @@ mod start_tests {
             ..PrincipalUsage::default()
         }];
         assert!(!wide(&snapshot(unread, Some(vec![0])), Sharing::No));
+    }
+}
+
+#[cfg(test)]
+mod coordinator_input_tests {
+    use super::*;
+    use crate::protocol::HeartbeatReply;
+
+    fn assignment(id: &str) -> Assignment {
+        Assignment {
+            node_id: "node-1".into(),
+            generation: 7,
+            coordinator_epoch: 1,
+            request: LaunchRequest {
+                task_id: "task-1".into(),
+                assignment_id: id.into(),
+                argv: vec!["unused".into()],
+                cwd: PathBuf::from("/"),
+                env: BTreeMap::new(),
+                resources: Resources::default(),
+                replay_safe: true,
+                class: AllocationClass::Opportunistic,
+                no_escape: true,
+                single_process: true,
+                managed_child_limit: 0,
+                max_attempts: None,
+                input_artifacts: vec![],
+                required_controls: vec![],
+                allow_fallback: false,
+                core_lever: false,
+                threads: None,
+                contention: None,
+            },
+            checkpoint: None,
+        }
+    }
+
+    /// An assignment ID from a coordinator names files on the node. One that is not a single
+    /// safe file name is dropped from the reply before anything reads it: a path with a
+    /// separator, a parent directory, a NUL, or a name too long for a file.
+    #[test]
+    fn an_unsafe_id_never_leaves_the_heartbeat_reply() {
+        let long = "a".repeat(crate::protocol::ASSIGNMENT_ID_MAX + 1);
+        let mut reply = HeartbeatReply {
+            coordinator_epoch: 1,
+            assignments: vec![
+                assignment("../../.ssh/authorized_keys"),
+                assignment("0b5e0e9c-6d1f-4c1e-9d0a-1f2e3d4c5b6a"),
+                assignment("/tmp/x"),
+                assignment(&long),
+                assignment("a\0b"),
+            ],
+            drain: vec!["..".into(), "run-1".into(), "x/y".into()],
+            uncertain: vec![String::new(), "run-2".into()],
+            features: Vec::new(),
+        };
+        let (count, first) = drop_unsafe_ids(&mut reply).unwrap();
+        assert_eq!(count, 7);
+        assert_eq!(first, "../../.ssh/authorized_keys");
+        let kept: Vec<&str> = reply
+            .assignments
+            .iter()
+            .map(|a| a.request.assignment_id.as_str())
+            .collect();
+        assert_eq!(kept, ["0b5e0e9c-6d1f-4c1e-9d0a-1f2e3d4c5b6a"]);
+        assert_eq!(reply.drain, ["run-1"]);
+        assert_eq!(reply.uncertain, ["run-2"]);
+        // A reply with nothing to drop is left alone.
+        assert_eq!(drop_unsafe_ids(&mut reply), None);
+        // The ID shown in the event is cut short and has no control characters.
+        let mut reply = HeartbeatReply {
+            coordinator_epoch: 1,
+            assignments: vec![assignment(&format!("\n{}", "x".repeat(500)))],
+            drain: Vec::new(),
+            uncertain: Vec::new(),
+            features: Vec::new(),
+        };
+        let (_, shown) = drop_unsafe_ids(&mut reply).unwrap();
+        assert_eq!(shown.chars().count(), SHOWN_ID_CHARS);
+        assert!(shown.starts_with('?') && !shown.chars().any(char::is_control));
+    }
+
+    /// A refusal record holds the ID, the generation and a bounded detail, never the offer. A
+    /// record 0.2 wrote, with the whole assignment, still reads.
+    #[test]
+    fn a_refusal_record_is_small_and_reads_both_layouts() {
+        let refusal = Refusal::new("run-1", 7, &"é".repeat(REFUSAL_DETAIL_MAX));
+        assert!(refusal.detail.len() <= REFUSAL_DETAIL_MAX);
+        assert!(refusal.detail.chars().all(|c| c == 'é'));
+        let bytes = serde_json::to_vec(&refusal).unwrap();
+        assert_eq!(Refusal::parse(&bytes).unwrap(), refusal);
+        let old = serde_json::to_vec(&(assignment("run-2"), "refused".to_string())).unwrap();
+        assert_eq!(
+            Refusal::parse(&old).unwrap(),
+            Refusal::new("run-2", 7, "refused")
+        );
+        // A record that names an unsafe ID is not taken: the ID names files later.
+        let unsafe_id = serde_json::to_vec(&(assignment("../x"), "refused".to_string())).unwrap();
+        assert!(Refusal::parse(&unsafe_id).is_err());
+        assert!(
+            Refusal::parse(b"{\"assignment_id\":\"a/b\",\"generation\":1,\"detail\":\"\"}")
+                .is_err()
+        );
+        assert!(Refusal::parse(b"{trunc").is_err());
+    }
+
+    /// One bad file among the refusal records never stops an agent start: it is skipped. A
+    /// record whose failure the coordinator already took is removed.
+    #[test]
+    fn a_bad_refusal_record_is_skipped_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        for name in ["refusals", "failure-receipts"] {
+            fs::create_dir(state.join(name)).unwrap();
+        }
+        let mut refusals = BTreeMap::new();
+        keep_refusal(state, &mut refusals, Refusal::new("good", 1, "refused")).unwrap();
+        keep_refusal(state, &mut refusals, Refusal::new("taken", 2, "refused")).unwrap();
+        fs::write(state.join("failure-receipts/taken.json"), b"{}").unwrap();
+        fs::write(state.join("refusals/garbage.json"), b"{trunc").unwrap();
+        fs::write(state.join("refusals/empty.json"), b"").unwrap();
+        fs::File::create(state.join("refusals/huge.json"))
+            .unwrap()
+            .set_len(REFUSAL_RECORD_MAX as u64 + 1)
+            .unwrap();
+        fs::create_dir(state.join("refusals/directory.json")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/nonexistent/target", state.join("refusals/link.json"))
+            .unwrap();
+        let loaded = load_refusals(state).unwrap();
+        assert_eq!(loaded.keys().collect::<Vec<_>>(), ["good"]);
+        assert_eq!(loaded["good"], Refusal::new("good", 1, "refused"));
+        assert!(!state.join("refusals/taken.json").exists());
+        assert!(state.join("refusals/garbage.json").exists());
+    }
+
+    /// A refusal that cannot be written to disk is still kept for the next heartbeat.
+    #[test]
+    fn a_refusal_that_cannot_be_recorded_is_still_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        // No `refusals` directory: the write fails.
+        let mut refusals = BTreeMap::new();
+        keep_refusal(
+            dir.path(),
+            &mut refusals,
+            Refusal::new("run-1", 3, "refused"),
+        )
+        .unwrap();
+        assert_eq!(refusals["run-1"].generation, 3);
+    }
+
+    /// A record is written once as a regular file. A dangling link or a FIFO a run's code left
+    /// at its name is replaced, and the link's target is never created.
+    #[cfg(unix)]
+    #[test]
+    fn a_record_replaces_a_planted_link_and_never_follows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("failure.receipt.json");
+        let target = dir.path().join("target");
+        std::os::unix::fs::symlink(&target, &record).unwrap();
+        write_json_once(&record, &serde_json::json!({"n": 1})).unwrap();
+        assert!(fs::symlink_metadata(&record).unwrap().file_type().is_file());
+        assert!(!target.exists());
+        // An existing record stays as it is.
+        write_json_once(&record, &serde_json::json!({"n": 2})).unwrap();
+        assert_eq!(fs::read(&record).unwrap(), b"{\"n\":1}\n");
+        let fifo = dir.path().join("spool-reclaimed.json");
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path and a plain mode.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        write_json_once(&fifo, &serde_json::json!({"n": 3})).unwrap();
+        assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_file());
+        // The checkpoint record's temporary name is treated the same way.
+        std::os::unix::fs::symlink(&target, dir.path().join(".checkpoint-published.json.tmp"))
+            .unwrap();
+        record_checkpoint(dir.path(), "abc").unwrap();
+        assert!(!target.exists());
+        assert!(
+            dir.path()
+                .join(super::super::reconcile::CHECKPOINT_PUBLISHED)
+                .is_file()
+        );
+    }
+
+    /// A directory in the spool that cannot be read makes the size unknown, an error the loop
+    /// reads as no room. Removing an attempt's tree opens such a directory up first.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_spool_directory_is_unknown_and_still_removable() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions and cannot fail. Root reads any directory.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let attempt = dir.path().join("attempts/run-1");
+        let closed = attempt.join("closed/inner");
+        fs::create_dir_all(&closed).unwrap();
+        fs::write(closed.join("file"), b"12345").unwrap();
+        assert_eq!(spool_size(&dir.path().join("attempts")).unwrap(), 5);
+        fs::set_permissions(attempt.join("closed"), fs::Permissions::from_mode(0o000)).unwrap();
+        let error = spool_size(&dir.path().join("attempts")).unwrap_err();
+        assert!(format!("{error:#}").contains("cannot be read"), "{error:#}");
+        remove_attempt_tree(&attempt).unwrap();
+        assert!(!attempt.exists());
+        assert_eq!(spool_size(&dir.path().join("attempts")).unwrap(), 0);
     }
 }

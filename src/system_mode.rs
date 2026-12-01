@@ -116,12 +116,16 @@ pub fn job_modes(
 /// Whether an unprotected raise may be in force now: a run started unprotected is unreleased,
 /// and no protected first-comer is on the CPU (006 FR-016, FR-018). `own_arrival` is own work's
 /// earliest arrival there; without one, every other account with Performance or Aggressive
-/// CedeGrid work on the CPU counts as a protected first-comer.
+/// CedeGrid work on the CPU counts as a protected first-comer. `principals` is `None` when the
+/// other accounts could not be read: a first-comer may be there, so nothing is raised.
 pub fn raise_wanted(
     unprotected_runs: usize,
     own_arrival: Option<u64>,
-    principals: &[crate::model::PrincipalUsage],
+    principals: Option<&[crate::model::PrincipalUsage]>,
 ) -> bool {
+    let Some(principals) = principals else {
+        return false;
+    };
     unprotected_runs > 0
         && !principals.iter().any(|principal| {
             !principal.is_owner
@@ -264,10 +268,11 @@ pub fn plain_priority_text(status: &PlainPriorityStatus) -> String {
 }
 
 /// The status on this host now: the policy where System mode is installed, this account's slice
-/// weight and the other accounts in `principals` below the weight.
+/// weight and the other accounts in `principals` below the weight. Accounts that could not be
+/// read count as one below, as the agent counts them.
 pub fn plain_priority_status_now(
     chosen: bool,
-    principals: &[crate::model::PrincipalUsage],
+    principals: Option<&[crate::model::PrincipalUsage]>,
 ) -> PlainPriorityStatus {
     let host = plain_priority_host_now();
     #[cfg(unix)]
@@ -289,12 +294,16 @@ pub fn plain_priority_status_now(
 
 /// The accounts with CedeGrid work on the CPU whose account slice is below `weight`, which keep
 /// priority over plain users from holding (006 FR-026). `slice_weight` reads one account
-/// slice's CPU weight; an unreadable slice or an unknown owner counts as below.
+/// slice's CPU weight; an unreadable slice or an unknown owner counts as below. `principals` is
+/// `None` when the other accounts could not be read, which counts as one unknown owner below.
 pub fn below_plain_weight(
     weight: u64,
-    principals: &[crate::model::PrincipalUsage],
+    principals: Option<&[crate::model::PrincipalUsage]>,
     slice_weight: impl Fn(u32) -> Option<u64>,
 ) -> std::collections::BTreeSet<Option<u32>> {
+    let Some(principals) = principals else {
+        return [None].into();
+    };
     principals
         .iter()
         .filter(|principal| !principal.is_owner && principal.cedegrid_cpu.is_some())

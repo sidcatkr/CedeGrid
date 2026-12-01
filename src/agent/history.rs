@@ -5,7 +5,7 @@ use crate::{
     execution_model::{ExecutionPhase, ExecutionRecord},
     state::StateStore,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::{collections::BTreeSet, path::Path};
 
 pub(super) struct HistoryScope {
@@ -107,9 +107,16 @@ pub(super) fn prune_attempts(store: &StateStore, state_dir: &Path) -> Result<usi
             .execution_record(&id)?
             .is_some_and(|record| record.phase == ExecutionPhase::Released);
         if released && settled(state_dir, &id) {
-            std::fs::remove_dir_all(entry.path())
-                .with_context(|| format!("removing attempt directory {id}"))?;
-            removed += 1;
+            // A directory that cannot be removed is that attempt's: it stays and is named, and
+            // the others are still pruned.
+            match super::remove_attempt_tree(&entry.path()) {
+                Ok(()) => removed += 1,
+                Err(error) => super::emit(&serde_json::json!({
+                    "event": "attempt_directory_kept",
+                    "assignment_id": id,
+                    "detail": error.to_string(),
+                }))?,
+            }
         }
     }
     Ok(removed)

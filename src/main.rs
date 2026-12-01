@@ -870,7 +870,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             // Priority over plain users: chosen, permitted, in force (006 FR-029).
             let priority = cedegrid::system_mode::plain_priority_status_now(
                 config.contention.priority_over_plain,
-                snapshot.principals.as_deref().unwrap_or_default(),
+                snapshot.principals.as_deref(),
             );
             // System mode's level and why, its effective policy and limits (005 FR-010, FR-014).
             let system_mode = cedegrid::system_mode::system_mode_status_now();
@@ -1081,7 +1081,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 observation["priority_over_plain"] =
                     serde_json::to_value(cedegrid::system_mode::plain_priority_status_now(
                         config.contention.priority_over_plain,
-                        snapshot.principals.as_deref().unwrap_or_default(),
+                        snapshot.principals.as_deref(),
                     ))?;
                 emit(&observation)?;
                 count = count.saturating_add(1);

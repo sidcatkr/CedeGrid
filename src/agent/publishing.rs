@@ -171,7 +171,8 @@ pub(super) async fn publish(
     } else {
         "result.receipt.json".into()
     });
-    if !receipt_path.exists() {
+    // A link or FIFO a run's code left at the receipt's name is replaced, not followed.
+    if !regular_file_or_clear(&receipt_path)? {
         client.write_json_new(
             &receipt_path,
             &serde_json::json!({"response":response,"submission":published}),

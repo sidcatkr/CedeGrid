@@ -392,10 +392,42 @@ fn write_new_synced(path: &Path, bytes: &[u8]) -> Result<()> {
         opts.mode(0o600);
     }
     let mut file = opts.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        // A partial record would not parse later; the name is free again for the next try.
+        drop(file);
+        return match fs::remove_file(path) {
+            Ok(()) => Err(error.into()),
+            Err(left) => Err(anyhow::Error::from(error)
+                .context(format!("the partial file could not be removed: {left}"))),
+        };
+    }
     File::open(path.parent().context("missing parent")?)?.sync_all()?;
     Ok(())
+}
+/// Takes away whatever holds `path` unless it is a regular file, and says whether the file is
+/// there. The state files are the account's own, so a run's code can leave a dangling symlink
+/// or a FIFO at a record's name; a record is only ever a regular file.
+fn regular_file_or_clear(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(true),
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            fs::remove_dir(path)?;
+            Ok(false)
+        }
+        Ok(_) => {
+            fs::remove_file(path)?;
+            Ok(false)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+/// Writes a record once: an existing regular file stays, anything else at the name is replaced.
+fn write_json_once(path: &Path, value: &impl Serialize) -> Result<()> {
+    if regular_file_or_clear(path)? {
+        return Ok(());
+    }
+    write_json_new(path, value)
 }
 struct AssignedJournal {
     store: StateStore,
@@ -1247,8 +1279,15 @@ fn local_clock_ms() -> Result<u64> {
         bail!("cross-process monotonic authority clock unavailable")
     }
 }
+/// The most entries one spool walk reads. The walk runs on the loop's thread, so a tree a
+/// run's code filled with files must not hold it; past this the size is unknown.
+const SPOOL_WALK_MAX_ENTRIES: u64 = 1_000_000;
+
+/// The bytes under `path`, each file once. An error means the size is unknown, which a caller
+/// never reads as room: a directory that cannot be read, or more entries than one walk reads.
 fn spool_size(path: &Path) -> Result<u64> {
     let mut total = 0u64;
+    let mut seen = 0u64;
     #[cfg(unix)]
     let mut inodes = BTreeSet::new();
     let mut directories = vec![path.to_path_buf()];
@@ -1257,10 +1296,20 @@ fn spool_size(path: &Path) -> Result<u64> {
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && directory != path => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                return Err(anyhow::Error::from(e).context(format!(
+                    "spool directory {} cannot be read",
+                    directory.display()
+                )));
+            }
         };
         for entry in entries {
             let entry = entry?;
+            seen += 1;
+            ensure!(
+                seen <= SPOOL_WALK_MAX_ENTRIES,
+                "the spool holds more than {SPOOL_WALK_MAX_ENTRIES} entries"
+            );
             let metadata = match fs::symlink_metadata(entry.path()) {
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1283,6 +1332,35 @@ fn spool_size(path: &Path) -> Result<u64> {
         }
     }
     Ok(total)
+}
+
+/// Removes an attempt's directory. A run's code can leave a directory there without its
+/// owner's permissions; since the whole tree goes, those are opened up and the removal tried
+/// once more.
+fn remove_attempt_tree(path: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut directories = vec![path.to_path_buf()];
+                while let Some(directory) = directories.pop() {
+                    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+                    for entry in fs::read_dir(&directory)? {
+                        let entry = entry?;
+                        // A symlink is removed as a name and never followed.
+                        if entry.file_type()?.is_dir() {
+                            directories.push(entry.path());
+                        }
+                    }
+                }
+                fs::remove_dir_all(path)
+            }
+            #[cfg(not(unix))]
+            Err(error)
+        }
+        other => other,
+    }
 }
 
 /// Supervisor diagnostics go to a pipe the agent reads. That reader can vanish
