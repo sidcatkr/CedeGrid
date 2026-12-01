@@ -1008,3 +1008,14 @@ details in `specs/003-everyday-cli/native-gates.md`):
 - Contended-CPU placement (SC-013): the contender's p99 equals its p99 beside a fixed allocation
   in every run. Cores came back in two moves after each stop until `52ec12a`; since then the step
   count is 11 or 12 against 10 switches, the extra changes being real readings of the contender.
+
+### Release head on the test host and the shared GPU server (`44ff780`)
+
+On 2026-12-01 every 003 host gate ran again on `44ff780` (details in
+`specs/003-everyday-cli/native-gates.md`): G8, the pinned contender, the thread-ID calls, G5 (CPU
+and GPU), G7 and the CPU first-come floor pass; contended-CPU placement passes its p99 and step
+bounds, though in one on phase own threads stayed on one of the contender's CPUs. G1 to G3 gave
+back 96% to 99% of Full's amount but trailed Full by 0.77 s and 0.81 s in these single runs; earlier
+medians were within the bound. On the shared GPU server (001 T623) a read-only check found the home
+directory on FUSE, where CedeGrid refuses durable state, so `run` cannot start its local agent
+there; `observe` works and holds CPU admission on unknown scoped telemetry.

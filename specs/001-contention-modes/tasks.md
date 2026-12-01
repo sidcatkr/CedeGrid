@@ -1936,6 +1936,7 @@ for runs E1 and E2 and has no code task yet.
   T046/T047 (policy half), T080/T081 (policy half), T103 (re-scoped: core grants replace placement before a duty
   cycle, which 001 no longer has) and T113 (the wait level is the CPU principal floor); the agent's lever, the
   affinity actuator and the worker event are the other thread's (user, 2026-11-26)
-- [ ] T623 Just before release, a read-only Tracked-mode sanity check on the shared GPU server: no stress, no global setting changed, nothing that touches other users; record the result in `docs/validation.md` (user, 2026-11-17)
+- [X] T623 Just before release, a read-only Tracked-mode sanity check on the shared GPU server: no stress, no global setting changed, nothing that touches other users; record the result in `docs/validation.md` (user, 2026-11-17)
+  - *Done (2026-12-01, `44ff780`):* built in a temporary directory at the lowest priority on 4 CPUs, run with a temporary home: `observe` works and holds CPU admission on unknown scoped telemetry; `run` and `doctor` refuse durable state on the server's FUSE home directory. Recorded in docs/validation.md and specs/003-everyday-cli/native-gates.md.
 
 Order: T614, T615, T616, T617, T618, T619, T620, then T621 at the last commit; T622 before the security review; T623 last, just before release.
