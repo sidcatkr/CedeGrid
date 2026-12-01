@@ -81,10 +81,12 @@ never let CedeGrid act on a process it does not own.
   arriving later.
 - In Yield First and Neutral, own work MUST be the first to give capacity back when external
   demand needs it.
-- **First-come GPU floor.** As the one exception to the rule above, on GPU compute own work that
-  was running on a device before another principal arrived there gives that principal at most
-  half of the device's time. Arrival order is kept per principal; where it cannot be known, the
-  exception does not apply. The only cost to the later principal is slower compute.
+- **First-come floor.** As the one exception to the rule above, on CPU and GPU compute own work
+  that was running there before another principal arrived gives that principal at most half: of
+  the CPU capacity own work's scope holds, or of a device's time. A later user who saturates what
+  own work already uses is the one at fault, and own work does not lose more than half to it even
+  in Yield First (user, 2026-11-17). Arrival order is kept per principal; where it cannot be
+  known, the exception does not apply. The only cost to the later principal is slower compute.
 - In Performance and Aggressive, CedeGrid MUST NOT cap, pause or drain running own work to give
   another workload more CPU or GPU compute time than the kernel and the GPU driver would give it
   beside the same own work.
@@ -387,4 +389,4 @@ These existing constraints apply to every feature.
 - Every pull request review checks the change against Principles I–VIII and the constraints
   above. A deviation is documented with its justification, or rejected.
 
-**Version**: 9.2.0 | **Ratified**: 2026-10-24 | **Last Amended**: 2026-11-19
+**Version**: 9.3.0 | **Ratified**: 2026-10-24 | **Last Amended**: 2026-11-30

@@ -392,6 +392,12 @@ impl<'a> Interval<'a> {
                 self.next.core_grow_since.insert(id.clone(), grow_since);
             }
             let settling = self.next.cpu_quiet_intervals > 0 && !self.cpu_contention_ended;
+            // Back up to the first-come floor at once: it is where own work belongs, so no pace
+            // holds the return to it (FR-092).
+            let floor = match self.cpu_first_come_floor {
+                0 => 0,
+                floor => cores_for(floor.saturating_sub(others) / lever_count, lever).min(total),
+            };
             let count = match before {
                 Some(before) if !frame.measurement_known => before,
                 Some(before)
@@ -402,7 +408,7 @@ impl<'a> Interval<'a> {
                                 < thresholds
                                     .scale_up_interval_ms(mode, config.monitor.interval_ms)) =>
                 {
-                    before
+                    before.max(wanted.min(floor))
                 }
                 _ => wanted,
             };

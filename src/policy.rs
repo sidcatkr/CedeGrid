@@ -156,6 +156,9 @@ pub fn schedulable_budget(decision: &Decision) -> Resources {
 struct DeviceArrivals {
     own: Option<(u64, u64)>,
     uids: BTreeMap<u32, (u64, u64)>,
+    /// Contending usage no account accounts for yet, such as a new account's within its
+    /// principal window: one more arrival, kept as an account's is (CPU, FR-092).
+    unattributed: Option<(u64, u64)>,
 }
 
 /// An absence longer than this makes a new arrival (FR-090).
@@ -317,6 +320,8 @@ pub struct PolicyEngine {
     gpu_demand: BTreeMap<String, GpuDemand>,
     /// Each device's arrivals, for the first-come floor (FR-090).
     gpu_arrivals: BTreeMap<String, DeviceArrivals>,
+    /// The CPU's arrivals, for its first-come floor (FR-092).
+    cpu_arrivals: DeviceArrivals,
     /// Own allocations running at the last interval, and when one last stopped: CPU no account
     /// accounts for right after is that task's last usage, never a plain principal (006 FR-007a).
     own_running: BTreeSet<String>,
@@ -643,6 +648,9 @@ struct Interval<'a> {
     /// The same on RAM and each device's memory, set by the ladder: running memory work gives
     /// way at that mode's target, as on a node of that mode (Principle II).
     memory_yield: BTreeMap<ResourceKey, ContentionMode>,
+    /// The CPU own work keeps under the first-come floor this interval, 0 where none applies
+    /// (FR-092).
+    cpu_first_come_floor: u64,
     /// CedeGrid's own CPU this interval: own work's side, out of external usage (FR-069).
     cedegrid_cpu: u64,
     /// CPU contention has fully ended: Yield First and Neutral return CPU in one move,
@@ -780,6 +788,7 @@ impl<'a> Interval<'a> {
             cpu_yield: None,
             gpu_yield: BTreeMap::new(),
             memory_yield: BTreeMap::new(),
+            cpu_first_come_floor: 0,
             cedegrid_cpu: 0,
             cpu_contention_ended: false,
             cpu_new_only: false,

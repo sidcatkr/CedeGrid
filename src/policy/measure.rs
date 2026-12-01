@@ -879,6 +879,105 @@ impl<'a> Interval<'a> {
         }
     }
 
+    /// Notes when own work and each account contending for the CPU arrived there, and says
+    /// whether own work came before every one of them with each arrival known: the first-come
+    /// floor (FR-092). A list that cannot be read, or contending usage no account accounts for,
+    /// leaves the order unknown, which withholds the floor.
+    fn note_cpu_arrivals(&mut self, view: &ModeInput, thresholds: &ResourceThresholds) -> bool {
+        let now = self.now;
+        let mut arrivals = self.prev.cpu_arrivals.clone();
+        let own_runs = self
+            .input
+            .allocations
+            .iter()
+            .any(|a| a.phase == AllocationPhase::Running);
+        if own_runs {
+            arrivals.own = Some(DeviceArrivals::note(arrivals.own, now));
+        }
+        let contending = crate::contention::contending_principals(view, thresholds);
+        let accounts: BTreeSet<u32> = contending.iter().filter_map(|(uid, _)| *uid).collect();
+        let unattributed = contending.iter().any(|(uid, _)| uid.is_none());
+        // An account arrives when the list first shows it at the contention floor, before its
+        // principal window has passed, so one already running when own work started never counts
+        // as later.
+        let floor = (view
+            .capacity
+            .saturating_mul(u64::from(thresholds.principal_min_percent))
+            / 100)
+            .max(1);
+        let listed: BTreeSet<u32> = self
+            .snapshot
+            .principals
+            .iter()
+            .flatten()
+            .filter(|p| !p.is_owner && p.cpu_millicores >= floor)
+            .filter_map(|p| p.uid)
+            .filter(|uid| self.config.contention.is_user_uid(*uid))
+            .chain(accounts.iter().copied())
+            .collect();
+        for uid in &listed {
+            let seen = arrivals.uids.get(uid).copied();
+            arrivals.uids.insert(*uid, DeviceArrivals::note(seen, now));
+        }
+        arrivals
+            .uids
+            .retain(|_, (_, last)| now.saturating_sub(*last) <= ARRIVAL_GAP_MS);
+        if unattributed {
+            arrivals.unattributed = Some(DeviceArrivals::note(arrivals.unattributed, now));
+        } else if arrivals
+            .unattributed
+            .is_some_and(|(_, last)| now.saturating_sub(last) > ARRIVAL_GAP_MS)
+        {
+            arrivals.unattributed = None;
+        }
+        // Each one contending arrived after own work's first interval; the order is unknown
+        // while the account list cannot be read.
+        let applies = view.principals.is_some()
+            && !contending.is_empty()
+            && arrivals
+                .own
+                .filter(|_| own_runs)
+                .is_some_and(|(own_first, _)| {
+                    let later = |arrival: Option<(u64, u64)>| {
+                        arrival.is_some_and(|(first, _)| first > own_first)
+                    };
+                    accounts
+                        .iter()
+                        .all(|uid| later(arrivals.uids.get(uid).copied()))
+                        && (!unattributed || later(arrivals.unattributed))
+                });
+        self.next.cpu_arrivals = arrivals;
+        // The floor holds for running work in Yield First or Neutral, whether that is the node's
+        // mode or a job's own on a node in Performance or Aggressive (Principle II).
+        let yielding = self.allocation_modes.values().any(|modes| {
+            modes
+                .get(&ResourceKind::Cpu)
+                .is_some_and(|mode| *mode < ContentionMode::Performance)
+        });
+        let floor = if applies && yielding {
+            crate::contention::first_come_floor(
+                &ModeInput {
+                    first_come: true,
+                    mode: ContentionMode::YieldFirst,
+                    ..view.clone()
+                },
+                thresholds,
+            )
+        } else {
+            0
+        };
+        self.cpu_first_come_floor = floor;
+        if floor > 0 {
+            note(
+                &mut self.statuses,
+                ResourceKey::Cpu,
+                "cpu_first_come_floor",
+                "own work was running before every account now contending for the CPU, so it keeps at least the lesser of its fair share and half the CPU".into(),
+            );
+        }
+        applies
+    }
+
     /// Probe external demand on a compute resource (FR-021): record what is found
     /// satisfied and step own work down to a probe's target. A watch keeps own
     /// work at the fair share; only a probe sets a target.
@@ -992,6 +1091,7 @@ impl<'a> Interval<'a> {
             self.carry_principals(&ResourceKey::Cpu);
             self.next.cpu_yield_probe = self.prev.cpu_yield_probe.clone();
             self.next.cpu_yield_satisfied = self.prev.cpu_yield_satisfied.clone();
+            self.next.cpu_arrivals = self.prev.cpu_arrivals.clone();
             return;
         }
         self.floor_available.insert(
@@ -1034,6 +1134,7 @@ impl<'a> Interval<'a> {
             unprotected: false,
             unattributed_hold: 0,
             waiting: self.cpu_waiting(capacity),
+            first_come: false,
         };
         // In Performance and Aggressive own work above its Neutral share can saturate the CPU
         // itself, which is no evidence of hidden external demand: utilization is judged with
@@ -1058,6 +1159,7 @@ impl<'a> Interval<'a> {
         self.note_fair_share(&ResourceKey::Cpu, &view, &thresholds);
         self.note_cpu_quiet(&view, &thresholds);
         view.unattributed_hold = self.unattributed_noise(&view);
+        view.first_come = self.note_cpu_arrivals(&view, &thresholds);
         self.probe(&ResourceKey::Cpu, &mut view, &thresholds);
         // Own work keeps an equal share while the others keep theirs (user, 2026-11-17). Where
         // the agent runs in a CPU cgroup of the owner's own, the kernel splits CPU between users,
@@ -1501,6 +1603,7 @@ impl<'a> Interval<'a> {
             unprotected: false,
             unattributed_hold: 0,
             waiting: BTreeMap::new(),
+            first_come: false,
         };
         let thresholds = config.contention.thresholds(ResourceKind::Ram);
         self.note_fair_share(&ResourceKey::Ram, &view, &thresholds);
@@ -2506,10 +2609,9 @@ impl<'a> Interval<'a> {
     }
 
     /// The share the first-come floor keeps for own work on the device, in thousandths, where it
-    /// applies (FR-090): on a time-sliced device, the share 2 × E_max − E running own contexts
-    /// get beside E external ones, E_max the most of one principal; elsewhere half the device
-    /// beside exactly one listed principal, and none beside more. System accounts' contexts are
-    /// no principal's (FR-059).
+    /// applies (FR-090): the lesser of own work's fair share and half the device, so half beside
+    /// one later principal and the fair share beside more, as on CPU (FR-092). System accounts'
+    /// contexts are no principal's (FR-059).
     fn first_come_share(&self, gpu: &GpuSnapshot) -> Option<u64> {
         if !self.first_come.contains(&gpu.uuid) {
             return None;
@@ -2522,14 +2624,9 @@ impl<'a> Interval<'a> {
                 *by_uid.entry(uid).or_default() += 1;
             }
         }
-        let most = by_uid.values().copied().max()?;
-        let all: u64 = by_uid.values().sum();
-        if gpu.time_sliced == Some(true) {
-            let own = (2 * most).saturating_sub(all);
-            Some(GPU_COMPUTE_CAPACITY * own / (own + all).max(1))
-        } else {
-            (by_uid.len() == 1).then_some(GPU_COMPUTE_CAPACITY / 2)
-        }
+        // The principals counted, own work being one more beside them.
+        let later = by_uid.len() as u64;
+        (later > 0).then(|| GPU_COMPUTE_CAPACITY / (later + 1))
     }
 
     /// The time-slice hold at m × k > E (FR-021, FR-089): the slice-bound principals, from the
@@ -2686,6 +2783,7 @@ impl<'a> Interval<'a> {
                     unprotected: false,
                     unattributed_hold: 0,
                     waiting: BTreeMap::new(),
+                    first_come: false,
                 };
                 let mut averaged_view = view(averaged_total, averaged_members, averaged_background);
                 self.note_fair_share(&compute_key, &averaged_view, &compute_thresholds);
@@ -2747,6 +2845,7 @@ impl<'a> Interval<'a> {
                     unprotected: false,
                     unattributed_hold: 0,
                     waiting: BTreeMap::new(),
+                    first_come: false,
                 };
                 GpuComputeBudget {
                     share: own_allowance(&view, &compute_thresholds),
@@ -2836,6 +2935,7 @@ impl<'a> Interval<'a> {
                 unprotected: false,
                 unattributed_hold: 0,
                 waiting: BTreeMap::new(),
+                first_come: false,
             };
             let thresholds = config.contention.thresholds(ResourceKind::GpuMemory);
             self.note_fair_share(&key, &view, &thresholds);

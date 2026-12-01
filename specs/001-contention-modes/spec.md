@@ -1029,6 +1029,21 @@ gates measure the gain ([006](../006-performance-first/spec.md) SC-004, SC-005).
   for a mode's margin, another principal or unknown activity (constitution "Modes are per job",
   "Floors by mode"; FR-016, FR-023, FR-030).
 
+### Session 2026-11-30
+
+- Q: Does the first-come floor hold on CPU too? → A: Yes. The user's rule of 2026-11-17 says a
+  later user who saturates what own work already uses is at fault, and own work does not lose
+  more than half to it even in a yielding mode. On CPU, in Yield First and Neutral, own work that
+  was running before every account now contending for the CPU keeps at least the lesser of its
+  fair share and half the CPU capacity, with arrival kept as on GPU (constitution 9.3.0
+  "First-come floor"; FR-092). Found on the test host, where a Yield
+  First run fell from 10 of 20 CPUs to one core once a later account's run-queue wait made the
+  CPU contended.
+- Q: Beside two or more later principals, what does the first-come floor keep? → A: The lesser
+  of own work's fair share and half, on CPU and GPU compute alike; GPU's earlier "beside more
+  than one, no floor" and its time-slice context formula give way to it (user, 2026-12-01;
+  FR-090, FR-092).
+
 ## Terms
 
 - **Own work**: allocations that CedeGrid launched and verified, including SDK-managed children.
@@ -2313,21 +2328,31 @@ node reports with the expected per-resource values at each step.
   - `observe`, `status` and the decision say, per resource, that whole-task holds apply and which
     tasks are held.
 - **FR-090**: On GPU compute, in Yield First and Neutral, own work that arrived on a device before
-  every principal now listed there MUST keep at least the share that leaves no single later
-  principal more than half of the device (constitution 8.1.0 "First-come GPU floor").
-  - On the time-slice path (FR-021) that is at least 2 × E_max − E own contexts running, E_max
-    being the most contexts of one principal and E all external contexts counted; elsewhere,
-    beside exactly one contending principal, half the device (500 thousandths), and beside more
-    than one, no floor.
+  every principal now listed there MUST keep at least the lesser of its fair share and half of the
+  device: half (500 thousandths) beside one later principal, the fair share beside more, as on CPU
+  (constitution 9.3.0 "First-come floor"; user, 2026-12-01).
   - Arrival is kept per UID and, for own work, per device: the interval in which it was first
     listed there, kept while it is listed again within 30 s. One absent for longer arrives again
     when next listed. An agent restart starts the record again, which only withholds the floor.
   - A system account's context (FR-059), such as a login screen's, is no principal's: it neither
-    arrives first nor counts in E_max or E.
+    arrives first nor counts among the principals.
   - A listed external context whose UID cannot be read, an unknown or incomplete listing, or an
     arrival in the same interval as own work's means no floor on that device.
   - The floor never pauses own work or starts it; it only limits what Yield First and Neutral
     hold back. The decision states per device whether the floor applies and, if not, why.
+- **FR-092**: On CPU, in Yield First and Neutral, running own work that was running before every
+  account now contending for the CPU arrived MUST keep at least the lesser of its fair share and
+  half of the CPU capacity (constitution 9.3.0 "First-come floor"). Beside one later account that
+  is half; beside two or more, the fair share caps it, so each later account keeps its fair share
+  and admission up to the floor takes none below it.
+  - Arrival is kept per UID: the interval in which it first contended, at or above the contention
+    floor, kept while it contends again within 30 s. Own work's arrival is the interval in which
+    an own allocation first ran, kept likewise. One absent for longer arrives again when next seen.
+  - An account arrives when the principal list first shows it at the contention floor. Usage no
+    account accounts for yet arrives as one more account when it first contends. A principal
+    list that cannot be read withholds the floor (Principle III). An agent restart starts the
+    record again, which only withholds the floor.
+  - The decision says so with `cpu_first_come_floor`.
 - **FR-091**: Run-queue wait and core grants (003 FR-043, FR-048 to FR-050, FR-056):
   - The telemetry MUST read other users' threads' run-queue wait read only, as `schedstat` run
     delay deltas summed by user, dropping exited threads, at most
