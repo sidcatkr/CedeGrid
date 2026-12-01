@@ -773,6 +773,43 @@ pub fn union_branch(
     (branch.is_absolute() && preflight(&resolved).ok()?.supported).then_some(resolved)
 }
 
+/// The home directory a state directory is checked against: `home` itself, or for state that
+/// `union_branch` keeps on a mergerfs branch, that branch's copy of `home`. The branch copy is
+/// used only when it is canonical and the state's path in the union, under `home`, resolves back
+/// to the same state directory through `union_branch`; otherwise this gives `home`, and a state
+/// directory outside it is refused as before.
+pub fn state_home(
+    state_dir: &Path,
+    home: &Path,
+    preflight: &dyn Fn(&Path) -> Result<crate::state::StoragePreflight>,
+    xattr: &dyn Fn(&Path, &str) -> Option<Vec<u8>>,
+) -> PathBuf {
+    if state_dir.starts_with(home) {
+        return home.to_path_buf();
+    }
+    let Some(listed) = xattr(home, "user.mergerfs.allpaths") else {
+        return home.to_path_buf();
+    };
+    listed
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| std::str::from_utf8(entry).ok().map(PathBuf::from))
+        .find(|branch_home| {
+            branch_home.is_absolute()
+                && branch_home
+                    .canonicalize()
+                    .is_ok_and(|canonical| canonical == *branch_home)
+                && state_dir.strip_prefix(branch_home).is_ok_and(|inside| {
+                    union_branch(&home.join(inside), preflight, xattr).as_deref() == Some(state_dir)
+                })
+        })
+        .unwrap_or_else(|| home.to_path_buf())
+}
+
+/// `state_home` with this host's storage check and extended attributes.
+pub fn runtime_state_home(state_dir: &Path, home: &Path) -> PathBuf {
+    state_home(state_dir, home, &crate::state::preflight, &read_xattr)
+}
+
 /// An extended attribute's value, or `None` where the file system has none by that name.
 #[cfg(target_os = "linux")]
 fn read_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
@@ -1270,6 +1307,81 @@ mod tests {
         assert_eq!(holds.len(), 1, "{holds:?}");
         assert_eq!(holds[0].code, "admission_cooling_down");
         assert!(holds[0].text.starts_with("cpu, ram: "), "{}", holds[0].text);
+    }
+
+    /// The agent checks state on a mergerfs branch against that branch's copy of the home, but
+    /// only where the home path in the union resolves back to the same state: state on another
+    /// branch, outside the home's copies, or without mergerfs's xattr is checked against the
+    /// home itself, so the agent still refuses it.
+    #[test]
+    fn state_on_a_mergerfs_branch_is_checked_against_the_branch_home() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("union/home/user");
+        std::fs::create_dir_all(home.join(".local/state")).unwrap();
+        let first = root.join("disk1/home/user");
+        let second = root.join("disk2/home/user");
+        for branch in [&first, &second] {
+            std::fs::create_dir_all(branch.join(".local/state")).unwrap();
+        }
+        let union = root.join("union");
+        let filesystem = move |path: &Path| -> Result<crate::state::StoragePreflight> {
+            let fuse = path.starts_with(&union);
+            Ok(crate::state::StoragePreflight {
+                requested_path: path.into(),
+                inspected_path: path.into(),
+                filesystem: if fuse { "fuse" } else { "ext" }.into(),
+                supported: !fuse,
+                detail: String::new(),
+                mount_type: None,
+            })
+        };
+        // The home is on both branches; its state directory's parent only on the first.
+        let listed = |paths: &[&Path]| {
+            paths
+                .iter()
+                .flat_map(|path| {
+                    let mut bytes = path.as_os_str().as_encoded_bytes().to_vec();
+                    bytes.push(0);
+                    bytes
+                })
+                .collect::<Vec<u8>>()
+        };
+        let xattr = |path: &Path, name: &str| {
+            if name != "user.mergerfs.allpaths" {
+                None
+            } else if path == home {
+                Some(listed(&[&first, &second]))
+            } else if path == home.join(".local/state") {
+                Some(listed(&[&first.join(".local/state")]))
+            } else {
+                None
+            }
+        };
+        let state = first.join(".local/state/cedegrid/state");
+        // What the agent's default configuration resolves to, and the home it is checked in.
+        assert_eq!(
+            union_branch(
+                &home.join(".local/state/cedegrid/state"),
+                &filesystem,
+                &xattr
+            ),
+            Some(state.clone())
+        );
+        assert_eq!(state_home(&state, &home, &filesystem, &xattr), first);
+        // State under the home itself needs no mapping.
+        let plain = home.join(".local/state/cedegrid/state");
+        assert_eq!(state_home(&plain, &home, &filesystem, &xattr), home);
+        // The second branch holds the home but not this state: refused as before.
+        let other = second.join(".local/state/cedegrid/state");
+        assert_eq!(state_home(&other, &home, &filesystem, &xattr), home);
+        // Outside every copy of the home, or with no xattr, the home stays the home.
+        let outside = root.join("disk1/elsewhere/state");
+        assert_eq!(state_home(&outside, &home, &filesystem, &xattr), home);
+        assert_eq!(
+            state_home(&state, &home, &filesystem, &|_: &Path, _: &str| None),
+            home
+        );
     }
 
     /// A home on mergerfs: the local state follows the one branch that holds the nearest

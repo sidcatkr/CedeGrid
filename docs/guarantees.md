@@ -54,7 +54,9 @@ so a local agent whose default state directory (`~/.local/state/cedegrid/state`,
 configuration names no `state_dir`) is on FUSE follows it to its branch: when the nearest
 existing directory is on exactly one branch, as `user.mergerfs.allpaths` lists it, and that
 branch passes the same local-disk check, the state is kept at the same place on the branch,
-where the union shows it at the default path. With xattrs off, more than one branch, or a
+where the union shows it at the default path. The agent's check that its state stays inside the
+home then uses the branch's copy of the home, and only when the home path in the union resolves
+back to that same state directory. With xattrs off, more than one branch, or a
 branch that is not a local disk, the state stays at the default path and opening it is refused.
 Moving files between branches, as `mergerfs.balance` does, while the agent runs can move its
 state from under it; stop the agent first.

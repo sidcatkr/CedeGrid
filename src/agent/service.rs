@@ -3329,8 +3329,17 @@ pub async fn run(
         config.state_dir.is_absolute(),
         "state directory must be resolved before service startup"
     );
+    ensure!(
+        !config
+            .state_dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)),
+        "parent traversal in state directory is refused"
+    );
     let home =
         PathBuf::from(std::env::var_os("HOME").context("HOME unavailable")?).canonicalize()?;
+    // State a local agent keeps on a mergerfs branch is checked against that branch's home.
+    let home = super::local::runtime_state_home(&config.state_dir, &home);
     ensure!(
         config.state_dir.starts_with(&home),
         "agent-created state must be within runtime home"
@@ -3344,13 +3353,6 @@ pub async fn run(
     ensure!(
         existing.canonicalize()?.starts_with(&home),
         "state ancestor resolves outside runtime home"
-    );
-    ensure!(
-        !config
-            .state_dir
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir)),
-        "parent traversal in state directory is refused"
     );
     if let Some(cpus) = &agent.cpu_affinity {
         #[cfg(target_os = "linux")]
