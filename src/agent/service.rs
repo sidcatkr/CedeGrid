@@ -385,9 +385,6 @@ fn record_checkpoint(output: &Path, hash: &str) -> Result<()> {
     Ok(())
 }
 
-/// The longest refusal detail kept; an error chain is far shorter.
-const REFUSAL_DETAIL_MAX: usize = 4096;
-
 /// The largest refusal record read. 0.2 wrote the whole assignment into the record.
 const REFUSAL_RECORD_MAX: usize = 2 * 1024 * 1024;
 
@@ -402,14 +399,10 @@ struct Refusal {
 
 impl Refusal {
     fn new(assignment_id: &str, generation: u64, detail: &str) -> Self {
-        let mut end = detail.len().min(REFUSAL_DETAIL_MAX);
-        while !detail.is_char_boundary(end) {
-            end -= 1;
-        }
         Refusal {
             assignment_id: assignment_id.to_owned(),
             generation,
-            detail: detail[..end].to_owned(),
+            detail: crate::protocol::bounded_failure_detail(detail).to_owned(),
         }
     }
 
@@ -4720,8 +4713,12 @@ mod coordinator_input_tests {
     /// record 0.2 wrote, with the whole assignment, still reads.
     #[test]
     fn a_refusal_record_is_small_and_reads_both_layouts() {
-        let refusal = Refusal::new("run-1", 7, &"é".repeat(REFUSAL_DETAIL_MAX));
-        assert!(refusal.detail.len() <= REFUSAL_DETAIL_MAX);
+        let refusal = Refusal::new(
+            "run-1",
+            7,
+            &"é".repeat(crate::protocol::MAX_FAILURE_DETAIL_BYTES),
+        );
+        assert!(refusal.detail.len() <= crate::protocol::MAX_FAILURE_DETAIL_BYTES);
         assert!(refusal.detail.chars().all(|c| c == 'é'));
         let bytes = serde_json::to_vec(&refusal).unwrap();
         assert_eq!(Refusal::parse(&bytes).unwrap(), refusal);

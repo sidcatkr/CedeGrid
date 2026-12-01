@@ -25,6 +25,21 @@ pub const COORDINATOR_FEATURES: [&str; 5] = [
     FEATURE_REPORT_AGE,
     FEATURE_AWAIT_WORK,
 ];
+/// The most allocations one node report lists. A node never has more to report, so the
+/// coordinator also keeps no more unrecognized allocations than this for one node.
+pub const MAX_REPORT_ALLOCATIONS: usize = 2048;
+/// The largest reply a client takes. The coordinator keeps a heartbeat reply's offers under it.
+pub const MAX_RPC_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// The longest failure detail kept, on the node and in the coordinator's ledger.
+pub const MAX_FAILURE_DETAIL_BYTES: usize = 4096;
+/// The first `MAX_FAILURE_DETAIL_BYTES` of a failure detail, cut at a character boundary.
+pub fn bounded_failure_detail(detail: &str) -> &str {
+    let mut end = detail.len().min(MAX_FAILURE_DETAIL_BYTES);
+    while !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    &detail[..end]
+}
 /// The longest one `Request::AwaitWork` is held, within the node client's 15 s deadline.
 pub const MAX_AWAIT_WORK_MS: u64 = 10_000;
 /// The most items, and serialized bytes of items, one lease batch carries (FR-074).
@@ -620,7 +635,7 @@ impl RpcClient {
             anyhow::ensure!(
                 response
                     .content_length()
-                    .is_none_or(|s| s <= 8 * 1024 * 1024),
+                    .is_none_or(|s| s <= MAX_RPC_RESPONSE_BYTES as u64),
                 "RPC response too large"
             );
             let mut body = Vec::new();
@@ -628,7 +643,7 @@ impl RpcClient {
                 anyhow::ensure!(
                     body.len()
                         .checked_add(chunk.len())
-                        .is_some_and(|len| len <= 8 * 1024 * 1024),
+                        .is_some_and(|len| len <= MAX_RPC_RESPONSE_BYTES),
                     "RPC response too large"
                 );
                 self.pace(chunk.len()).await?;
@@ -652,8 +667,8 @@ pub async fn rpc(endpoint: &str, tls: &TlsIdentity, request: &Request) -> anyhow
 impl NodeReport {
     pub fn validate_bounds(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.allocations.len() <= 2048,
-            "ERR_CEDEGRID_INVENTORY_LIMIT: maximum 2048 allocation entries; reservations remain retained"
+            self.allocations.len() <= MAX_REPORT_ALLOCATIONS,
+            "ERR_CEDEGRID_INVENTORY_LIMIT: maximum {MAX_REPORT_ALLOCATIONS} allocation entries; reservations remain retained"
         );
         anyhow::ensure!(
             self.available_controls.len() <= 64
@@ -662,6 +677,11 @@ impl NodeReport {
                     && c.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))),
             "ERR_CEDEGRID_INVENTORY_LIMIT: invalid controls"
+        );
+        // The ledger keeps integers as signed 64-bit values.
+        anyhow::ensure!(
+            self.observed_at_unix_ms <= i64::MAX as u64,
+            "ERR_CEDEGRID_INVENTORY_LIMIT: observation time out of range"
         );
         let mut ids = std::collections::BTreeSet::new();
         for a in &self.allocations {

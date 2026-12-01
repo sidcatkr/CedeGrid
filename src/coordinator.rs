@@ -269,6 +269,18 @@ impl Coordinator {
                         &submission.assignment_id,
                         submission.generation,
                     )?;
+                    // Only what this attempt published is hashed on the lane. A name it did
+                    // not publish is refused here, before any file is looked at.
+                    for artifact in &submission.artifacts {
+                        ensure!(
+                            coordinator.published_by(
+                                &submission.assignment_id,
+                                submission.generation,
+                                artifact
+                            )?,
+                            "result references unpublished artifact"
+                        );
+                    }
                     references.extend(submission.artifacts.iter().cloned());
                 }
                 Request::Submit { job } => {
@@ -311,6 +323,51 @@ impl Coordinator {
         coordinator.prepared_artifacts = None;
         result
     }
+    /// Whether this attempt committed an upload of exactly this artifact.
+    fn published_by(
+        &self,
+        assignment_id: &str,
+        generation: u64,
+        artifact: &ArtifactRef,
+    ) -> Result<bool> {
+        Ok(self.store.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM publications WHERE assignment_id=?1 AND generation=?2 AND sha256=?3 AND size=?4)",
+            params![assignment_id, db(generation)?, artifact.sha256, db(artifact.size)?],
+            |r| r.get(0),
+        )?)
+    }
+    /// Whether an attempt can still commit uploads: it is its task's current attempt and the
+    /// task is still assigned. A completed task's result is fixed, so its attempt cannot.
+    fn attempt_can_upload(&self, assignment_id: &str, generation: u64) -> Result<bool> {
+        let task: Option<String> = self
+            .store
+            .connection
+            .query_row(
+                "SELECT task_id FROM assignments WHERE assignment_id=?1",
+                [assignment_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(task) = task else {
+            return Ok(false);
+        };
+        let current = self.store.task(&task)?;
+        Ok(current.generation == generation
+            && current.assignment_id.as_deref() == Some(assignment_id)
+            && current.status == TaskStatus::Assigned)
+    }
+    /// Aborts every upload that was begun and never published by an attempt that can no
+    /// longer commit it, which gives its reservation back. Returns how many went.
+    fn drop_abandoned_uploads(&self) -> Result<usize> {
+        let mut dropped = 0;
+        for (id, upload) in self.artifacts.unpublished()? {
+            if !self.attempt_can_upload(&upload.assignment_id, upload.generation)? {
+                self.artifacts.abort(&id)?;
+                dropped += 1;
+            }
+        }
+        Ok(dropped)
+    }
     fn verify_artifact(&self, artifact: &ArtifactRef) -> Result<()> {
         if let Some(prepared) = &self.prepared_artifacts {
             let proof = prepared
@@ -338,6 +395,11 @@ impl Coordinator {
     ) -> Result<()> {
         self.authorize_assignment(principal, assignment_id, generation)?;
         ensure!(coordinator_epoch == self.epoch, "stale coordinator epoch");
+        // The record is kept whole; an agent's is a few kilobytes of evidence.
+        ensure!(
+            serde_json::to_vec(record)?.len() <= MAX_PREPARATION_BYTES,
+            "preparation record exceeds {MAX_PREPARATION_BYTES} bytes"
+        );
         ensure!(
             record.assignment_id == assignment_id
                 && record.generation == generation
@@ -486,7 +548,14 @@ impl Coordinator {
         })();
         match served {
             Ok(results) => {
-                self.store.connection.execute_batch("COMMIT")?;
+                if let Err(error) = self.store.connection.execute_batch("COMMIT") {
+                    // A commit that fails can leave the transaction open, and every later
+                    // request would then run inside it.
+                    if !self.store.connection.is_autocommit() {
+                        self.store.connection.execute_batch("ROLLBACK")?;
+                    }
+                    return Err(error.into());
+                }
                 Ok(Response::Leases {
                     results: results.into_iter().flatten().collect(),
                 })
@@ -630,12 +699,15 @@ impl Coordinator {
             } => {
                 operator(principal)?;
                 let current = self.store.task(&task_id)?;
+                // An assigned task may retry too once its node released the attempt: a node that
+                // reported the release and then never sent a result or a failure would
+                // otherwise hold the task for good. The reservation check below covers it.
                 ensure!(
                     matches!(
                         current.status,
-                        TaskStatus::Queued | TaskStatus::NeedsReconciliation
+                        TaskStatus::Queued | TaskStatus::NeedsReconciliation | TaskStatus::Assigned
                     ),
-                    "only queued or reconciled tasks may retry"
+                    "only queued, reconciled or released assigned tasks may retry"
                 );
                 ensure!(
                     current.replay_safe || confirm_side_effects_reconciled,
@@ -762,7 +834,8 @@ impl Coordinator {
                 self.record_failure(
                     &assignment_id,
                     generation,
-                    &detail,
+                    // Kept in the ledger and shown in status: bounded, never refused.
+                    bounded_failure_detail(&detail),
                     failure_kind,
                     yield_cause,
                     now,
@@ -776,9 +849,17 @@ impl Coordinator {
             } => {
                 self.authorize_assignment(principal, &assignment_id, generation)?;
                 self.current_attempt(&assignment_id, generation)?;
-                let (upload_id, offset) =
-                    self.artifacts
-                        .begin(&assignment_id, generation, &artifact)?;
+                let begun = self.artifacts.begin(&assignment_id, generation, &artifact);
+                let (upload_id, offset) = match begun {
+                    // An upload reserves its room when it begins. Reservations of attempts
+                    // that ended without committing are given back before one is refused.
+                    Err(error) if error.is::<crate::artifacts::QuotaExhausted>() => {
+                        self.drop_abandoned_uploads()?;
+                        self.artifacts
+                            .begin(&assignment_id, generation, &artifact)?
+                    }
+                    begun => begun?,
+                };
                 Ok(Response::Upload { upload_id, offset })
             }
             Request::UploadChunk {
@@ -1319,6 +1400,19 @@ impl Coordinator {
             tx.execute("INSERT OR IGNORE INTO allocation_fences(assignment_id,reason) VALUES (?1,'allocation missing from owning node report')",[&id])?;
             unknown_allocations.push(id);
         }
+        // A node that keeps naming allocations the ledger does not know, each under a new ID,
+        // must not grow the ledger without end. One report lists every allocation a node has,
+        // so more unrecognized rows than a report holds are no node's real state: the report
+        // is refused and nothing of it is kept.
+        let unrecognized: u64 = tx.query_row(
+            "SELECT count(*) FROM unrecognized_allocations WHERE node_id=?1",
+            [&report.node_id],
+            |r| row_u64(r, 0),
+        )?;
+        ensure!(
+            unrecognized <= MAX_REPORT_ALLOCATIONS as u64,
+            "ERR_CEDEGRID_INVENTORY_LIMIT: this node has reported more than {MAX_REPORT_ALLOCATIONS} allocations the coordinator does not know; report the ones that ended as released"
+        );
         let mut orphaned=tx.prepare("SELECT assignment_id FROM unrecognized_allocations WHERE node_id=?1 ORDER BY assignment_id")?;
         unknown_allocations.extend(
             orphaned
@@ -1360,6 +1454,7 @@ impl Coordinator {
             self.schedule(&report, now)?;
         }
         let mut assignments = Vec::new();
+        let mut offer_bytes = 0usize;
         let mut drain = Vec::new();
         let mut uncertain = unknown_allocations;
         let negotiated = report.features.iter().any(|f| f == FEATURE_CONTENTION);
@@ -1415,13 +1510,22 @@ impl Coordinator {
                         |r| r.get(0),
                     )
                     .optional()?;
-                assignments.push(Assignment {
+                let assignment = Assignment {
                     node_id: report.node_id.clone(),
                     generation,
                     coordinator_epoch: self.epoch,
                     request,
                     checkpoint: checkpoint.map(|s| serde_json::from_str(&s)).transpose()?,
-                });
+                };
+                // The node's client refuses a reply over its limit and would then learn of no
+                // offer at all. Offers that do not fit wait for a later heartbeat; the first
+                // always goes, since one task with its checkpoint fits.
+                let size = serde_json::to_vec(&assignment)?.len();
+                if !assignments.is_empty() && offer_bytes + size > HEARTBEAT_OFFER_BYTES {
+                    continue;
+                }
+                offer_bytes += size;
+                assignments.push(assignment);
             }
         }
         uncertain.sort();
@@ -1565,7 +1669,10 @@ impl Coordinator {
             if !pool.node_ids.contains(&report.node_id) {
                 continue;
             }
-            let count:u32=tx.query_row("SELECT count(*) FROM reservations r JOIN assignments a USING(assignment_id) JOIN task_specs s USING(task_id) JOIN jobs j USING(job_id) WHERE j.pool_id=?1 AND r.phase!='released'",[&pool_id],|r|r.get(0))?;
+            // Only a task's current attempt counts as one of the pool's workers. A node that
+            // reports an attempt the task has left as live again keeps its own capacity
+            // charged, and takes no worker place from the pool's other nodes.
+            let count:u32=tx.query_row("SELECT count(*) FROM reservations r JOIN assignments a USING(assignment_id) JOIN task_specs s USING(task_id) JOIN jobs j USING(job_id) JOIN tasks t USING(task_id) WHERE j.pool_id=?1 AND r.phase!='released' AND t.assignment_id=r.assignment_id AND t.status NOT IN ('completed','cancelled')",[&pool_id],|r|r.get(0))?;
             if pool.max_workers == 0 {
                 continue;
             }
@@ -1963,7 +2070,8 @@ impl Coordinator {
         if preempt || draining || !pool.node_ids.contains(&owner) {
             return Ok(Some("coordinator_drain"));
         }
-        let rank:u32=self.store.connection.query_row("SELECT count(*) FROM reservations r JOIN assignments a USING(assignment_id) JOIN task_specs s USING(task_id) JOIN jobs j USING(job_id) WHERE j.pool_id=?1 AND r.phase!='released' AND (s.sequence<(SELECT sequence FROM task_specs JOIN assignments USING(task_id) WHERE assignment_id=?2) OR r.assignment_id=?2)",params![pool.pool_id,id],|r|r.get(0))?;
+        // As in the scheduler's count: only tasks' current attempts rank ahead of this one.
+        let rank:u32=self.store.connection.query_row("SELECT count(*) FROM reservations r JOIN assignments a USING(assignment_id) JOIN task_specs s USING(task_id) JOIN jobs j USING(job_id) JOIN tasks t USING(task_id) WHERE j.pool_id=?1 AND r.phase!='released' AND (r.assignment_id=?2 OR (t.assignment_id=r.assignment_id AND t.status NOT IN ('completed','cancelled') AND s.sequence<(SELECT sequence FROM task_specs JOIN assignments USING(task_id) WHERE assignment_id=?2)))",params![pool.pool_id,id],|r|r.get(0))?;
         Ok((rank > pool.max_workers).then_some("coordinator_drain"))
     }
     fn grant(
@@ -2103,8 +2211,10 @@ impl Coordinator {
         )?;
         ensure!(task == submission.task_id, "result task mismatch");
         for artifact in &submission.artifacts {
-            let published:bool=self.store.connection.query_row("SELECT EXISTS(SELECT 1 FROM publications WHERE assignment_id=?1 AND generation=?2 AND sha256=?3 AND size=?4)",params![submission.assignment_id,db(submission.generation)?,artifact.sha256,db(artifact.size)?],|r|r.get(0))?;
-            ensure!(published, "result references unpublished artifact");
+            ensure!(
+                self.published_by(&submission.assignment_id, submission.generation, artifact)?,
+                "result references unpublished artifact"
+            );
             self.verify_artifact(artifact)?;
         }
         let serialized = serde_json::to_string(&submission)?;
@@ -2535,6 +2645,13 @@ pub fn now_ms() -> u64 {
         .as_millis()
         .min(u64::MAX as u128) as u64
 }
+
+/// The largest preparation record kept for an attempt.
+const MAX_PREPARATION_BYTES: usize = 256 * 1024;
+
+/// The bytes of offers one heartbeat reply carries: the client's limit less room for the
+/// reply's lists of drained and uncertain IDs.
+const HEARTBEAT_OFFER_BYTES: usize = MAX_RPC_RESPONSE_BYTES - 2 * 1024 * 1024;
 
 /// Connections of allowed client certificates served at once.
 const MAX_CONNECTIONS: usize = 64;

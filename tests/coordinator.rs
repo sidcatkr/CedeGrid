@@ -5334,3 +5334,236 @@ fn plain_cpu_admission_charges_reservations_at_their_requests() {
         assert_eq!(reply.assignments.len(), more, "plain {plain}");
     }
 }
+
+fn status_of_task(c: &mut Coordinator, now: u64) -> cedegrid::state::TaskStatus {
+    let Response::Status { tasks, .. } = c
+        .handle_at(&Principal::Operator, Request::Status { job_id: None }, now)
+        .unwrap()
+    else {
+        panic!()
+    };
+    tasks[0].status
+}
+
+/// A node that keeps naming allocations the ledger does not know, each under a new ID, is
+/// refused once it has more of them than one report can list. Nothing of the refused report
+/// is kept, and releasing the old ones clears them.
+#[test]
+fn unrecognized_allocations_are_capped_per_node() {
+    let d = dir();
+    let mut c = Coordinator::open(config(d.path())).unwrap();
+    setup(&mut c, &["task"], 100);
+    let unknown = |ids: std::ops::Range<usize>, phase: RemotePhase| -> Vec<AllocationReport> {
+        ids.map(|n| AllocationReport {
+            assignment_id: format!("unknown-{n}"),
+            generation: 1,
+            phase,
+            observed: Some(Resources::default()),
+            detail: String::new(),
+            yield_cause: None,
+            hint_ready: None,
+            observes_drain: None,
+        })
+        .collect()
+    };
+    let mut r = report(100);
+    r.allocations = unknown(0..MAX_REPORT_ALLOCATIONS, RemotePhase::Running);
+    c.handle_at(&node(), Request::Heartbeat { report: r.clone() }, 100)
+        .unwrap();
+    // One more under a new ID, with the first ones left out: those stay in the ledger.
+    r.observed_at_unix_ms = 101;
+    r.allocations = unknown(
+        MAX_REPORT_ALLOCATIONS..MAX_REPORT_ALLOCATIONS + 1,
+        RemotePhase::Running,
+    );
+    let error = c
+        .handle_at(&node(), Request::Heartbeat { report: r.clone() }, 101)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("ERR_CEDEGRID_INVENTORY_LIMIT"),
+        "{error:#}"
+    );
+    r.observed_at_unix_ms = 102;
+    r.allocations = unknown(0..MAX_REPORT_ALLOCATIONS, RemotePhase::Released);
+    let reply = report_reply(&mut c, &r, 102);
+    assert!(reply.uncertain.is_empty(), "{:?}", reply.uncertain.len());
+    assert_eq!(reply.assignments[0].request.task_id, "task");
+}
+
+/// An upload reserves twice its declared size when it begins. An attempt holds at most a few
+/// uploads begun and not committed, and when the store is full the reservations of attempts
+/// that can no longer commit are given back before a new upload is refused.
+#[test]
+fn abandoned_upload_reservations_are_given_back() {
+    use cedegrid::artifacts::MAX_OPEN_UPLOADS_PER_ATTEMPT;
+    use sha2::{Digest, Sha256};
+    let d = dir();
+    let mut c = Coordinator::open(config(d.path())).unwrap();
+    setup(&mut c, &["a", "b"], 100);
+    let mut offered = offers(&mut c, 100).assignments;
+    let (first, second) = (offered.remove(0), offered.remove(0));
+    authorize(&mut c, &first, 100);
+    authorize(&mut c, &second, 100);
+    // Made-up content nobody will ever send: only the reservation matters here.
+    let fake = |n: u32, size: u64| ArtifactRef {
+        sha256: hex::encode(Sha256::digest(n.to_be_bytes())),
+        size,
+    };
+    let begin = |c: &mut Coordinator, a: &Assignment, artifact: ArtifactRef, now: u64| {
+        c.handle_at(
+            &node(),
+            Request::BeginUpload {
+                assignment_id: a.request.assignment_id.clone(),
+                generation: a.generation,
+                artifact,
+            },
+            now,
+        )
+    };
+    // Four uploads of 1 MiB reserve 8 of the 10 MiB.
+    for n in 0..4 {
+        begin(&mut c, &first, fake(n, 1024 * 1024), 101).unwrap();
+    }
+    let error = begin(&mut c, &second, fake(10, 1024 * 1024), 102).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("artifact quota exhausted"),
+        "{error:#}"
+    );
+    // The first attempt ends without committing: its reservations no longer hold room.
+    released_failure(&mut c, &first, 200, FailureKind::ExecutionFailure);
+    begin(&mut c, &second, fake(10, 1024 * 1024), 201).unwrap();
+    // One attempt may hold only a few uploads open, however small they are.
+    for n in 0..MAX_OPEN_UPLOADS_PER_ATTEMPT as u32 - 1 {
+        begin(&mut c, &second, fake(100 + n, 1), 202).unwrap();
+    }
+    let error = begin(&mut c, &second, fake(999, 1), 203).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("begun and not committed"),
+        "{error:#}"
+    );
+    // Beginning the same upload again is a resume, not a new one.
+    let Response::Upload { upload_id, .. } = begin(&mut c, &second, fake(100, 1), 204).unwrap()
+    else {
+        panic!()
+    };
+    c.handle_at(&node(), Request::AbortUpload { upload_id }, 205)
+        .unwrap();
+    begin(&mut c, &second, fake(999, 1), 206).unwrap();
+}
+
+/// A node that reports its attempt released and then never sends a result or a failure leaves
+/// the task assigned. The operator's Retry puts it back in the queue once nothing of it is
+/// reserved, and the old attempt's late result is then refused.
+#[test]
+fn an_assigned_task_whose_attempt_was_released_can_be_retried() {
+    let d = dir();
+    let mut c = Coordinator::open(config(d.path())).unwrap();
+    setup(&mut c, &["task"], 100);
+    let first = offers(&mut c, 100).assignments.remove(0);
+    authorize(&mut c, &first, 100);
+    let retry = |c: &mut Coordinator, now: u64| {
+        c.handle_at(
+            &Principal::Operator,
+            Request::Retry {
+                task_id: "task".into(),
+                confirm_side_effects_reconciled: false,
+            },
+            now,
+        )
+    };
+    // While the attempt is reserved, Retry cannot take the task from it.
+    assert!(retry(&mut c, 101).is_err());
+    let mut r = report(200);
+    r.launch_slots = 0;
+    r.allocations
+        .push(allocation_report(&first, RemotePhase::Released));
+    c.handle_at(&node(), Request::Heartbeat { report: r }, 200)
+        .unwrap();
+    assert_eq!(
+        status_of_task(&mut c, 201),
+        cedegrid::state::TaskStatus::Assigned
+    );
+    retry(&mut c, 202).unwrap();
+    assert_eq!(
+        status_of_task(&mut c, 203),
+        cedegrid::state::TaskStatus::Queued
+    );
+    let late = ResultSubmission {
+        task_id: "task".into(),
+        assignment_id: first.request.assignment_id.clone(),
+        generation: first.generation,
+        result: json!({"output": "late"}),
+        artifacts: vec![],
+    };
+    assert!(
+        c.handle_at(&node(), Request::Complete { submission: late }, 204)
+            .is_err()
+    );
+    let second = offers(&mut c, 300).assignments.remove(0);
+    assert_eq!(second.generation, 2);
+}
+
+/// Only a task's current attempt counts as one of its pool's workers. A node that reports an
+/// attempt the task has left as live again keeps its own capacity charged for it, and the
+/// pool's other nodes are still given the pool's work.
+#[test]
+fn a_revived_old_attempt_takes_no_worker_place_from_its_pool() {
+    let d = dir();
+    let mut c = Coordinator::open(config(d.path())).unwrap();
+    let mut shared = pool();
+    shared.node_ids.push("other".into());
+    c.handle_at(&Principal::Operator, Request::PutPool { pool: shared }, 100)
+        .unwrap();
+    submit_tasks(&mut c, "job", 0, vec![task("first"), task("second")], 100);
+    let one_slot = |now: u64| {
+        let mut r = report(now);
+        r.launch_slots = 1;
+        r
+    };
+    let old = report_reply(&mut c, &one_slot(100), 100)
+        .assignments
+        .remove(0);
+    assert_eq!(old.request.task_id, "first");
+    authorize(&mut c, &old, 100);
+    released_failure(&mut c, &old, 200, FailureKind::Yielded);
+    // The task moves on to a new attempt on the same node.
+    let new = report_reply(&mut c, &one_slot(100_000), 100_000)
+        .assignments
+        .remove(0);
+    assert_eq!((new.request.task_id.as_str(), new.generation), ("first", 2));
+    authorize(&mut c, &new, 100_000);
+    // The node now says the old attempt is live again. It becomes uncertain and stays charged
+    // to that node, and the current attempt is not drained for it.
+    let mut r = report(100_100);
+    r.launch_slots = 0;
+    r.allocations = vec![
+        allocation_report(&old, RemotePhase::Uncertain),
+        allocation_report(&new, RemotePhase::Running),
+    ];
+    let reply = report_reply(&mut c, &r, 100_100);
+    assert!(reply.uncertain.contains(&old.request.assignment_id));
+    assert!(!reply.drain.contains(&new.request.assignment_id));
+    // The pool of two workers still has a place: its other node gets the next task.
+    let mut other = one_slot(100_200);
+    other.node_id = "other".into();
+    let Response::Heartbeat { reply } = c
+        .handle_at(
+            &Principal::Node {
+                node_id: "other".into(),
+            },
+            Request::Heartbeat { report: other },
+            100_200,
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        reply
+            .assignments
+            .iter()
+            .map(|a| a.request.task_id.as_str())
+            .collect::<Vec<_>>(),
+        ["second"]
+    );
+}
