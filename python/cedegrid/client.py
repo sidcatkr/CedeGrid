@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import ssl
+import stat
 import math
 import threading
 import time
@@ -279,20 +280,23 @@ class Client:
                 digest.update(chunk)
         artifact = {"sha256": digest.hexdigest(), "size": path.stat().st_size}
         reply = self.request("begin_upload", assignment_id=assignment_id, generation=generation, artifact=artifact)
+        upload_id, offset = _upload_reply(reply)
+        if not 0 <= offset <= artifact["size"]:
+            raise RemoteError("invalid resumable upload offset")
         with path.open("rb") as stream:
-            offset = reply["offset"]
-            if not 0 <= offset <= artifact["size"]:
-                raise RemoteError("invalid resumable upload offset")
             stream.seek(offset)
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                reply = self.request("upload_chunk", upload_id=reply["upload_id"], offset=offset, data_hex=chunk.hex())
+                reply = self.request("upload_chunk", upload_id=upload_id, offset=offset, data_hex=chunk.hex())
                 offset += len(chunk)
-                if reply["offset"] != offset:
+                if _upload_reply(reply)[1] != offset:
                     raise RemoteError("upload offset mismatch")
-        return self.request("commit_upload", upload_id=reply["upload_id"])["artifact"]
+        committed = self.request("commit_upload", upload_id=upload_id).get("artifact")
+        if type(committed) is not dict:
+            raise RemoteError("invalid upload reply")
+        return committed
 
     def download(self, artifact: dict, destination: Path, *, durability="strict") -> Path:
-        from .worker import durable_mkdir, sync_directory, sha256_file
+        from .worker import durable_mkdir, sync_directory
         from .errors import DownloadUncertain
         if durability not in ("strict", "portable"):
             raise ValidationError("download durability must be strict or portable")
@@ -311,7 +315,8 @@ class Client:
             with temporary.open("xb") as stream:
                 while offset < artifact["size"]:
                     reply = self.request("read_artifact", sha256=artifact["sha256"], offset=offset, max_bytes=min(1024 * 1024, artifact["size"] - offset))
-                    chunk = bytes.fromhex(reply["data_hex"])
+                    try: chunk = bytes.fromhex(reply.get("data_hex"))
+                    except (TypeError, ValueError) as cause: raise RemoteError("invalid artifact chunk", cause=cause) from cause
                     if not chunk or offset + len(chunk) > artifact["size"]:
                         raise RemoteError("invalid artifact chunk")
                     stream.write(chunk)
@@ -327,7 +332,7 @@ class Client:
                     os.link(temporary, destination)
                     published = True
                 except FileExistsError:
-                    if destination.is_symlink() or not destination.is_file() or sha256_file(destination) != artifact["sha256"]:
+                    if not _same_content(destination, artifact["sha256"]):
                         raise ValidationError("immutable download conflict")
                 temporary.unlink()
                 if durability == "strict":
@@ -340,6 +345,40 @@ class Client:
             try: temporary.unlink(missing_ok=True)
             except OSError: pass
         return destination
+
+
+def _upload_reply(reply):
+    """The upload ID and offset of an upload reply, checked for their types."""
+    upload_id, offset = reply.get("upload_id"), reply.get("offset")
+    if type(upload_id) is not str or type(offset) is not int:
+        raise RemoteError("invalid upload reply")
+    return upload_id, offset
+
+
+def _same_content(destination, sha256):
+    """Whether an existing destination is this account's own regular file with that content.
+
+    The file is opened once without following a link and checked and hashed through that
+    descriptor, so what is checked is what is read. A file another account owns or may write
+    is refused: it could change after the check.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try: descriptor = os.open(destination, flags)
+    except OSError: return False
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        if hasattr(os, "getuid") and (info.st_uid != os.getuid() or info.st_mode & 0o022):
+            return False
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: os.read(descriptor, 1024 * 1024), b""):
+            digest.update(chunk)
+    except OSError:
+        return False
+    finally:
+        os.close(descriptor)
+    return digest.hexdigest() == sha256
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

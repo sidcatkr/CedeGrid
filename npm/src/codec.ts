@@ -14,11 +14,18 @@ export function integer(value: unknown, name = 'integer', minimum = 0n, maximum 
         throw new ValidationError(`${name} must be an exact integer in ${minimum}..${maximum}`);
     return value;
 }
+/** The longest integer token in range: 20 digits, or a sign and 19. */
+export const INTEGER_TOKEN_MAX = 20;
 function parseNumber(token: string): bigint | number {
     if (token === '-0')
         return -0;
-    if (/^-?\d+$/.test(token))
+    if (/^-?\d+$/.test(token)) {
+        // Refused by length before it is converted: converting a huge token costs time the
+        // request deadline cannot interrupt.
+        if (token.length > INTEGER_TOKEN_MAX)
+            throw new ValidationError(`JSON integer must be an exact integer in ${I64_MIN}..${U64_MAX}`);
         return integer(BigInt(token), 'JSON integer', I64_MIN, U64_MAX);
+    }
     const value = Number(token), significand = token.split(/[eE]/)[0];
     if (!Number.isFinite(value) || (value === 0 && /[1-9]/.test(significand)))
         throw new ValidationError('JSON float is nonfinite, overflowing or underflowing');

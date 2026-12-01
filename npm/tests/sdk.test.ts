@@ -64,6 +64,15 @@ test('exact numeric kinds, Unicode, extreme finite floats and negative zero', ()
     assert.match(stringifyJson(value), /1\.0/);
     assert.match(stringifyJson(value), /-0\.0/);
 });
+test('hostile reply shapes are validation errors', () => {
+    // An integer token far out of range is refused by its length, before it is converted.
+    for (const text of ['1'.repeat(100000), '-' + '9'.repeat(30), '184467440737095516150'])
+        assert.throws(() => parseJson(text), ValidationError);
+    assert.equal(parseJson('18446744073709551615'), U64_MAX);
+    assert.equal(parseJson('-9223372036854775808'), -9223372036854775808n);
+    // Nesting deeper than the stack is invalid JSON, not another error type.
+    assert.throws(() => parseJson('['.repeat(100000) + ']'.repeat(100000)), ValidationError);
+});
 test('invalid values are rejected without silent rounding', () => {
     for (const text of ['18446744073709551616', '-9223372036854775809', '1e309', '1e-999', 'NaN', 'Infinity', '{"a":1,"a":2}', '"\\ud800"'])
         assert.throws(() => parseJson(text));

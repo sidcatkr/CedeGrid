@@ -2381,6 +2381,22 @@ mod await_work_tests {
         assert!(watch.arrived.load(Ordering::SeqCst));
     }
 
+    /// A coordinator whose generation moves on every answer cannot make the agent ask as fast
+    /// as it answers: waits whose answer changed at once keep a gap between them.
+    #[test]
+    fn answers_that_change_every_time_do_not_spin_the_wait() {
+        let watch = Arc::new(WorkWatch::default());
+        watch.enabled.store(true, Ordering::SeqCst);
+        watch.wanted.store(true, Ordering::SeqCst);
+        let sent = waits(
+            &watch,
+            (1..=1000).map(generation).collect(),
+            Duration::from_millis(350),
+        );
+        assert!((2..=5).contains(&sent.len()), "{}", sent.len());
+        assert!(watch.arrived.load(Ordering::SeqCst));
+    }
+
     /// A moved generation also wakes the loop, which would otherwise see it only at its next
     /// regular interval; the first answer wakes nothing.
     #[test]

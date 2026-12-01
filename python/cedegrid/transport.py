@@ -22,6 +22,32 @@ def remaining(deadline):
         raise DeadlineExceeded("RPC end-to-end deadline exceeded")
     return value
 
+class Watchdog:
+    """Shuts a socket down at the deadline, whatever its reader is waiting for.
+
+    A socket timeout bounds one read. A peer that keeps sending bytes, such as interim
+    responses or trailer lines without end, would never reach it; this bounds the whole reply.
+    """
+    def __init__(self, sock, deadline):
+        self.expired = threading.Event()
+        self._sock = sock
+        self._timer = threading.Timer(max(0.0, deadline - time.monotonic()), self._cut)
+        self._timer.daemon = True
+        self._timer.name = "cedegrid-rpc-deadline"
+
+    def _cut(self):
+        self.expired.set()
+        try: self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+
+    def __enter__(self):
+        self._timer.start()
+        return self
+
+    def __exit__(self, *_):
+        self._timer.cancel()
+        return False
+
 def resolve(host, port, deadline):
     # OS DNS resolution is not interruptible. Only this credential-free lookup
     # may outlive a deadline; all connection and transmission stay in the caller.
@@ -65,17 +91,26 @@ def exchange(client, op, payload, deadline):
         headers = (f"POST /v1/rpc HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n").encode("ascii")
         tls_socket.sendall(headers + data)
         tls_socket.settimeout(remaining(deadline))
-        response = http.client.HTTPResponse(tls_socket)
-        response.begin()
         limit = (8 if op in ("status", "status_page") else 3) * 1024 * 1024
         body = bytearray()
-        while True:
-            tls_socket.settimeout(remaining(deadline))
-            part = response.read1(min(65536, limit + 1 - len(body)))
-            if not part: break
-            body.extend(part)
-            if len(body) > limit:
-                raise RemoteError("RPC response exceeds the client bound", code="ERR_CEDEGRID_RESPONSE_TOO_LARGE")
+        with Watchdog(tls_socket, deadline) as watchdog:
+            try:
+                response = http.client.HTTPResponse(tls_socket)
+                response.begin()
+                while True:
+                    tls_socket.settimeout(remaining(deadline))
+                    part = response.read1(min(65536, limit + 1 - len(body)))
+                    if not part: break
+                    body.extend(part)
+                    if len(body) > limit:
+                        raise RemoteError("RPC response exceeds the client bound", code="ERR_CEDEGRID_RESPONSE_TOO_LARGE")
+            except (OSError, http.client.HTTPException) as error:
+                # A read the watchdog cut is the deadline, not a transport failure.
+                if watchdog.expired.is_set():
+                    raise DeadlineExceeded("RPC end-to-end deadline exceeded", cause=error) from error
+                raise
+            if watchdog.expired.is_set():
+                raise DeadlineExceeded("RPC end-to-end deadline exceeded")
         client.pacer.account(max(0, len(body) - reserved), deadline=deadline)
         remaining(deadline)
         if response.status != 200:

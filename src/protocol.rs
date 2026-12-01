@@ -40,6 +40,13 @@ pub fn bounded_failure_detail(detail: &str) -> &str {
     }
     &detail[..end]
 }
+/// Text from the other end of a connection with every control character replaced, so it
+/// cannot move a terminal's cursor or start a new line in a log.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
 /// The longest one `Request::AwaitWork` is held, within the node client's 15 s deadline.
 pub const MAX_AWAIT_WORK_MS: u64 = 10_000;
 /// The most items, and serialized bytes of items, one lease batch carries (FR-074).
@@ -651,7 +658,12 @@ impl RpcClient {
             }
             let response: Response = crate::numeric::from_slice(&body)?;
             if let Response::Error { message } = &response {
-                anyhow::bail!("coordinator rejected request: {message}");
+                // The text reaches the user's terminal and the agent's event lines: the other
+                // end chose it, so control characters do not pass.
+                anyhow::bail!(
+                    "coordinator rejected request: {}",
+                    printable(bounded_failure_detail(message))
+                );
             }
             Ok(response)
         })
@@ -780,6 +792,22 @@ pub fn validate_launch_request(request: &LaunchRequest) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::ResultSubmission;
+
+    /// Text the other end chose is shown without its control characters, and a failure detail
+    /// is cut at a character boundary.
+    #[test]
+    fn text_from_the_other_end_is_made_printable_and_bounded() {
+        use super::{MAX_FAILURE_DETAIL_BYTES, bounded_failure_detail, printable};
+        assert_eq!(
+            printable("ok\u{1b}[2Jgone\r\nnext\t\0"),
+            "ok?[2Jgone??next??"
+        );
+        assert_eq!(printable("한국어 text"), "한국어 text");
+        let long = "é".repeat(MAX_FAILURE_DETAIL_BYTES);
+        let cut = bounded_failure_detail(&long);
+        assert!(cut.len() <= MAX_FAILURE_DETAIL_BYTES && cut.chars().all(|c| c == 'é'));
+        assert_eq!(bounded_failure_detail("short"), "short");
+    }
 
     #[test]
     fn result_payload_numbers_survive_all_protocol_parse_hops() {

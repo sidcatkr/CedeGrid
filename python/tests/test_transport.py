@@ -11,6 +11,50 @@ import unittest
 from unittest.mock import patch
 from cedegrid import Client, RemoteError, DeadlineExceeded, ValidationError, command_task, parse_json, stringify_json, MAX_JOB_TASKS, MAX_REQUEST_BYTES
 
+class ReplyBoundTests(unittest.TestCase):
+    def test_the_watchdog_cuts_a_read_that_never_ends(self):
+        # A socket timeout bounds one read; a peer that keeps a reply going is cut at the deadline.
+        import socket
+        from cedegrid.transport import Watchdog
+        near,far=socket.socketpair()
+        try:
+            near.settimeout(10)
+            started=time.monotonic()
+            with Watchdog(near,started+0.2) as watchdog:
+                data=near.recv(1)
+            self.assertEqual(data,b'')
+            self.assertTrue(watchdog.expired.is_set())
+            self.assertLess(time.monotonic()-started,5)
+            # A reply that ends in time is never cut.
+            other,peer=socket.socketpair()
+            try:
+                with Watchdog(other,time.monotonic()+30) as quiet:
+                    peer.sendall(b'x');self.assertEqual(other.recv(1),b'x')
+                self.assertFalse(quiet.expired.is_set())
+            finally:other.close();peer.close()
+        finally:near.close();far.close()
+    @unittest.skipUnless(hasattr(os,'getuid'),'needs POSIX ownership')
+    def test_an_existing_download_is_accepted_only_as_the_callers_own_regular_file(self):
+        import hashlib
+        from cedegrid.client import _same_content
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);content=b'artifact';digest=hashlib.sha256(content).hexdigest()
+            own=root/'own';own.write_bytes(content);os.chmod(own,0o600)
+            self.assertTrue(_same_content(own,digest))
+            self.assertFalse(_same_content(own,'0'*64))
+            link=root/'link';link.symlink_to(own)
+            self.assertFalse(_same_content(link,digest))
+            # A file others may write could change after the check.
+            shared=root/'shared';shared.write_bytes(content);os.chmod(shared,0o666)
+            self.assertFalse(_same_content(shared,digest))
+            self.assertFalse(_same_content(root/'absent',digest))
+            self.assertFalse(_same_content(root,digest))
+    def test_upload_replies_are_checked_for_their_types(self):
+        from cedegrid.client import _upload_reply
+        self.assertEqual(_upload_reply({'upload_id':'a','offset':3}),('a',3))
+        for reply in ({},{'upload_id':1,'offset':3},{'upload_id':'a','offset':'3'},{'upload_id':'a'}):
+            with self.subTest(reply=reply),self.assertRaises(RemoteError):_upload_reply(reply)
+
 class TransportTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

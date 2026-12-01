@@ -1,5 +1,5 @@
 import * as https from 'node:https';
-import { readFileSync, createReadStream, promises as fs } from 'node:fs';
+import { readFileSync, createReadStream, constants as fsConstants, promises as fs } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
@@ -10,6 +10,35 @@ import { CedeGridError, DeadlineExceeded, DownloadUncertain, RemoteError, Valida
 async function syncDirectory(path: string): Promise<void> {
     const directory = await fs.open(path, 'r');
     try { await directory.sync(); } finally { await directory.close(); }
+}
+/**
+ * Whether an existing destination is this account's own regular file with that content. The
+ * file is opened once without following a link and checked and hashed through that handle, so
+ * what is checked is what is read. A file another account owns or may write is refused: it
+ * could change after the check.
+ */
+async function sameContent(destination: string, sha256: string): Promise<boolean> {
+    let handle;
+    try {
+        handle = await fs.open(destination, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+    }
+    catch {
+        return false;
+    }
+    try {
+        const info = await handle.stat();
+        if (!info.isFile())
+            return false;
+        if (typeof process.getuid === 'function' && (info.uid !== process.getuid() || (info.mode & 0o022) !== 0))
+            return false;
+        const hash = createHash('sha256');
+        for await (const chunk of handle.createReadStream({ autoClose: false }))
+            hash.update(chunk);
+        return hash.digest('hex') === sha256;
+    }
+    finally {
+        await handle.close().catch(() => { });
+    }
 }
 async function downloadDirectory(path: string, strict: boolean): Promise<void> {
     const missing: string[] = [];
@@ -237,7 +266,14 @@ export class Client {
         await this.pace(Math.max(0, response.length - reserve), deadline);
         if (performance.now() >= deadline)
             throw new DeadlineExceeded();
-        const result = parseJson(new TextDecoder('utf-8', { fatal: true }).decode(response));
+        let text: string;
+        try {
+            text = new TextDecoder('utf-8', { fatal: true }).decode(response);
+        }
+        catch (cause) {
+            throw new ValidationError('invalid JSON', { cause });
+        }
+        const result = parseJson(text);
         if (performance.now() >= deadline)
             throw new DeadlineExceeded();
         if (!result || Array.isArray(result) || typeof result !== 'object')
@@ -308,7 +344,12 @@ export class Client {
             hash.update(chunk);
         const artifact = { sha256: hash.digest('hex'), size: (await fs.stat(path, { bigint: true })).size };
         let reply = await this.request('begin_upload', { assignment_id: assignmentId, generation: integer(generation, 'generation', 1n, I64_MAX), artifact });
-        let offset = integer(reply.offset, 'offset', 0n, artifact.size);
+        const uploadId = reply.upload_id;
+        if (typeof uploadId !== 'string' || typeof reply.offset !== 'bigint')
+            throw new RemoteError('invalid upload reply');
+        if (reply.offset < 0n || reply.offset > artifact.size)
+            throw new RemoteError('invalid resumable upload offset');
+        let offset = reply.offset;
         const source = await fs.open(path, 'r');
         try {
             const buffer = Buffer.alloc(1024 * 1024);
@@ -316,7 +357,7 @@ export class Client {
                 const { bytesRead } = await source.read(buffer, 0, Number(artifact.size - offset < 1048576n ? artifact.size - offset : 1048576n), offset);
                 if (!bytesRead)
                     throw new RemoteError('artifact source changed');
-                reply = await this.request('upload_chunk', { upload_id: reply.upload_id, offset, data_hex: buffer.subarray(0, bytesRead).toString('hex') });
+                reply = await this.request('upload_chunk', { upload_id: uploadId, offset, data_hex: buffer.subarray(0, bytesRead).toString('hex') });
                 offset += BigInt(bytesRead);
                 if (reply.offset !== offset)
                     throw new RemoteError('upload offset mismatch');
@@ -325,7 +366,10 @@ export class Client {
         finally {
             await source.close();
         }
-        return (await this.request('commit_upload', { upload_id: reply.upload_id })).artifact;
+        const committed = (await this.request('commit_upload', { upload_id: uploadId })).artifact;
+        if (!committed || Array.isArray(committed) || typeof committed !== 'object')
+            throw new RemoteError('invalid upload reply');
+        return committed;
     }
     async download(artifact: Artifact, destination: string, options: { durability?: 'strict' | 'portable' } = {}): Promise<string> {
         const durability = options.durability ?? 'strict';
@@ -367,13 +411,7 @@ export class Client {
                 catch (error) {
                     if ((error as NodeJS.ErrnoException).code !== 'EEXIST')
                         throw error;
-                    const info = await fs.lstat(destination);
-                    if (!info.isFile())
-                        throw new ValidationError('destination is not a regular file');
-                    const existing = createHash('sha256');
-                    for await (const chunk of createReadStream(destination))
-                        existing.update(chunk);
-                    if (existing.digest('hex') !== artifact.sha256)
+                    if (!await sameContent(destination, artifact.sha256))
                         throw new ValidationError('immutable download conflict');
                 }
                 await fs.unlink(temporary);

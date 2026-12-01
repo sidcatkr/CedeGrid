@@ -360,6 +360,10 @@ const AWAIT_RETRY_MAX: Duration = Duration::from_secs(30);
 /// After an unchanged answer that was not held (the coordinator's waiter cap), the next wait:
 /// the default heartbeat interval, which then finds the work anyway.
 const AWAIT_UNHELD: Duration = Duration::from_secs(2);
+/// The shortest time from one wait to the next when the answer changed at once. The arrival
+/// is passed on first, so this delays nothing; it keeps a coordinator whose generation moves
+/// on every answer from making the agent ask as fast as the network allows.
+const AWAIT_CHANGED_GAP: Duration = Duration::from_millis(100);
 
 /// What the agent loop and its wait for work share (006 SC-001).
 #[derive(Debug, Default)]
@@ -410,6 +414,8 @@ where
                 // An unchanged answer that came at once was not held: ask again later.
                 if unchanged && asked.elapsed() < AWAIT_RETRY_MIN {
                     tokio::time::sleep(AWAIT_UNHELD).await;
+                } else if let Some(gap) = AWAIT_CHANGED_GAP.checked_sub(asked.elapsed()) {
+                    tokio::time::sleep(gap).await;
                 }
             }
             _ => {

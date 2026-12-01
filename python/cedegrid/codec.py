@@ -11,9 +11,16 @@ def integer(value, name="integer", minimum=0, maximum=U64_MAX):
         raise ValidationError(f"{name} must be an integer in {minimum}..{maximum}")
     return value
 
+#: The longest integer token in range: 20 digits, or a sign and 19.
+INTEGER_TOKEN_MAX = 20
+
 def _int(token):
     if token == "-0":
         return -0.0
+    # Refused by length before it is converted: converting a huge token costs time the
+    # request deadline cannot interrupt.
+    if len(token) > INTEGER_TOKEN_MAX:
+        raise ValidationError(f"JSON integer must be an integer in {I64_MIN}..{U64_MAX}")
     return integer(int(token), "JSON integer", I64_MIN, U64_MAX)
 
 def _float(token):
@@ -38,7 +45,7 @@ def parse_json(value):
                           object_pairs_hook=_pairs)
         validate_json(result)
         return result
-    except (ValueError, TypeError, UnicodeError) as error:
+    except (ValueError, TypeError, UnicodeError, RecursionError) as error:
         if isinstance(error, ValidationError):
             raise
         raise ValidationError("invalid JSON", cause=error) from error

@@ -469,7 +469,18 @@ Packaging correction (private evidence retained outside this source review).
   operator or one particular node. A CA signature alone does not grant a role.
   Redirects, built-in public CA roots, plaintext URLs and unauthenticated listeners
   are disabled. Request bodies/chunks, handshake time and concurrent connections
-  are bounded. Node roles cannot submit jobs, change pools, or act for other nodes.
+  are bounded. TLS handshakes in progress have a budget of their own (64 in all, 8 per
+  source address, the oldest giving way to a new one), so a peer without a certificate
+  holds none of the 64 connections allowed clients are served on. One client certificate
+  holds at most 16 of those. A connection takes requests for 60 s and is dropped 15 s
+  later, whatever it is doing. The server speaks HTTP/1 only. Node roles cannot submit
+  jobs, change pools, or act for other nodes.
+- A node certificate is bounded in what it can leave behind: at most one report's worth
+  (2048) of allocations the ledger does not know, at most eight uploads per attempt begun
+  and not committed, and a failure detail of 4096 bytes. Uploads of attempts that can no
+  longer commit give their reserved room back when the artifact quota is reached. A heartbeat
+  reply carries offers up to the client's reply limit and leaves the rest for the next
+  one. Only a task's current attempt counts as one of its pool's workers.
 - `src/coordinator.rs` runs one exclusively locked coordinator on the existing
   SQLite store, retaining its filesystem/version/WAL/FULL safeguards and original
   `tasks`/`assignments` ledger. Additive tables contain specifications, node reports,
@@ -596,7 +607,9 @@ cedegrid resume --deployment operator.toml --task-id released-task
 cedegrid rpc --deployment operator.toml --request request.json
 ```
 
-`resume` cannot override retained uncertainty. An unsafe task additionally requires
+`resume` cannot override retained uncertainty. It also takes a task that is still assigned
+once its node released the attempt, for a node that reported the release and never sent a
+result or a failure. An unsafe task additionally requires
 `--side-effects-reconciled`; this is a declaration by the authorized operator, not
 an automatic inference that the workload had no external side effects. Replaying
 an unchanged `submit` after a lost ACK is safe. Do not manually modify SQLite rows.
