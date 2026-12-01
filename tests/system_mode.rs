@@ -5458,6 +5458,7 @@ c.submit('{job}', 'pool', [t])
     fn closing_a_lowering_takes_the_floor_away_in_a_real_unit() {
         use cedegrid::broker::moves::HostCgroupFs;
         use cedegrid::broker::oom::{FoundUnit, OomLoop, PidfdAccess, ScoredUnit, unit_pids};
+        use cedegrid::broker::units::UnitKind;
         assert!(enabled(), "{GATE}");
         install();
         stop_units(MEMBER);
