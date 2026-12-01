@@ -2536,6 +2536,166 @@ pub fn now_ms() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 
+/// Connections of allowed client certificates served at once.
+const MAX_CONNECTIONS: usize = 64;
+
+/// Connections one client certificate may hold at once, so one certificate never holds them
+/// all.
+const MAX_CONNECTIONS_PER_CLIENT: usize = 16;
+
+/// TLS handshakes in progress at once. They have a budget of their own: a peer without a
+/// certificate never takes a slot an allowed client is served on.
+const MAX_HANDSHAKES: usize = 64;
+
+/// Handshakes one source may have in progress at once.
+const MAX_HANDSHAKES_PER_SOURCE: usize = 8;
+
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long one connection takes new requests.
+const CONNECTION_LIFETIME: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long a request in flight has to end once its connection's lifetime is over. It covers
+/// the longest held wait for work; after it the connection is dropped, whatever it is doing.
+const CONNECTION_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// What a waiting handshake counts against: an IPv4 address, or an IPv6 /64, which one host
+/// commonly has whole.
+fn handshake_source(address: std::net::IpAddr) -> [u8; 16] {
+    match address.to_canonical() {
+        std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+        std::net::IpAddr::V6(v6) => {
+            let mut octets = v6.octets();
+            octets[8..].fill(0);
+            octets
+        }
+    }
+}
+
+/// The TLS handshakes in progress, oldest first. A new one always gets in: where its source
+/// already has its share the source's oldest gives way, and where the total is reached the
+/// oldest of all does. A peer that opens connections and never finishes a handshake therefore
+/// only ever displaces waiting handshakes, its own first, and one that completes in its normal
+/// few milliseconds is not the oldest for long.
+#[derive(Default)]
+struct Handshakes {
+    waiting: std::sync::Mutex<HandshakeQueue>,
+}
+
+#[derive(Default)]
+struct HandshakeQueue {
+    next: u64,
+    entries: std::collections::VecDeque<(u64, [u8; 16], tokio::sync::oneshot::Sender<()>)>,
+}
+
+/// One handshake's place in the queue, given up when dropped.
+struct HandshakePlace {
+    handshakes: Arc<Handshakes>,
+    id: u64,
+}
+
+impl Drop for HandshakePlace {
+    fn drop(&mut self) {
+        let mut waiting = self
+            .handshakes
+            .waiting
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        waiting.entries.retain(|(id, _, _)| *id != self.id);
+    }
+}
+
+impl Handshakes {
+    /// Takes a place for a handshake from `source`. The receiver fires when a newer handshake
+    /// displaces this one.
+    fn enter(
+        self: &Arc<Self>,
+        source: [u8; 16],
+    ) -> (HandshakePlace, tokio::sync::oneshot::Receiver<()>) {
+        let mut waiting = self
+            .waiting
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let own = waiting
+            .entries
+            .iter()
+            .filter(|(_, from, _)| *from == source)
+            .count();
+        let displaced = if own >= MAX_HANDSHAKES_PER_SOURCE {
+            waiting
+                .entries
+                .iter()
+                .position(|(_, from, _)| *from == source)
+        } else if waiting.entries.len() >= MAX_HANDSHAKES {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some((_, _, displace)) = displaced.and_then(|index| waiting.entries.remove(index)) {
+            // A handshake that just ended has no receiver left; nothing to do then.
+            let _ = displace.send(());
+        }
+        let id = waiting.next;
+        waiting.next = waiting.next.wrapping_add(1);
+        let (displace, displaced) = tokio::sync::oneshot::channel();
+        waiting.entries.push_back((id, source, displace));
+        (
+            HandshakePlace {
+                handshakes: Arc::clone(self),
+                id,
+            },
+            displaced,
+        )
+    }
+}
+
+/// Connections held per client certificate fingerprint.
+#[derive(Default)]
+struct ClientShares {
+    held: std::sync::Mutex<std::collections::BTreeMap<String, usize>>,
+}
+
+/// One connection's share of its client's, given back when dropped.
+struct ClientShare {
+    shares: Arc<ClientShares>,
+    fingerprint: String,
+}
+
+impl Drop for ClientShare {
+    fn drop(&mut self) {
+        let mut held = self
+            .shares
+            .held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = held.get_mut(&self.fingerprint) {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(&self.fingerprint);
+            }
+        }
+    }
+}
+
+impl ClientShares {
+    /// One more connection for this client, or `None` when it holds its share.
+    fn take(self: &Arc<Self>, fingerprint: &str) -> Option<ClientShare> {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = held.entry(fingerprint.to_owned()).or_default();
+        if *count >= MAX_CONNECTIONS_PER_CLIENT {
+            return None;
+        }
+        *count += 1;
+        Some(ClientShare {
+            shares: Arc::clone(self),
+            fingerprint: fingerprint.to_owned(),
+        })
+    }
+}
+
 /// Mandatory mTLS before HTTP. The leaf fingerprint binds every request to its role.
 pub async fn serve(config: CoordinatorConfig) -> Result<()> {
     use axum::{Extension, Json, Router, body::Bytes, extract::DefaultBodyLimit, routing::post};
@@ -2572,23 +2732,30 @@ pub async fn serve(config: CoordinatorConfig) -> Result<()> {
     let state = Arc::new(Mutex::new(Coordinator::open(config)?));
     let waiters = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
-    let concurrency = Arc::new(tokio::sync::Semaphore::new(64));
+    let concurrency = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let handshakes = Arc::new(Handshakes::default());
+    let clients = Arc::new(ClientShares::default());
     loop {
-        let (stream, _) = accept_retrying(|| listener.accept()).await;
-        let Ok(permit) = concurrency.clone().try_acquire_owned() else {
-            drop(stream);
-            continue;
-        };
+        let (stream, peer) = accept_retrying(|| listener.accept()).await;
+        let (place, displaced) = handshakes.enter(handshake_source(peer.ip()));
         let acceptor = acceptor.clone();
         let allow = allow.clone();
         let state = state.clone();
         let waiters = waiters.clone();
+        let concurrency = concurrency.clone();
+        let clients = clients.clone();
         tokio::spawn(async move {
-            let _permit = permit;
-            let Ok(Ok(tls)) =
-                tokio::time::timeout(std::time::Duration::from_secs(5), acceptor.accept(stream))
-                    .await
-            else {
+            let handshake = async {
+                tokio::select! {
+                    tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => {
+                        tls.ok()?.ok()
+                    }
+                    _ = displaced => None,
+                }
+            };
+            let tls = handshake.await;
+            drop(place);
+            let Some(tls) = tls else {
                 return;
             };
             let Some(cert) = tls.get_ref().1.peer_certificates().and_then(|c| c.first()) else {
@@ -2596,6 +2763,13 @@ pub async fn serve(config: CoordinatorConfig) -> Result<()> {
             };
             let fingerprint = hex::encode(Sha256::digest(cert.as_ref()));
             let Some(principal) = allow.get(&fingerprint).cloned() else {
+                return;
+            };
+            // Only an allowed certificate takes one of the served slots, within its share.
+            let Some(_share) = clients.take(&fingerprint) else {
+                return;
+            };
+            let Ok(_permit) = concurrency.try_acquire_owned() else {
                 return;
             };
             let app = Router::new()
@@ -2655,7 +2829,9 @@ pub async fn serve(config: CoordinatorConfig) -> Result<()> {
                 .layer(Extension(waiters))
                 .layer(DefaultBodyLimit::max(3 * 1024 * 1024));
             let io = TokioIo::new(tls);
-            let mut builder = Builder::new(TokioExecutor::new());
+            // HTTP/1 only: one request at a time per connection, so the connection limits
+            // also bound the requests in flight.
+            let mut builder = Builder::new(TokioExecutor::new()).http1_only();
             builder
                 .http1()
                 .timer(TokioTimer::new())
@@ -2664,9 +2840,10 @@ pub async fn serve(config: CoordinatorConfig) -> Result<()> {
             tokio::pin!(connection);
             tokio::select! {
                 _ = &mut connection => {}
-                _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
+                _ = tokio::time::sleep(CONNECTION_LIFETIME) => {
                     connection.as_mut().graceful_shutdown();
-                    let _ = connection.await;
+                    // A request in flight, or one whose body never comes, ends with the grace.
+                    let _ = tokio::time::timeout(CONNECTION_GRACE, connection).await;
                 }
             }
         });
@@ -2703,9 +2880,16 @@ pub async fn wait_for_work(
         waiting.fetch_sub(1, Ordering::SeqCst);
         return seen;
     }
+    // Given back when this future is dropped too, as when the node disconnects mid-wait.
+    struct Held<'a>(&'a std::sync::atomic::AtomicUsize);
+    impl Drop for Held<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let _held = Held(waiting);
     // A closed channel means the coordinator is going away: answer with what was seen.
     let _ = tokio::time::timeout(wait, work.changed()).await;
-    waiting.fetch_sub(1, Ordering::SeqCst);
     *work.borrow()
 }
 
@@ -2797,5 +2981,103 @@ mod tests {
         .await;
         assert_eq!(accepted, 7);
         assert!(results.next().is_none());
+    }
+
+    /// A new handshake always gets a place. One source's ninth displaces that source's oldest
+    /// and nobody else's; past the total, the oldest of all gives way. A place is given up
+    /// when its handshake ends.
+    #[test]
+    fn a_new_handshake_displaces_only_the_oldest_waiting_one() {
+        use super::{Handshakes, MAX_HANDSHAKES, MAX_HANDSHAKES_PER_SOURCE, handshake_source};
+        use std::sync::Arc;
+        let source = |last: u8| handshake_source(std::net::IpAddr::from([192, 0, 2, last]));
+        let handshakes = Arc::new(Handshakes::default());
+        let waiting = |handshakes: &Handshakes| handshakes.waiting.lock().unwrap().entries.len();
+        let (_other, mut other_displaced) = handshakes.enter(source(1));
+        let mut flood: Vec<_> = (0..MAX_HANDSHAKES_PER_SOURCE)
+            .map(|_| handshakes.enter(source(2)))
+            .collect();
+        assert!(
+            flood
+                .iter_mut()
+                .all(|(_, displaced)| displaced.try_recv().is_err())
+        );
+        // The ninth from the flooding source displaces its own oldest, not the other source.
+        let (_ninth, _) = handshakes.enter(source(2));
+        assert!(flood[0].1.try_recv().is_ok());
+        assert!(flood[1].1.try_recv().is_err());
+        assert!(other_displaced.try_recv().is_err());
+        assert_eq!(waiting(&handshakes), MAX_HANDSHAKES_PER_SOURCE + 1);
+        // Many sources fill the total: the next one displaces the oldest of all.
+        let mut many: Vec<_> = (10..)
+            .map(|last| handshakes.enter(source(last)))
+            .take(MAX_HANDSHAKES - MAX_HANDSHAKES_PER_SOURCE - 1)
+            .collect();
+        assert_eq!(waiting(&handshakes), MAX_HANDSHAKES);
+        assert!(other_displaced.try_recv().is_err());
+        let (newest, mut newest_displaced) = handshakes.enter(source(200));
+        assert!(other_displaced.try_recv().is_ok());
+        assert!(newest_displaced.try_recv().is_err());
+        assert_eq!(waiting(&handshakes), MAX_HANDSHAKES);
+        // A finished handshake leaves the queue: only the ninth is still waiting, since the
+        // first source's was displaced.
+        drop(newest);
+        many.clear();
+        flood.clear();
+        assert_eq!(waiting(&handshakes), 1);
+        // One host's IPv6 addresses in a /64 count as one source.
+        let v6 = |last: u16| {
+            handshake_source(std::net::IpAddr::from([0x2001, 0xdb8, 0, 1, 0, 0, 0, last]))
+        };
+        assert_eq!(v6(1), v6(2));
+        assert_ne!(
+            v6(1),
+            handshake_source(std::net::IpAddr::from([0x2001, 0xdb8, 0, 2, 0, 0, 0, 1]))
+        );
+    }
+
+    /// One client certificate holds at most its share of connections, and a closed
+    /// connection gives its place back.
+    #[test]
+    fn a_client_holds_at_most_its_share_of_connections() {
+        use super::{ClientShares, MAX_CONNECTIONS_PER_CLIENT};
+        use std::sync::Arc;
+        let shares = Arc::new(ClientShares::default());
+        let mut held: Vec<_> = (0..MAX_CONNECTIONS_PER_CLIENT)
+            .map(|_| shares.take("aa").unwrap())
+            .collect();
+        assert!(shares.take("aa").is_none());
+        assert!(shares.take("bb").is_some());
+        held.pop();
+        assert!(shares.take("aa").is_some());
+        held.clear();
+        assert!(shares.held.lock().unwrap().is_empty());
+    }
+
+    /// A node that disconnects in the middle of a held wait gives its place back, so held
+    /// waits never run out for good.
+    #[tokio::test]
+    async fn a_dropped_wait_for_work_gives_its_place_back() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_work, receiver) = tokio::sync::watch::channel(5u64);
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let held = {
+            let waiting = waiting.clone();
+            tokio::spawn(async move {
+                super::wait_for_work(receiver, 5, std::time::Duration::from_secs(60), &waiting)
+                    .await
+            })
+        };
+        for _ in 0..200 {
+            if waiting.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(waiting.load(Ordering::SeqCst), 1);
+        held.abort();
+        assert!(held.await.unwrap_err().is_cancelled());
+        assert_eq!(waiting.load(Ordering::SeqCst), 0);
     }
 }

@@ -235,6 +235,19 @@ async fn real_mtls_rejects_missing_unlisted_and_wrong_role_certificates() {
             .await
             .is_err()
     );
+    // Connections that never start a handshake hold no slot an allowed client is served on:
+    // with a hundred of them open, a new client still gets its answer.
+    let idle: Vec<std::net::TcpStream> = (0..100)
+        .map(|_| std::net::TcpStream::connect(address).unwrap())
+        .collect();
+    for _ in 0..3 {
+        let fresh = RpcClient::new(&endpoint, &operator).unwrap();
+        fresh
+            .request(&Request::Status { job_id: None })
+            .await
+            .expect("an allowed client is served beside idle connections");
+    }
+    drop(idle);
     drop((client, nodeclient, outsiderclient, nocert, wrong_hostname));
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());

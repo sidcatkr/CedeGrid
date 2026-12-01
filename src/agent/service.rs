@@ -185,6 +185,9 @@ fn authorization_reply(
                 .saturating_sub(requested.elapsed().as_millis() as u64);
             if remaining_ms > 0 {
                 let seq = lease.sequence;
+                // A drain lease authorizes nothing: the supervisor refuses it and the run
+                // never starts, so no grant started either.
+                let granted = !lease.drain && seq > 0;
                 let _ = send(
                     slot,
                     &Control::Authorize {
@@ -194,7 +197,9 @@ fn authorization_reply(
                 );
                 slot.sequence = seq;
                 slot.last_renew = Instant::now();
-                record_started_grant(state_dir, slot)?;
+                if granted {
+                    record_started_grant(state_dir, slot)?;
+                }
             }
         }
         result => {
