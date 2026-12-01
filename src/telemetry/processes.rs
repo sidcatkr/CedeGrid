@@ -86,9 +86,25 @@ pub(super) fn parse_global(stat: &str) -> Option<(u64, u64, u64)> {
     Some((total?, cpus, boot?))
 }
 
+/// How much of a command line is read for a marker: a supervisor's program, subcommand, spec
+/// path and marker fit many times over.
+const CMDLINE_HEAD_BYTES: u64 = 64 * 1024;
+
+/// At most the first `limit` bytes of a file.
+fn read_head(path: &str, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(bytes)
+}
+
 /// The real user ID from `/proc/<pid>/status`.
 fn status_uid(pid: u32) -> Option<u32> {
-    std::fs::read_to_string(format!("/proc/{pid}/status"))
+    crate::kernel::read_text_lossy(format!("/proc/{pid}/status"))
         .ok()?
         .lines()
         .find_map(|line| line.strip_prefix("Uid:"))?
@@ -109,9 +125,6 @@ pub(super) struct ProcessTable {
     uids: BTreeMap<(u32, u64), Option<u32>>,
     /// CedeGrid supervisors' markers, read once per PID and start time (006 FR-001).
     markers: BTreeMap<(u32, u64), Option<crate::execution_model::WorkMarker>>,
-    /// Whether the last sample listed an MPS control daemon or server, by command name, as
-    /// sysinfo's process names gave it.
-    pub(super) mps: bool,
     clock_hz: u64,
     page_bytes: u64,
     uid_reads: u64,
@@ -132,7 +145,6 @@ impl ProcessTable {
             round: 0,
             uids: BTreeMap::new(),
             markers: BTreeMap::new(),
-            mps: false,
             clock_hz: u64::try_from(hz).ok().filter(|hz| *hz > 0)?,
             page_bytes: u64::try_from(page).ok().filter(|page| *page > 0)?,
             uid_reads: 0,
@@ -148,7 +160,11 @@ impl ProcessTable {
         let entries = std::fs::read_dir("/proc").ok()?;
         let mut next = BTreeMap::new();
         let mut samples = Vec::new();
-        let mut mps = false;
+        let now_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| {
+                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+            });
         // On a System mode host only work inside the broker's units counts (006 FR-003).
         let system_mode = std::path::Path::new(crate::broker::SOCKET_PATH).exists();
         for entry in entries {
@@ -169,7 +185,7 @@ impl ProcessTable {
                 samples.push(sample.clone());
                 continue;
             }
-            let line = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            let line = match crate::kernel::read_text_lossy(format!("/proc/{pid}/stat")) {
                 Ok(line) => line,
                 // Out of descriptors: the rest of the table would read as gone.
                 Err(error) if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
@@ -185,7 +201,6 @@ impl ProcessTable {
                 .split_once('(')
                 .and_then(|(_, rest)| rest.rsplit_once(')'))
                 .map(|(command, _)| command);
-            mps |= command.is_some_and(is_mps_process);
             let cpu = match self.previous.get(&pid) {
                 Some((start, ticks, at)) if *start == fields.start_ticks => cpu_millicores(
                     fields.cpu_ticks.saturating_sub(*ticks),
@@ -210,9 +225,13 @@ impl ProcessTable {
             let marker = match (command, uid) {
                 (Some(command), Some(uid)) if command.starts_with("cedegrid") => {
                     *self.markers.entry(key).or_insert_with(|| {
-                        let marker = supervisor_marker(
-                            &std::fs::read(format!("/proc/{pid}/cmdline")).ok()?,
-                        )?;
+                        // Another account's process chooses its command line, so only its
+                        // start is read, and its arrival is kept between boot and now.
+                        let marker = supervisor_marker(&read_head(
+                            &format!("/proc/{pid}/cmdline"),
+                            CMDLINE_HEAD_BYTES,
+                        )?)?
+                        .bounded(boot.saturating_mul(1000), now_unix_ms);
                         (!system_mode
                             || std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
                                 .is_ok_and(|cgroup| in_broker_unit(&cgroup, uid)))
@@ -244,7 +263,6 @@ impl ProcessTable {
         self.markers
             .retain(|(pid, start), _| next.get(pid).is_some_and(|(s, _, _)| s == start));
         self.previous = next;
-        self.mps = mps;
         Some(samples)
     }
 

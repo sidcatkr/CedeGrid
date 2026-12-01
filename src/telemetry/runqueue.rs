@@ -113,6 +113,8 @@ struct Thread {
     at_ns: u64,
     /// Its wait over the last two readings, in millicores.
     rate: u64,
+    /// Whether `rate` comes from two readings; a thread read once has no wait yet.
+    measured: bool,
 }
 
 #[derive(Debug)]
@@ -120,11 +122,22 @@ pub(super) struct RunQueue {
     root: PathBuf,
     /// Each thread by process ID, process start and thread ID, so a reused ID starts again.
     threads: BTreeMap<(u32, u64, u32), Thread>,
-    /// Where the next scan starts, as a position in process ID order.
-    cursor: usize,
+    /// Where each user's next scan starts, as a position in its processes' ID order.
+    cursors: BTreeMap<u32, usize>,
+    /// Which user the next scan serves first, so a bound smaller than the number of users
+    /// still reaches every user.
+    first_user: usize,
     /// Where the next read of a process's threads starts, as a position in thread ID order, for
     /// a process with more threads than one scan reads.
     thread_cursor: BTreeMap<(u32, u64), usize>,
+}
+
+/// What one pass over a user's processes did.
+struct Pass {
+    /// Threads read.
+    read: usize,
+    /// Processes read to the end.
+    finished: usize,
 }
 
 impl RunQueue {
@@ -132,15 +145,18 @@ impl RunQueue {
         Self {
             root: root.into(),
             threads: BTreeMap::new(),
-            cursor: 0,
+            cursors: BTreeMap::new(),
+            first_user: 0,
             thread_cursor: BTreeMap::new(),
         }
     }
 
     /// One scan of `processes`, each as process ID, start and user ID, reading at most
-    /// `max_threads` threads at `now_ns` (monotonic). A thread first read, or whose run delay
+    /// `max_threads` threads at `now_ns` (monotonic). The bound is split evenly between the
+    /// users, and what a user with few threads leaves goes to those with more: one user's
+    /// many threads never take another user's turn. A thread first read, or whose run delay
     /// went back, has no wait yet; a thread no longer listed is dropped. Every user with a
-    /// process gets an entry; its wait is None while none of its threads could be read.
+    /// process gets an entry; its wait is None until one of its threads was read twice.
     pub(super) fn sample(
         &mut self,
         processes: &[(u32, u64, u32)],
@@ -157,21 +173,108 @@ impl RunQueue {
         self.threads
             .retain(|(pid, start, _), _| live.contains(&(*pid, *start)));
         self.thread_cursor.retain(|key, _| live.contains(key));
+        let mut by_user: BTreeMap<u32, Vec<(u32, u64)>> = BTreeMap::new();
+        for (pid, start, uid) in &processes {
+            by_user.entry(*uid).or_default().push((*pid, *start));
+        }
+        self.cursors.retain(|uid, _| by_user.contains_key(uid));
+        let users: Vec<u32> = by_user.keys().copied().collect();
+        let share = (max_threads / users.len().max(1)).max(1);
+        let mut left = max_threads;
         let mut unreadable: BTreeSet<u32> = BTreeSet::new();
+        let first = if users.is_empty() {
+            0
+        } else {
+            self.first_user % users.len()
+        };
+        // Each user's share first. A user with more to read comes back for what is left.
+        let mut more: Vec<(u32, usize)> = Vec::new();
+        let mut served = 0usize;
+        for offset in 0..users.len() {
+            if left == 0 {
+                break;
+            }
+            let uid = users[(first + offset) % users.len()];
+            let list = &by_user[&uid];
+            let pass = self.scan_user(
+                uid,
+                list,
+                list.len(),
+                share.min(left),
+                now_ns,
+                &mut unreadable,
+            );
+            left -= pass.read;
+            served += 1;
+            if pass.finished < list.len() {
+                more.push((uid, list.len() - pass.finished));
+            }
+        }
+        if !users.is_empty() {
+            self.first_user = (first + served) % users.len();
+        }
+        for (uid, unread) in more {
+            if left == 0 {
+                break;
+            }
+            // Only the processes this scan has not finished, so no thread is read twice.
+            let pass = self.scan_user(uid, &by_user[&uid], unread, left, now_ns, &mut unreadable);
+            left -= pass.read;
+        }
+        let uid_of: BTreeMap<(u32, u64), u32> = processes
+            .iter()
+            .map(|(pid, start, uid)| ((*pid, *start), *uid))
+            .collect();
+        let mut wait: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut waiting: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        for ((pid, start, _), thread) in &self.threads {
+            let Some(uid) = uid_of.get(&(*pid, *start)) else {
+                continue;
+            };
+            if !thread.measured {
+                continue;
+            }
+            let sum = wait.entry(*uid).or_default();
+            *sum = sum.saturating_add(thread.rate);
+            if thread.rate > 0 {
+                waiting.entry(*uid).or_default().insert(*pid);
+            }
+        }
+        let mut result = BTreeMap::new();
+        for uid in users {
+            let allowed = waiting.get(&uid).map_or(Some(BTreeSet::new()), |pids| {
+                pids.iter().try_fold(BTreeSet::new(), |mut cpus, pid| {
+                    cpus.extend(self.allowed_cpus(*pid)?);
+                    Some(cpus)
+                })
+            });
+            result.insert(uid, (wait.get(&uid).copied(), allowed));
+        }
+        result
+    }
+
+    /// Reads up to `budget` threads of one user's processes, from where its last pass
+    /// stopped, over at most `visits` processes. A process with more threads than the budget
+    /// is read in turns, and the next pass resumes in it (003 SC-009).
+    fn scan_user(
+        &mut self,
+        uid: u32,
+        processes: &[(u32, u64)],
+        visits: usize,
+        budget: usize,
+        now_ns: u64,
+        unreadable: &mut BTreeSet<u32>,
+    ) -> Pass {
         let count = processes.len();
+        let first = self.cursors.get(&uid).copied().unwrap_or(0) % count.max(1);
         let mut read = 0usize;
-        let mut visited = 0usize;
-        let first = if count == 0 { 0 } else { self.cursor % count };
-        // The bound counts threads, not processes: a process with more threads than a scan
-        // reads is read in turns, from where the last scan stopped, so one process with 10,000
-        // threads costs no more than the bound (003 SC-009).
-        let mut partial = false;
-        while visited < count && read < max_threads {
-            let (pid, start, uid) = processes[(first + visited) % count];
-            visited += 1;
+        let mut finished = 0usize;
+        while finished < visits.min(count) && read < budget {
+            let (pid, start) = processes[(first + finished) % count];
             let Ok(entries) = std::fs::read_dir(self.root.join(pid.to_string()).join("task"))
             else {
                 unreadable.insert(uid);
+                finished += 1;
                 continue;
             };
             let mut tids: Vec<u32> = entries
@@ -182,8 +285,8 @@ impl RunQueue {
             let listed: BTreeSet<u32> = tids.iter().copied().collect();
             let from =
                 self.thread_cursor.get(&(pid, start)).copied().unwrap_or(0) % tids.len().max(1);
-            // From the cursor to the end of the list at most; the next scan goes on from there.
-            let take = (tids.len() - from).min(max_threads - read);
+            // From the cursor to the end of the list at most; the next pass goes on from there.
+            let take = (tids.len() - from).min(budget - read);
             for tid in &tids[from..from + take] {
                 read += 1;
                 let path = self
@@ -199,11 +302,12 @@ impl RunQueue {
                     continue;
                 };
                 let key = (pid, start, *tid);
-                let rate = match self.threads.get(&key) {
-                    Some(last) if delay_ns >= last.delay_ns && now_ns > last.at_ns => {
-                        (delay_ns - last.delay_ns).saturating_mul(1000) / (now_ns - last.at_ns)
-                    }
-                    _ => 0,
+                let (rate, measured) = match self.threads.get(&key) {
+                    Some(last) if delay_ns >= last.delay_ns && now_ns > last.at_ns => (
+                        (delay_ns - last.delay_ns).saturating_mul(1000) / (now_ns - last.at_ns),
+                        true,
+                    ),
+                    _ => (0, false),
                 };
                 self.threads.insert(
                     key,
@@ -211,65 +315,31 @@ impl RunQueue {
                         delay_ns,
                         at_ns: now_ns,
                         rate,
+                        measured,
                     },
                 );
-            }
-            if from + take < tids.len() {
-                self.thread_cursor.insert((pid, start), from + take);
-                partial = true;
-            } else {
-                self.thread_cursor.remove(&(pid, start));
             }
             // A thread the process no longer lists has exited.
             self.threads
                 .retain(|(p, s, tid), _| (*p, *s) != (pid, start) || listed.contains(tid));
-        }
-        // A process left part read is where the next scan resumes.
-        if partial {
-            visited -= 1;
-        }
-        self.cursor = if count == 0 {
-            0
-        } else {
-            (first + visited) % count
-        };
-        let uid_of: BTreeMap<(u32, u64), u32> = processes
-            .iter()
-            .map(|(pid, start, uid)| ((*pid, *start), *uid))
-            .collect();
-        let mut wait: BTreeMap<u32, u64> = BTreeMap::new();
-        let mut waiting: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-        for ((pid, start, _), thread) in &self.threads {
-            let Some(uid) = uid_of.get(&(*pid, *start)) else {
-                continue;
-            };
-            let sum = wait.entry(*uid).or_default();
-            *sum = sum.saturating_add(thread.rate);
-            if thread.rate > 0 {
-                waiting.entry(*uid).or_default().insert(*pid);
+            if from + take < tids.len() {
+                // Part read: the next pass resumes in this process.
+                self.thread_cursor.insert((pid, start), from + take);
+                break;
             }
+            self.thread_cursor.remove(&(pid, start));
+            finished += 1;
         }
-        let mut result = BTreeMap::new();
-        for (_, _, uid) in &processes {
-            let millicores = wait
-                .get(uid)
-                .copied()
-                .or_else(|| (!unreadable.contains(uid)).then_some(0));
-            let allowed = waiting.get(uid).map_or(Some(BTreeSet::new()), |pids| {
-                pids.iter().try_fold(BTreeSet::new(), |mut cpus, pid| {
-                    cpus.extend(self.allowed_cpus(*pid)?);
-                    Some(cpus)
-                })
-            });
-            result.insert(*uid, (millicores, allowed));
+        if count > 0 {
+            self.cursors.insert(uid, (first + finished) % count);
         }
-        result
+        Pass { read, finished }
     }
 
     /// A process's `Cpus_allowed_list`, read only.
     fn allowed_cpus(&self, pid: u32) -> Option<BTreeSet<u32>> {
         let status =
-            std::fs::read_to_string(self.root.join(pid.to_string()).join("status")).ok()?;
+            crate::kernel::read_text_lossy(self.root.join(pid.to_string()).join("status")).ok()?;
         parse_cpu_list(
             status
                 .lines()
@@ -339,8 +409,9 @@ mod tests {
         allowed(root, 20, "2");
         let processes = [(10, 1, 1500), (20, 7, 1600)];
         let mut queue = RunQueue::new(root);
+        // One reading says nothing about wait yet: unknown, not zero.
         let first = queue.sample(&processes, 100, 1_000_000_000);
-        assert_eq!(first[&1500], (Some(0), Some(BTreeSet::new())));
+        assert_eq!(first[&1500], (None, Some(BTreeSet::new())));
         // A second later: 500 ms and 250 ms of wait for the first user, none for the second.
         thread(root, 10, 10, 500_000_000);
         thread(root, 10, 11, 250_000_000);
@@ -352,7 +423,8 @@ mod tests {
         fs::remove_dir_all(root.join("10/task/11")).unwrap();
         thread(root, 10, 10, 100);
         let third = queue.sample(&processes, 100, 3_000_000_000);
-        assert_eq!(third[&1500].0, Some(0));
+        assert_eq!(third[&1500].0, None);
+        assert_eq!(third[&1600].0, Some(0));
     }
 
     /// A waiting process whose `Cpus_allowed_list` cannot be read leaves its user's CPUs
@@ -402,7 +474,8 @@ mod tests {
     }
 
     /// The bound counts threads within a process too: one process with more threads than a scan
-    /// reads is read in turns, and the next scan resumes in it (003 SC-009).
+    /// reads is read in turns, and the next scan resumes in it (003 SC-009). Another user's
+    /// threads do not wait for it: each user has its share of every scan.
     #[test]
     fn a_process_with_many_threads_is_read_in_turns_within_the_bound() {
         let dir = tempfile::tempdir().unwrap();
@@ -414,25 +487,43 @@ mod tests {
         let processes = [(10, 1, 1500), (20, 1, 1600)];
         let mut queue = RunQueue::new(root);
         let mut seen = BTreeSet::new();
-        for second in 1..=4u64 {
-            let before = queue.threads.len();
-            queue.sample(&processes, 3, second * 1_000_000_000);
-            assert!(
-                queue.threads.len() - before <= 3,
-                "scan {second} read more than the bound"
-            );
+        for second in 1..=5u64 {
+            let before: BTreeSet<_> = queue.threads.keys().copied().collect();
+            let result = queue.sample(&processes, 3, second * 1_000_000_000);
+            let new = queue
+                .threads
+                .keys()
+                .filter(|key| !before.contains(key))
+                .count();
+            assert!(new <= 3, "scan {second} read more than the bound");
             seen.extend(queue.threads.keys().map(|(_, _, tid)| *tid));
-            // Process 10 is still part read, so process 20 waits its turn.
-            if second < 4 {
-                assert!(
-                    !seen.contains(&20),
-                    "scan {second} moved on before process 10 was read"
-                );
-            }
+            // The second user's one thread is read in every scan, so its wait is known from
+            // the second scan on, while the first user's process is still part read.
+            assert!(
+                seen.contains(&20),
+                "scan {second} did not reach the second user"
+            );
+            assert_eq!(result[&1600].0.is_some(), second >= 2, "scan {second}");
         }
         assert!((100..110).all(|tid| seen.contains(&tid)), "{seen:?}");
-        queue.sample(&processes, 3, 5_000_000_000);
-        assert!(queue.threads.keys().any(|(pid, _, _)| *pid == 20));
+    }
+
+    /// With more users than the bound, the scan still reaches every user over later scans.
+    #[test]
+    fn a_bound_smaller_than_the_users_still_reaches_every_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let processes: Vec<(u32, u64, u32)> = (1..=5).map(|n| (n * 10, 1, 1500 + n)).collect();
+        for (pid, _, _) in &processes {
+            thread(root, *pid, *pid, 0);
+        }
+        let mut queue = RunQueue::new(root);
+        for second in 1..=3u64 {
+            queue.sample(&processes, 2, second * 1_000_000_000);
+            assert!(queue.threads.len() <= 2 * second as usize);
+        }
+        let read: BTreeSet<u32> = queue.threads.keys().map(|(pid, _, _)| *pid).collect();
+        assert_eq!(read, BTreeSet::from([10, 20, 30, 40, 50]));
     }
 
     #[test]

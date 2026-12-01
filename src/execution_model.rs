@@ -442,6 +442,17 @@ impl WorkMarker {
         })
     }
 
+    /// The marker with its arrival kept between the host's boot and now. A marker is its
+    /// process's own command line, so a claimed arrival before this boot or in the future is
+    /// not taken as given.
+    pub fn bounded(mut self, boot_unix_ms: u64, now_unix_ms: u64) -> Self {
+        self.arrival_unix_ms = self
+            .arrival_unix_ms
+            .max(boot_unix_ms)
+            .min(now_unix_ms.max(boot_unix_ms));
+        self
+    }
+
     /// Work in Performance or Aggressive on a resource is a protected first-comer's (FR-006).
     pub fn protected(mode: crate::contention::ContentionMode) -> bool {
         mode >= crate::contention::ContentionMode::Performance

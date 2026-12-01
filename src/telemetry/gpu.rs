@@ -46,7 +46,7 @@ pub fn external_gpu_process_identity(pid: u32) -> Option<ExternalGpuProcessIdent
             return None;
         }
         let native = crate::supervision::process_identity(pid, "external-gpu-identity", 0).ok()?;
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let status = crate::kernel::read_text_lossy(format!("/proc/{pid}/status")).ok()?;
         let uids: Vec<u32> = status
             .lines()
             .find_map(|line| line.strip_prefix("Uid:"))?
@@ -183,16 +183,38 @@ pub(super) fn own_only_interval(
             .is_some_and(|(now, baseline)| now <= baseline.saturating_add(evidence.tolerance_mib))
 }
 
-/// Whether an interval's unattributed memory becomes the own-only baseline: a
-/// measured or own-only interval, or one whose complete inventory lists nothing.
-/// Without the empty case, a device that starts empty could never be own-only.
+/// Whether an interval's unattributed memory becomes the own-only baseline: an interval
+/// measured from per-process samples, or one whose complete inventory lists nothing.
+/// Without the empty case, a device that starts empty could never be own-only. An own-only
+/// interval never sets it: it was judged against the baseline, so refreshing from it would let
+/// unattributed memory grow by the tolerance every interval.
 pub(super) fn sets_memory_baseline(
     own_only: bool,
     queries_ok: bool,
     listed: Option<&[u32]>,
     measured: bool,
 ) -> bool {
-    own_only || measured || (queries_ok && listed.is_some_and(<[u32]>::is_empty))
+    (measured && !own_only) || (queries_ok && listed.is_some_and(<[u32]>::is_empty))
+}
+
+/// The initial PID namespace as `/proc/self/ns/pid` names it: the kernel's fixed inode for it
+/// (`PROC_PID_INIT_INO`).
+#[cfg(target_os = "linux")]
+const INITIAL_PID_NAMESPACE: &str = "pid:[4026531836]";
+
+/// Whether this process is in the host's initial PID namespace. In any other, NVML lists only
+/// that namespace's processes, so a device is never read as holding own work only. A link
+/// that cannot be read is not the initial namespace.
+pub(super) fn in_initial_pid_namespace() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link("/proc/self/ns/pid")
+            .is_ok_and(|namespace| namespace.as_os_str() == INITIAL_PID_NAMESPACE)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
 }
 
 /// Consecutive healthy intervals with no external compute, per device.
@@ -400,12 +422,16 @@ pub(super) fn classify_activity(
 /// Listed external contexts that are background this interval (FR-021): a system account's user
 /// ID, one `is_user` rejects, per-process utilization readable from a fresh baseline (the query
 /// succeeds or reports no samples), and the context's average utilization below `min_percent`.
+/// A context with no sample this interval is background only once `long_unsampled` says its
+/// run without samples outlasted the sample age: NVML can skip a busy context for an
+/// interval, and until then its activity is unknown, never idle.
 pub(super) fn background_contexts(
     external: Option<&[u32]>,
     previous: Option<u64>,
     samples: &std::result::Result<Vec<ProcessUtilizationSample>, NvmlError>,
     uid_of: impl Fn(u32) -> Option<u32>,
     is_user: impl Fn(u32) -> bool,
+    long_unsampled: impl Fn(u32) -> bool,
     min_percent: u8,
 ) -> BTreeSet<u32> {
     let (Some(external), Some(previous)) = (external, previous) else {
@@ -426,17 +452,69 @@ pub(super) fn background_contexts(
                 .filter(|s| s.pid == *pid && s.timestamp > previous)
                 .map(|s| u64::from(s.sm_util.min(100)))
                 .collect();
-            let average = fresh.iter().sum::<u64>() / (fresh.len() as u64).max(1);
+            if fresh.is_empty() {
+                return long_unsampled(*pid);
+            }
+            let average = fresh.iter().sum::<u64>() / fresh.len() as u64;
             average < u64::from(min_percent)
         })
         .collect()
+}
+
+/// The processes with a fresh sample of GPU compute that no list names and that are not own
+/// work: each ran on the device in this interval and exited before the listing, so the
+/// listing alone would read the device as unused by others (FR-021).
+pub(super) fn sampled_unlisted(
+    listed_external: &[u32],
+    previous: Option<u64>,
+    samples: &std::result::Result<Vec<ProcessUtilizationSample>, NvmlError>,
+    own: impl Fn(u32) -> bool,
+) -> BTreeSet<u32> {
+    let (Some(previous), Ok(samples)) = (previous, samples) else {
+        return BTreeSet::new();
+    };
+    samples
+        .iter()
+        .filter(|sample| sample.timestamp > previous && sample.sm_util > 0 && sample.sm_util <= 100)
+        .map(|sample| sample.pid)
+        .filter(|pid| !listed_external.contains(pid) && !own(*pid))
+        .collect()
+}
+
+/// Notes which listed external contexts have a sample this interval and returns those whose
+/// run without one has outlasted `max_age`. `since` holds, per context, when it was last
+/// sampled or first listed, and forgets contexts no longer listed.
+pub(super) fn long_unsampled_contexts(
+    since: &mut BTreeMap<u32, std::time::Instant>,
+    external: &[u32],
+    previous: Option<u64>,
+    samples: &[ProcessUtilizationSample],
+    now: std::time::Instant,
+    max_age: std::time::Duration,
+) -> BTreeSet<u32> {
+    since.retain(|pid, _| external.contains(pid));
+    let mut long = BTreeSet::new();
+    for pid in external {
+        let sampled = previous.is_some_and(|previous| {
+            samples
+                .iter()
+                .any(|sample| sample.pid == *pid && sample.timestamp > previous)
+        });
+        let at = since.entry(*pid).or_insert(now);
+        if sampled {
+            *at = now;
+        } else if now.saturating_duration_since(*at) > max_age {
+            long.insert(*pid);
+        }
+    }
+    long
 }
 
 /// A listed context's user ID when all four UID slots agree; otherwise it is unattributed.
 pub(super) fn context_uid(pid: u32) -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let status = crate::kernel::read_text_lossy(format!("/proc/{pid}/status")).ok()?;
         let uids: Vec<u32> = status
             .lines()
             .find_map(|line| line.strip_prefix("Uid:"))?
@@ -617,7 +695,7 @@ pub(super) fn is_mps_process(name: &str) -> bool {
 pub(super) fn process_name(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
-        std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        crate::kernel::read_text_lossy(format!("/proc/{pid}/comm"))
             .ok()
             .map(|name| name.trim().to_owned())
     }

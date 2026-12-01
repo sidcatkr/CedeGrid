@@ -55,11 +55,18 @@ pub struct Collector {
     gpu_last_sampled: BTreeMap<String, LastSampled>,
     /// Each device's last active external compute reading and when (FR-021).
     gpu_last_activity: BTreeMap<String, (Instant, ComputeActivity)>,
+    /// Per device, when each listed external context was last sampled or first listed (FR-021).
+    gpu_context_sampled: BTreeMap<String, BTreeMap<u32, Instant>>,
     gpu_sample_max_age: Duration,
     gpu_config: crate::config::GpuConfig,
     platform_capabilities: BTreeMap<String, Capability>,
     kernel: crate::kernel::KernelCollector,
     managed_pids: BTreeSet<u32>,
+    /// Own verified PIDs at the sample before this one: a GPU sample from one that has since
+    /// exited is still own work's (FR-021).
+    previous_managed_pids: BTreeSet<u32>,
+    /// Whether NVML's process lists cover the whole host: only in the initial PID namespace.
+    initial_pid_namespace: bool,
     /// The verified identities behind `managed_pids`, for pidfd checks.
     managed_identities: BTreeMap<u32, crate::execution_model::ProcessIdentity>,
     /// Per device, memory attributed to no listed PID at the last measured,
@@ -298,7 +305,8 @@ pub fn aggregate_principals(
 // Only Linux's process table reads markers; the tests run everywhere.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn supervisor_marker(cmdline: &[u8]) -> Option<crate::execution_model::WorkMarker> {
-    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+    // Only the first four arguments are looked at; the rest stays one unsplit piece.
+    let args: Vec<&[u8]> = cmdline.splitn(5, |b| *b == 0).collect();
     let program = std::str::from_utf8(args.first()?).ok()?;
     let name = program.rsplit('/').next()?;
     if !name.starts_with("cedegrid") || args.get(1).copied() != Some(b"__assignment-supervisor") {
@@ -308,20 +316,27 @@ pub(crate) fn supervisor_marker(cmdline: &[u8]) -> Option<crate::execution_model
 }
 
 /// Whether a `/proc/<pid>/cgroup` text places the process inside one of `uid`'s units the
-/// System mode broker made (006 FR-003).
+/// System mode broker made (006 FR-003): the unit directly below the slice the broker puts it
+/// in. A cgroup of the same name anywhere else is not the unit, because any account can make
+/// one inside its own delegated subtree.
 // Only Linux's process table reads markers; the tests run everywhere.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn in_broker_unit(cgroup: &str, uid: u32) -> bool {
-    let units = [
-        format!("cedegrid-u{uid}.service"),
-        format!("cedegrid-idle-u{uid}.service"),
+    use crate::broker::units::{CEDEGRID_SLICE, IDLE_SLICE, UnitKind, unit_name};
+    let ordinary = unit_name(UnitKind::Ordinary, uid);
+    let places = [
+        format!("/{CEDEGRID_SLICE}/{ordinary}"),
+        format!("/user.slice/user-{uid}.slice/{ordinary}"),
+        format!("/{IDLE_SLICE}/{}", unit_name(UnitKind::Idle, uid)),
     ];
     cgroup
         .lines()
         .filter_map(|line| line.strip_prefix("0::"))
         .any(|path| {
-            path.split('/')
-                .any(|part| units.iter().any(|unit| part == unit))
+            places.iter().any(|place| {
+                path.strip_prefix(place.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
         })
 }
 
@@ -340,12 +355,14 @@ fn diagnostic_scan_every(value: Option<&str>) -> u64 {
 const UNIT_WORK_MIN_MILLICORES: u64 = 10;
 
 /// Each account's System mode unit work CPU time in nanoseconds under the cgroup v2 mount `root`:
-/// the `jobs` cgroup of its ordinary and idle units, in its account slice or `cedegrid.slice`
-/// (006 FR-028). Read-only; what cannot be read is left out.
+/// the `jobs` cgroup of its ordinary unit, in its account slice or `cedegrid.slice`, and of its
+/// idle unit, in `cedegrid_idle.slice`: where the broker puts each (006 FR-028). Read-only;
+/// what cannot be read is left out.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn unit_work_usage(root: &std::path::Path) -> BTreeMap<u32, u64> {
+    use crate::broker::units::{CEDEGRID_SLICE, IDLE_SLICE, UnitKind, unit_name};
     let mut usage: BTreeMap<u32, u64> = BTreeMap::new();
-    let mut parents = vec![root.join("cedegrid.slice")];
+    let mut parents = vec![root.join(CEDEGRID_SLICE), root.join(IDLE_SLICE)];
     if let Ok(slices) = std::fs::read_dir(root.join("user.slice")) {
         parents.extend(slices.flatten().map(|entry| entry.path()));
     }
@@ -353,20 +370,28 @@ pub(crate) fn unit_work_usage(root: &std::path::Path) -> BTreeMap<u32, u64> {
         let Ok(units) = std::fs::read_dir(&parent) else {
             continue;
         };
+        let slice = parent.file_name().and_then(|name| name.to_str());
         for unit in units.flatten() {
             let name = unit.file_name();
-            let Some(uid) = name.to_str().and_then(|name| {
-                name.strip_prefix("cedegrid-idle-u")
-                    .or_else(|| name.strip_prefix("cedegrid-u"))?
-                    .strip_suffix(".service")?
-                    .parse::<u32>()
-                    .ok()
-            }) else {
+            let Some(name) = name.to_str() else {
                 continue;
             };
-            // An account's units sit in its own slice; one named for another account is not its.
-            let slice = parent.file_name().and_then(|name| name.to_str());
-            if slice != Some("cedegrid.slice") && slice != Some(&format!("user-{uid}.slice")) {
+            // The user ID in a unit's name, then the unit's whole name and slice checked
+            // against what the broker builds for that account.
+            let Some(uid) = name
+                .strip_suffix(".service")
+                .and_then(|stem| stem.rsplit_once('u')?.1.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let placed = if slice == Some(IDLE_SLICE) {
+                name == unit_name(UnitKind::Idle, uid)
+            } else {
+                name == unit_name(UnitKind::Ordinary, uid)
+                    && (slice == Some(CEDEGRID_SLICE)
+                        || slice == Some(format!("user-{uid}.slice").as_str()))
+            };
+            if !placed {
                 continue;
             }
             if let Some(nanos) = std::fs::read_to_string(unit.path().join("jobs/cpu.stat"))
@@ -551,6 +576,7 @@ impl Collector {
             gpu_samples: BTreeMap::new(),
             gpu_last_sampled: BTreeMap::new(),
             gpu_last_activity: BTreeMap::new(),
+            gpu_context_sampled: BTreeMap::new(),
             gpu_sample_max_age: Duration::from_millis(
                 crate::config::Config::default().gpu_sample_max_age_ms(),
             ),
@@ -558,6 +584,8 @@ impl Collector {
             platform_capabilities: platform_capabilities(),
             kernel: crate::kernel::KernelCollector::new(crate::kernel::KernelConfig::default()),
             managed_pids: BTreeSet::new(),
+            previous_managed_pids: BTreeSet::new(),
+            initial_pid_namespace: in_initial_pid_namespace(),
             managed_identities: BTreeMap::new(),
             gpu_memory_baseline: BTreeMap::new(),
             last_cost: BTreeMap::new(),
@@ -771,7 +799,7 @@ impl Collector {
     /// Only identities independently verified by the allocation registry belong here.
     /// Callers must verify them again after sampling before trusting attribution.
     pub fn set_managed_pids(&mut self, pids: BTreeSet<u32>) {
-        self.managed_pids = pids;
+        self.previous_managed_pids = std::mem::replace(&mut self.managed_pids, pids);
         self.managed_identities
             .retain(|pid, _| self.managed_pids.contains(pid));
     }
@@ -780,7 +808,8 @@ impl Collector {
         &mut self,
         identities: BTreeMap<u32, crate::execution_model::ProcessIdentity>,
     ) {
-        self.managed_pids = identities.keys().copied().collect();
+        self.previous_managed_pids =
+            std::mem::replace(&mut self.managed_pids, identities.keys().copied().collect());
         self.managed_identities = identities;
     }
     /// A process's GPU memory per device. A device whose accounting is unknown has no entry,
@@ -1199,6 +1228,14 @@ impl Collector {
             // submitted cursor in diagnostics even if it expires during the call.
             let baseline_age = baseline.map(|(_, at)| at.elapsed());
             let activity_baseline = fresh_cursor(previous, baseline_age, self.gpu_sample_max_age);
+            let long_unsampled = long_unsampled_contexts(
+                self.gpu_context_sampled.entry(uuid.clone()).or_default(),
+                external_process_ids.as_deref().unwrap_or_default(),
+                activity_baseline,
+                samples.as_deref().unwrap_or_default(),
+                Instant::now(),
+                self.gpu_sample_max_age,
+            );
             // A system account's idle context is background, not activity (FR-021).
             let background = background_contexts(
                 external_process_ids.as_deref(),
@@ -1206,13 +1243,23 @@ impl Collector {
                 &samples,
                 |pid| context_uid(pid).map(|uid| self.subuid.owner(uid)),
                 |uid| self.system_accounts.is_user(self.uid_min, uid),
+                |pid| long_unsampled.contains(&pid),
                 self.gpu_principal_min_percent,
+            );
+            // A process sampled with compute this interval and gone before the listing was
+            // on the device: it counts as an external context for this interval.
+            let exited_sampled = sampled_unlisted(
+                external_process_ids.as_deref().unwrap_or_default(),
+                activity_baseline,
+                &samples,
+                |pid| self.managed_pids.contains(&pid) || self.previous_managed_pids.contains(&pid),
             );
             let active_external: Option<Vec<u32>> =
                 external_process_ids.as_ref().map(|pids: &Vec<u32>| {
                     pids.iter()
                         .copied()
                         .filter(|pid| !background.contains(pid))
+                        .chain(exited_sampled.iter().copied())
                         .collect()
                 });
             let (external_compute, compute_sample_id, next_cursor) = classify_activity(
@@ -1220,28 +1267,23 @@ impl Collector {
                 activity_baseline,
                 samples.as_deref().ok(),
             );
-            // The MPS control daemon may serve any device; its server and clients
-            // appear in the device's process lists.
-            let listed_mps = self
-                .processes
-                .processes()
-                .values()
-                .any(|process| is_mps_process(&process.name().to_string_lossy()));
-            #[cfg(target_os = "linux")]
-            let listed_mps = listed_mps || self.process_table.as_ref().is_some_and(|t| t.mps);
-            let mps = listed_mps
-                || compute
-                    .iter()
-                    .chain(&graphics)
-                    .flatten()
-                    .filter_map(|pid| process_name(*pid))
-                    .any(|name| is_mps_process(&name));
+            // An MPS server and its clients appear in the device's own process lists. A
+            // process elsewhere on the host with such a name says nothing about this device,
+            // and any account can start one.
+            let mps = compute
+                .iter()
+                .chain(&graphics)
+                .flatten()
+                .filter_map(|pid| process_name(*pid))
+                .any(|name| is_mps_process(&name));
             // Only own verified processes listed: external compute is zero and the
             // device's time is own work, without fresh samples (FR-021, R18).
             let queries_ok = compute_info.is_ok() && graphics_info.is_ok();
             let listed = merge_process_lists(compute.as_deref().ok(), graphics.as_deref().ok());
             // Background contexts may be listed beside own work, which must be listed too.
             let own_only = utilization_percent.is_some()
+                && self.initial_pid_namespace
+                && exited_sampled.is_empty()
                 && listed.iter().flatten().any(|pid| !background.contains(pid))
                 && own_only_interval(
                     &OwnOnlyEvidence {
@@ -2020,6 +2062,67 @@ mod tests {
         }
     }
 
+    /// A process with a fresh sample of compute that exited before the listing was on the
+    /// device this interval. It counts as an external context unless it is own work, now or at
+    /// the sample before; an old, zero or unreadable sample names nobody (FR-021).
+    #[test]
+    fn a_sampled_process_gone_before_the_listing_is_still_external() {
+        let samples: std::result::Result<_, NvmlError> = Ok(vec![
+            gpu_sample(10, 110, 40),
+            gpu_sample(11, 110, 30),
+            gpu_sample(12, 110, 20),
+            gpu_sample(13, 110, 0),
+            gpu_sample(14, 90, 50),
+            gpu_sample(15, 110, 60),
+        ]);
+        // 10 is listed, 11 is own now, 12 was own at the last sample, 13 used nothing, 14's
+        // sample is from before the cursor; 15 ran and is gone.
+        let own = |pid| pid == 11 || pid == 12;
+        assert_eq!(
+            sampled_unlisted(&[10], Some(100), &samples, own),
+            BTreeSet::from([15])
+        );
+        assert!(sampled_unlisted(&[10], None, &samples, own).is_empty());
+        assert!(sampled_unlisted(&[10], Some(100), &Err(NvmlError::NotFound), own).is_empty());
+        // With it among the external contexts the device reads active, not idle.
+        let (activity, _, _) = classify_activity(Some(&[15]), Some(100), samples.as_deref().ok());
+        assert_eq!(activity, ComputeActivity::Active);
+        let (activity, _, _) = classify_activity(Some(&[]), Some(100), samples.as_deref().ok());
+        assert_eq!(activity, ComputeActivity::Idle);
+    }
+
+    /// NVML can skip a busy context for an interval. A listed context counts as long without
+    /// samples only once the gap since it was last sampled, or first listed, is longer than
+    /// the sample age; a fresh sample ends the gap and an old one does not (FR-021).
+    #[test]
+    fn a_context_is_long_unsampled_only_after_the_sample_age() {
+        let mut since = BTreeMap::new();
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let age = Duration::from_millis(2000);
+        let none = BTreeSet::new();
+        let mut long = |listed: &[u32], samples: &[ProcessUtilizationSample], ms: u64| {
+            long_unsampled_contexts(&mut since, listed, Some(100), samples, at(ms), age)
+        };
+        assert_eq!(long(&[10, 11], &[], 0), none);
+        assert_eq!(long(&[10, 11], &[gpu_sample(11, 110, 50)], 1000), none);
+        assert_eq!(long(&[10, 11], &[], 2500), BTreeSet::from([10]));
+        assert_eq!(long(&[10, 11], &[], 3500), BTreeSet::from([10, 11]));
+        // A sample from before the cursor is not this interval's.
+        assert_eq!(
+            long(&[10, 11], &[gpu_sample(10, 90, 50)], 3600),
+            BTreeSet::from([10, 11])
+        );
+        assert_eq!(
+            long(&[10, 11], &[gpu_sample(10, 120, 0)], 3700),
+            BTreeSet::from([11])
+        );
+        // A context no longer listed is forgotten, and starts again when listed again.
+        assert_eq!(long(&[11], &[], 3800), BTreeSet::from([11]));
+        assert_eq!(long(&[10, 11], &[], 9000), BTreeSet::from([11]));
+        assert_eq!(since.len(), 2);
+    }
+
     /// A system account's context (below `uid_min` or in a system range) is background while per-process
     /// utilization is readable and its own stays below `principal_min_percent`; a user's
     /// context, an unreadable query or one without a fresh baseline never is (FR-021).
@@ -2046,11 +2149,38 @@ mod tests {
                 &fresh,
                 uid,
                 |uid| crate::config::ContentionConfig::default().is_user_uid(uid),
+                |_| true,
                 5
             ),
             BTreeSet::from([10, 14])
         );
-        // No samples: every system context is idle.
+        // A system context with no sample yet is unknown, not idle, until its run without
+        // samples has outlasted the sample age.
+        assert_eq!(
+            background_contexts(
+                Some(&[10, 11, 12, 13, 14]),
+                Some(100),
+                &fresh,
+                uid,
+                |uid| crate::config::ContentionConfig::default().is_user_uid(uid),
+                |_| false,
+                5
+            ),
+            BTreeSet::from([10])
+        );
+        assert!(
+            background_contexts(
+                Some(&[10, 11, 12]),
+                Some(100),
+                &Err(NvmlError::NotFound),
+                uid,
+                |uid| crate::config::ContentionConfig::default().is_user_uid(uid),
+                |_| false,
+                5
+            )
+            .is_empty()
+        );
+        // No samples for longer than the sample age: every system context is idle.
         assert_eq!(
             background_contexts(
                 Some(&[10, 11, 12]),
@@ -2058,6 +2188,7 @@ mod tests {
                 &Err(NvmlError::NotFound),
                 uid,
                 |uid| crate::config::ContentionConfig::default().is_user_uid(uid),
+                |_| true,
                 5
             ),
             BTreeSet::from([10, 12])
@@ -2069,6 +2200,7 @@ mod tests {
                 &Err(NvmlError::NotSupported),
                 uid,
                 |uid| crate::config::ContentionConfig::default().is_user_uid(uid),
+                |_| true,
                 5
             )
             .is_empty()
@@ -2080,6 +2212,7 @@ mod tests {
                 &fresh,
                 uid,
                 |uid| crate::config::ContentionConfig::default().is_user_uid(uid),
+                |_| true,
                 5
             )
             .is_empty()
@@ -2091,6 +2224,7 @@ mod tests {
                 &fresh,
                 uid,
                 |uid| crate::config::ContentionConfig::default().is_user_uid(uid),
+                |_| true,
                 5
             )
             .is_empty()
@@ -4357,7 +4491,8 @@ mod tests {
     fn an_empty_interval_sets_the_memory_baseline_but_stays_on_the_existing_path() {
         assert!(sets_memory_baseline(false, true, Some(&[]), false));
         assert!(!own_only_interval(&own_only_evidence(&[]), |_| true));
-        assert!(sets_memory_baseline(true, true, Some(&[42]), true));
+        // An own-only interval was judged against the baseline and never moves it.
+        assert!(!sets_memory_baseline(true, true, Some(&[42]), true));
         assert!(sets_memory_baseline(false, true, Some(&[7]), true));
         // An unknown interval with a listed process, a failed query or an
         // incomplete inventory sets none.
@@ -5007,22 +5142,49 @@ mod tests {
         ] {
             assert_eq!(supervisor_marker(&other), None);
         }
+        // A claimed arrival is kept between the host's boot and now.
+        let claimed = |arrival_unix_ms| {
+            crate::execution_model::WorkMarker {
+                cpu: ContentionMode::Performance,
+                gpu: ContentionMode::Neutral,
+                arrival_unix_ms,
+            }
+            .bounded(1_000, 5_000)
+            .arrival_unix_ms
+        };
+        assert_eq!(claimed(0), 1_000);
+        assert_eq!(claimed(3_000), 3_000);
+        assert_eq!(claimed(u64::MAX), 5_000);
+        // A long tail after the marker is never split.
+        let mut long = cmdline(&["cedegrid", "__assignment-supervisor", "spec", marker]);
+        long.extend(std::iter::repeat_n(0u8, 100_000));
+        assert_eq!(supervisor_marker(&long), read);
         let unit = "0::/cedegrid.slice/cedegrid-u1001.service/jobs/a1\n";
         assert!(in_broker_unit(unit, 1001));
-        assert!(in_broker_unit(
-            "0::/user.slice/user-1001.slice/cedegrid-idle-u1001.service/jobs\n",
-            1001
-        ));
+        for inside in [
+            "0::/cedegrid.slice/cedegrid-u1001.service\n",
+            "0::/user.slice/user-1001.slice/cedegrid-u1001.service/jobs\n",
+            "0::/cedegrid_idle.slice/cedegrid-idle-u1001.service/jobs/a1\n",
+        ] {
+            assert!(in_broker_unit(inside, 1001), "{inside}");
+        }
         assert!(!in_broker_unit(unit, 1002));
-        assert!(!in_broker_unit(
+        for outside in [
             "0::/user.slice/user-1001.slice/session-3.scope\n",
-            1001
-        ));
-        assert!(!in_broker_unit(
             "0::/user.slice/user-1001.slice/x-cedegrid-u1001.service\n",
-            1001
-        ));
-        assert!(!in_broker_unit("", 1001));
+            "0::/cedegrid.slice/cedegrid-u1001.servicex\n",
+            // A cgroup of the unit's name that the account made in its own delegated subtree.
+            "0::/user.slice/user-1001.slice/user@1001.service/cedegrid-u1001.service\n",
+            "0::/user.slice/user-1001.slice/user@1001.service/app.slice/cedegrid-u1001.service/x\n",
+            // Another account's subtree, and a unit in a slice the broker does not use for it.
+            "0::/user.slice/user-2002.slice/user@2002.service/cedegrid-u1001.service\n",
+            "0::/user.slice/user-2002.slice/cedegrid-u1001.service\n",
+            "0::/cedegrid.slice/cedegrid-idle-u1001.service\n",
+            "0::/user.slice/user-1001.slice/cedegrid-idle-u1001.service/jobs\n",
+            "",
+        ] {
+            assert!(!in_broker_unit(outside, 1001), "{outside}");
+        }
     }
 
     /// The total takes the first eight fields of the `cpu` line: user and nice already hold
@@ -5176,11 +5338,15 @@ mod tests {
             "user.slice/user-2002.slice/cedegrid-u2002.service/jobs",
             1_000,
         );
-        write(
-            "user.slice/user-2002.slice/cedegrid-idle-u2002.service/jobs",
-            500,
-        );
+        write("cedegrid_idle.slice/cedegrid-idle-u2002.service/jobs", 500);
         write("cedegrid.slice/cedegrid-u2003.service/jobs", 2_000);
+        // A unit in a slice the broker does not put it in is not counted.
+        write(
+            "user.slice/user-2007.slice/cedegrid-idle-u2007.service/jobs",
+            9_000,
+        );
+        write("cedegrid_idle.slice/cedegrid-u2007.service/jobs", 9_000);
+        write("cedegrid.slice/cedegrid-idle-u2007.service/jobs", 9_000);
         // The agent's own cgroup and anything not named like a unit are not work.
         write(
             "user.slice/user-2004.slice/cedegrid-u2004.service/agent",

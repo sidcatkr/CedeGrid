@@ -296,12 +296,12 @@ impl Processes for HostProcesses {
     }
     fn identity(&self, pid: u32) -> io::Result<(u64, [u32; 3], [u32; 3])> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid /proc entry");
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+        let stat = crate::kernel::read_text_lossy(format!("/proc/{pid}/stat"))?;
         let start = stat
             .rsplit_once(')')
             .and_then(|(_, rest)| rest.split_whitespace().nth(19)?.parse().ok())
             .ok_or_else(invalid)?;
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+        let status = crate::kernel::read_text_lossy(format!("/proc/{pid}/status"))?;
         let ids = |name: &str| -> io::Result<[u32; 3]> {
             let mut values = status
                 .lines()

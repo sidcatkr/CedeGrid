@@ -371,7 +371,7 @@ impl ManagedCollector {
     pub(super) fn stat_cpu_ms(&self, pid: u32) -> Option<u64> {
         #[cfg(target_os = "linux")]
         {
-            let line = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let line = crate::kernel::read_text_lossy(format!("/proc/{pid}/stat")).ok()?;
             let ticks = super::processes::parse_stat(&line)?.cpu_ticks;
             // SAFETY: sysconf reads a constant.
             let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
@@ -1448,7 +1448,7 @@ pub(super) fn counted_by_leaf(
 /// The thread count of a process, from `/proc/<pid>/stat`.
 #[cfg(target_os = "linux")]
 fn process_threads(pid: u32) -> Option<u64> {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+    crate::kernel::read_text_lossy(format!("/proc/{pid}/stat"))
         .ok()?
         .rsplit_once(')')?
         .1

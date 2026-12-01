@@ -255,7 +255,7 @@ impl RunThreads {
 }
 
 fn process_stat(dir: &Path) -> Option<Stat> {
-    parse_stat(&std::fs::read_to_string(dir.join("stat")).ok()?)
+    parse_stat(&crate::kernel::read_text_lossy(dir.join("stat")).ok()?)
 }
 
 #[cfg(test)]

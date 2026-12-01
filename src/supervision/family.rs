@@ -475,7 +475,7 @@ mod host {
                 let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
                     continue;
                 };
-                match std::fs::read_to_string(entry.path().join("stat")) {
+                match crate::kernel::read_text_lossy(entry.path().join("stat")) {
                     Ok(stat) => {
                         if let Some(ppid) = proc_number(&stat, 1) {
                             parents.push((pid, ppid as u32));
@@ -497,7 +497,7 @@ mod host {
             Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
         }
         fn status(&self, pid: u32) -> io::Result<Status> {
-            let text = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+            let text = crate::kernel::read_text_lossy(format!("/proc/{pid}/status"))?;
             let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid /proc status");
             let ids = |name: &str| -> io::Result<[u32; 3]> {
                 let line = text
@@ -520,7 +520,7 @@ mod host {
             })
         }
         fn start_time(&self, pid: u32) -> io::Result<u64> {
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+            let stat = crate::kernel::read_text_lossy(format!("/proc/{pid}/stat"))?;
             proc_number(&stat, 19)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid /proc stat"))
         }

@@ -435,7 +435,7 @@ pub fn read_host(proc_root: &std::path::Path, page_kb: u64) -> anyhow::Result<Ho
             continue;
         };
         let dir = entry.path();
-        let stat = match std::fs::read_to_string(dir.join("stat")) {
+        let stat = match crate::kernel::read_text_lossy(dir.join("stat")) {
             Ok(stat) => stat,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => String::new(),
@@ -444,7 +444,7 @@ pub fn read_host(proc_root: &std::path::Path, page_kb: u64) -> anyhow::Result<Ho
             // Gone, or unreadable: without a start time the process cannot be matched later.
             continue;
         };
-        let (uid, kb) = match std::fs::read_to_string(dir.join("status")) {
+        let (uid, kb) = match crate::kernel::read_text_lossy(dir.join("status")) {
             Ok(status) => parse_status_memory(&status),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => (None, None),

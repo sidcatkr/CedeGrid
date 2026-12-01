@@ -170,10 +170,11 @@ impl ProcessHandle {
 
     fn read_file(&self, name: &str) -> Result<String> {
         let mut file = self.open_file(name, libc::O_RDONLY)?;
-        let mut text = String::new();
-        file.read_to_string(&mut text)
+        // `stat` and `status` carry the process's name, which need not be UTF-8.
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
             .with_context(|| format!("process {}'s {name} could not be read", self.pid))?;
-        Ok(text)
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     fn open_file(&self, name: &str, access: libc::c_int) -> Result<std::fs::File> {

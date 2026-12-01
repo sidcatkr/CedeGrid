@@ -86,7 +86,8 @@ impl ThreadSource {
     }
     /// The member's start time in clock ticks, or `None` once its entry is gone.
     fn member_start(&self, pid: u32) -> Option<u64> {
-        let stat = fs::read_to_string(self.proc.join(pid.to_string()).join("stat")).ok()?;
+        let stat =
+            crate::kernel::read_text_lossy(self.proc.join(pid.to_string()).join("stat")).ok()?;
         crate::kernel::start_time_of(&stat)
     }
     /// The thread IDs the member's `task` directory lists.
@@ -106,7 +107,7 @@ impl ThreadSource {
     /// A thread's start time in clock ticks, from its entry under the member's `task`.
     fn thread_start(&self, pid: u32, tid: u32) -> Option<u64> {
         let entry = self.proc.join(pid.to_string()).join("task");
-        let stat = fs::read_to_string(entry.join(tid.to_string()).join("stat")).ok()?;
+        let stat = crate::kernel::read_text_lossy(entry.join(tid.to_string()).join("stat")).ok()?;
         crate::kernel::start_time_of(&stat)
     }
 }
@@ -3555,8 +3556,10 @@ fn oom_score_adj(identity: &ProcessIdentity, value: Option<i32>) -> Result<i32> 
         Ok(unsafe { File::from_raw_fd(fd) })
     };
     let start_time = || -> Result<u64> {
-        let mut stat = String::new();
-        io::Read::read_to_string(&mut open(c"stat", libc::O_RDONLY)?, &mut stat)?;
+        // A name that is not UTF-8 must not make the stat line unreadable.
+        let mut bytes = Vec::new();
+        io::Read::read_to_end(&mut open(c"stat", libc::O_RDONLY)?, &mut bytes)?;
+        let stat = String::from_utf8_lossy(&bytes);
         let after_name = stat
             .rsplit_once(')')
             .context("invalid /proc process stat")?
@@ -4130,7 +4133,7 @@ pub(super) fn identity(pid: u32, assignment: &str, generation: u64) -> Result<Pr
         .trim()
         .to_owned();
     ensure!(!boot_id.is_empty(), "missing kernel boot identity");
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let stat = crate::kernel::read_text_lossy(format!("/proc/{pid}/stat"))?;
     let after_name = stat
         .rsplit_once(')')
         .context("invalid /proc process stat")?

@@ -24,6 +24,9 @@ struct PipeControl {
     /// The cores the agent sent before authorization: the run's family starts on them (003
     /// research R5).
     start_cores: Option<Vec<u32>>,
+    /// Commands read for a child's authorization that failed its check: the next read hands
+    /// them on, so a drain that came with them is not lost.
+    held: Vec<SupervisorCommand>,
 }
 
 /// Whether an observation taken at `observed_at` came after the gate prepared at
@@ -136,8 +139,12 @@ impl SupervisorControl for PipeControl {
     ) -> Result<Vec<SupervisorCommand>> {
         // Queued commands include the newest agent observation.
         let commands = self.pending_commands()?;
-        if !request.resources.gpu_memory_mib.is_empty() {
-            self.validate_gpu(&request.resources, request.class)?;
+        if !request.resources.gpu_memory_mib.is_empty()
+            && let Err(error) = self.validate_gpu(&request.resources, request.class)
+        {
+            // The child is refused; what the agent sent meanwhile still reaches the run.
+            self.held = commands;
+            return Err(error);
         }
         Ok(commands)
     }
@@ -313,7 +320,7 @@ impl PipeControl {
         validate_gpu_launch_contract(&self.config, snapshot, resources, class)
     }
     fn pending_commands(&mut self) -> Result<Vec<SupervisorCommand>> {
-        let mut commands = Vec::new();
+        let mut commands = std::mem::take(&mut self.held);
         loop {
             match self.rx.try_recv() {
                 Ok(Incoming::Control(Control::Renewal {
@@ -531,6 +538,7 @@ pub fn assignment_supervisor(spec_path: &Path) -> Result<()> {
         agent_lost: false,
         env: BTreeMap::new(),
         start_cores: None,
+        held: Vec::new(),
     };
     if spec.env_on_pipe {
         control.receive_env(Instant::now() + Duration::from_secs(10))?;
@@ -634,5 +642,80 @@ fn write_supervisor_usage(
             journal_longest_wait,
         );
         bail!("supervisor self accounting unsupported")
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A child's authorization reads the agent's queued lines first. When its GPU check then
+    /// refuses the child, a drain that was among those lines still reaches the run at the next
+    /// read.
+    #[test]
+    fn a_refused_child_authorization_keeps_the_commands_it_read() {
+        let (tx, rx) = mpsc::channel();
+        let mut request = LaunchRequest {
+            task_id: "task-1".into(),
+            assignment_id: "run-1".into(),
+            argv: vec!["unused".into()],
+            cwd: PathBuf::from("/"),
+            env: BTreeMap::new(),
+            resources: Resources::default(),
+            replay_safe: true,
+            class: AllocationClass::Opportunistic,
+            no_escape: true,
+            single_process: false,
+            managed_child_limit: 2,
+            max_attempts: None,
+            input_artifacts: vec![],
+            required_controls: vec![],
+            allow_fallback: false,
+            core_lever: false,
+            threads: None,
+            contention: None,
+        };
+        let mut control = PipeControl {
+            rx,
+            wake: supervision::Wake::new().unwrap(),
+            sink: None,
+            stdin_open: true,
+            controller: false,
+            assignment: Assignment {
+                node_id: "node-1".into(),
+                generation: 1,
+                coordinator_epoch: 1,
+                request: request.clone(),
+                checkpoint: None,
+            },
+            config: Config::default(),
+            observation: None,
+            authorized_at: None,
+            remaining_ms: None,
+            agent_lost: false,
+            env: BTreeMap::new(),
+            start_cores: None,
+            held: Vec::new(),
+        };
+        tx.send(Incoming::Control(Control::Drain { cause: None }))
+            .unwrap();
+        tx.send(Incoming::Control(Control::SaveProgress)).unwrap();
+        // No GPU observation has arrived, so a child that asks for GPU memory is refused.
+        request.resources.gpu_memory_mib = BTreeMap::from([("GPU-a".to_string(), 512)]);
+        assert!(control.authorize_managed_child(&request).is_err());
+        let kept = control.poll().unwrap();
+        assert!(
+            matches!(
+                kept.as_slice(),
+                [SupervisorCommand::Drain, SupervisorCommand::SaveProgress]
+            ),
+            "{kept:?}"
+        );
+        assert!(control.poll().unwrap().is_empty());
+        // A child with no GPU request gets the queued commands at once, as before.
+        tx.send(Incoming::Control(Control::Terminate)).unwrap();
+        request.resources.gpu_memory_mib.clear();
+        let now = control.authorize_managed_child(&request).unwrap();
+        assert!(matches!(now.as_slice(), [SupervisorCommand::Terminate]));
     }
 }

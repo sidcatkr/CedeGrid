@@ -801,12 +801,19 @@ pub fn cpu_pressure(roots: &ProbeRoots, own: Option<&Path>) -> CpuPressure {
     result
 }
 
+/// Reads a `/proc` text file that carries bytes a process chooses, such as its name in `stat`,
+/// `status` and `comm`. A process can set a name that is not UTF-8; those bytes are replaced,
+/// so the name never makes the file unreadable. Read-only.
+pub fn read_text_lossy(path: impl AsRef<Path>) -> io::Result<String> {
+    Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
+}
+
 /// One `key value` count from a flat-keyed file such as `/proc/vmstat` or a cgroup's
 /// `memory.events`; a missing or malformed count is unknown.
 /// The CPU a process last ran on, from field 39 of its `/proc/<pid>/stat`; `None` when the
 /// process is gone or the line does not parse. Read-only.
 pub fn last_cpu(pid: u32) -> Option<u32> {
-    last_cpu_of(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    last_cpu_of(&read_text_lossy(format!("/proc/{pid}/stat")).ok()?)
 }
 
 /// Field 39 of a `/proc/<pid>/stat` line: the 37th after the command's closing parenthesis.
@@ -822,13 +829,13 @@ pub fn last_cpu_of(stat: &str) -> Option<u32> {
 /// A process's start time in clock ticks since boot, from field 22 of its `/proc/<pid>/stat`;
 /// `None` when it is gone or the line does not parse. Read-only.
 pub fn process_start_time(pid: u32) -> Option<u64> {
-    start_time_of(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    start_time_of(&read_text_lossy(format!("/proc/{pid}/stat")).ok()?)
 }
 
 /// Whether a process is runnable now (state `R`), with its start time, so the caller can tell
 /// it is still the same process; `None` when it is gone or the line does not parse. Read-only.
 pub fn process_runnable(pid: u32) -> Option<(bool, u64)> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let stat = read_text_lossy(format!("/proc/{pid}/stat")).ok()?;
     let state = stat.rsplit_once(')')?.1.split_whitespace().next()?;
     Some((state == "R", start_time_of(&stat)?))
 }

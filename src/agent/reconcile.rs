@@ -60,7 +60,7 @@ pub(crate) fn identity_absent(id: &ProcessIdentity) -> bool {
             }
             #[cfg(target_os = "linux")]
             {
-                fs::read_to_string(format!("/proc/{}/status", id.pid)).is_ok_and(|s| {
+                crate::kernel::read_text_lossy(format!("/proc/{}/status", id.pid)).is_ok_and(|s| {
                     s.lines().any(|l| {
                         l.starts_with("State:")
                             && l.split_whitespace()
