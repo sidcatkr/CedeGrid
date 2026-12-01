@@ -5995,11 +5995,19 @@ mod gpu_demand {
             peer_uid: Option<u32>,
             intervals: u64,
         ) -> Vec<TaskTick> {
-            tasks_run_beside(config, job_mode, own_at, peer_at, peer_uid, intervals, &[])
+            tasks_run_beside(
+                config,
+                job_mode,
+                own_at,
+                peer_at,
+                peer_uid,
+                intervals,
+                &|_| vec![],
+            )
         }
 
-        /// `tasks_run` with `quiet` contexts, by PID and UID, listed on the device from the
-        /// first interval and never sampled, as a login screen's.
+        /// `tasks_run` with `quiet(i)` contexts, by PID and UID, listed on the device in interval
+        /// `i` and never sampled, as a login screen's.
         pub(super) fn tasks_run_beside(
             config: &Config,
             job_mode: Option<ContentionMode>,
@@ -6007,7 +6015,7 @@ mod gpu_demand {
             peer_at: &dyn Fn(u64) -> usize,
             peer_uid: Option<u32>,
             intervals: u64,
-            quiet: &[(u32, Option<u32>)],
+            quiet: &dyn Fn(u64) -> Vec<(u32, Option<u32>)>,
         ) -> Vec<TaskTick> {
             let mut engine = PolicyEngine::new();
             let tasks = [("a", OWN_PIDS[0]), ("b", OWN_PIDS[1])];
@@ -6057,7 +6065,7 @@ mod gpu_demand {
                         *uid = peer_uid;
                     }
                 }
-                contexts.listed.extend(quiet.iter().copied());
+                contexts.listed.extend(quiet(i));
                 let input = PolicyInput {
                     allocations: live
                         .iter()
@@ -6680,7 +6688,39 @@ mod gpu_demand {
                 &|i| usize::from(i >= 20),
                 Some(PEER),
                 40,
-                &[greeter],
+                &|_| vec![greeter],
+            );
+            for (i, t) in run.iter().enumerate().skip(24) {
+                let paused = t.steps.values().filter(|s| **s == YieldStep::Pause).count();
+                assert_eq!(paused, 1, "interval {i}: {:?}", t.steps);
+                assert_eq!(
+                    first_come(&t.decision).as_deref(),
+                    Some("applies"),
+                    "interval {i}"
+                );
+            }
+        }
+
+        /// Two users that both arrived after own work: own work keeps its fair share, a third of
+        /// the device, so one of its two tasks keeps running, where it used to keep nothing
+        /// beside more than one later user (FR-090, user 2026-12-01).
+        #[test]
+        fn yield_first_keeps_the_fair_share_beside_two_later_users() {
+            let config = mode_config(ContentionMode::YieldFirst);
+            let run = tasks_run_beside(
+                &config,
+                None,
+                &|_| true,
+                &|i| usize::from(i >= 20),
+                Some(PEER),
+                40,
+                &|i| {
+                    if i >= 20 {
+                        vec![(99_002, Some(4343))]
+                    } else {
+                        vec![]
+                    }
+                },
             );
             for (i, t) in run.iter().enumerate().skip(24) {
                 let paused = t.steps.values().filter(|s| **s == YieldStep::Pause).count();
