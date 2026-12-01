@@ -677,3 +677,43 @@ change a real reading of the contender's load: the interval that spans a start, 
 principal floor. The user accepted this as a pass on 2026-12-01: the bound exists for the
 contender's latency, which held, and holding a fall back would delay Neutral's give-back.
 
+## Release head (`44ff780`, 2026-12-01)
+
+Every gate again, one after another, on the merge that holds the CPU and GPU first-come floor and
+the start rule, on the test host's HDD (kernel 7.0.0-44):
+
+| Gate | Result |
+|---|---|
+| G8, 10,000 threads (SC-009) | +2.97% of a core: pass |
+| Pinned contender (T084) | contender never recorded satisfied in 333 decisions, bystander unchanged: pass |
+| Thread-ID calls (T085) | `thread_pidfd`: 2,375 thread samples on the grant; `proc_start_time`: 2,425; none off it, none misdirected: pass |
+| Placement (T105, SC-013) | p99 ratio 1.00, 10 count changes in 300 s: pass, with the note below |
+| G1, G3 (second account) | Full 7.21 cores in 0.44 s, Tracked 6.94 (96%) in 1.21 s |
+| G2 (same session) | Full 6.99 in 0.60 s, Tracked 6.90 (99%) in 1.41 s |
+| CPU first-come floor (FR-092) | own work first: the grant holds 10 of 20 CPUs beside the later account in both rounds; own work later: it gives way to one core, as the rule allows |
+| G6 start rule | same session: started on the grant (10 threads), own 270.9 against 274.3 rounds/s, contender 141.8k against 138.6k units/s; second account: started wide (20 threads) |
+| G5 (SC-003, SC-005) | CPU: Full 0.990, Tracked 0.991 of bare, Tracked 1.001 of Full; GPU: 0.999, 0.999, 1.000: pass |
+| G7 | contended GPU rate 2,628 at the default priority, 2,673 in the idle class |
+
+- G1 to G3: in these single runs Tracked trails Full by 0.77 s and 0.81 s, over the one-interval
+  bound. Tracked's grant reached its level 0.5 s after the contender started (17 → 16 → 10 CPUs);
+  the rest is own threads' measured use settling across the 1 s rate window. Over the four runs at
+  `b316b5d` and `90d28a8` the medians were within the bound (0.72 s against 0.56 s).
+- Placement: in one of the five on phases the grant became CPUs 12 and 15 rather than 14 and 15,
+  and own threads stayed on CPU 12 beside the contender for that phase. In the interval of the
+  change the per-CPU reading counted CPU 14 as busy too, so 15 was the only free CPU. The
+  contender's p99 was unaffected, because in its own CPU cgroup it never waited.
+- G6's second-account arm: in all three rounds own work, which started 20 s after the second
+  account, fell to one core partway through, which the first-come rule allows (own work came
+  later); the start-strategy comparison needs rounds without that step.
+
+### Read-only Tracked check on the shared GPU server (001 T623)
+
+`44ff780` built there in a temporary directory at `nice -n 19` on 4 of its 64 CPUs. With a
+temporary home: `observe --samples 2 --no-state` sees its four GPUs and 64 CPUs and reports
+`cpu_scoped_telemetry_unknown` (the session's effective CPU set does not match host-wide busy
+time), so CPU admission holds there, fail-closed. `cedegrid run -- sleep 2` cannot start its
+local agent: the home directory is a FUSE filesystem (`fuse.mergerfs`), where CedeGrid refuses
+durable state, and the run exits 4 with that reason; `doctor` fails the same storage check.
+Nothing stayed running and nothing outside the temporary directory changed.
+
