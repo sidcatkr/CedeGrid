@@ -152,10 +152,8 @@ its listing or by a sample, the slice-bound principals with their readings and t
 the hold. On other devices a task is paused only while own work's measured amount less that
 task's equal part stays at or above the target, and a lone job is never paused for it. Own GPU
 work that was listed on a device before every other principal listed there keeps, in Yield First
-and Neutral, at least the share that leaves none of them more than half of the device
-(`gpu_first_come_floor`): on the time-slice path 2 × E_max − E running own tasks, E_max being the
-most processes of one principal, and elsewhere, beside exactly one listed principal, half the
-device. Arrival is kept per UID and, for own work, per device; one absent for more than 30 s
+and Neutral, at least the lesser of its fair share and half the device
+(`gpu_first_come_floor`): half beside one later principal, the fair share beside more. Arrival is kept per UID and, for own work, per device; one absent for more than 30 s
 arrives again when next listed, and an agent restart starts the record again, which only withholds
 the floor. A listed process whose UID cannot be read, or an unknown listing, withholds it, and
 each decision records whether it applied and why not (`gpu_demand.first_come`). External compute
@@ -848,7 +846,7 @@ caution options in `exceptions`, and in the node-wide `reason_codes` beside the 
 | `gpu_time_slice_unbound` | Own work holds more than its share of the time-sliced device's busy contexts, but no other principal reads slice-bound, so the driver's slices already give each what it asks for without a GPU compute cap. |
 | `gpu_time_slice_hold` | Own tasks on the time-sliced device are paused down to the running ones the time-slice rule allows beside the slice-bound principals. |
 | `cpu_first_come_floor` | Own work was running before every account now contending for the CPU, so it keeps at least the lesser of its fair share and half the CPU. |
-| `gpu_first_come_floor` | Own GPU work was on the device before every other principal listed there, so it keeps at least the share that leaves none of them more than half of the device. |
+| `gpu_first_come_floor` | Own GPU work was on the device before every other principal listed there, so it keeps at least the lesser of its fair share and half the device. |
 | `gpu_time_slice_admission_held` | One more own process on the time-sliced device would take a slice-bound principal below its fair share of the busy contexts, so GPU admission holds. |
 | `below_fair_share` | Own work gets less than its fair share while nothing holds it back: the other users' threads get more of the CPU, and CedeGrid does not raise its own thread count or priority. |
 | `cpu_cores_granted` | A run that gives CPU back by the cores it may use is granted whole cores for its part of the target, at least one. |

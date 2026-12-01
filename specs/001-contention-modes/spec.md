@@ -1039,6 +1039,10 @@ gates measure the gain ([006](../006-performance-first/spec.md) SC-004, SC-005).
   "First-come floor"; FR-092). Found on the test host, where a Yield
   First run fell from 10 of 20 CPUs to one core once a later account's run-queue wait made the
   CPU contended.
+- Q: Beside two or more later principals, what does the first-come floor keep? → A: The lesser
+  of own work's fair share and half, on CPU and GPU compute alike; GPU's earlier "beside more
+  than one, no floor" and its time-slice context formula give way to it (user, 2026-12-01;
+  FR-090, FR-092).
 
 ## Terms
 
@@ -2324,17 +2328,14 @@ node reports with the expected per-resource values at each step.
   - `observe`, `status` and the decision say, per resource, that whole-task holds apply and which
     tasks are held.
 - **FR-090**: On GPU compute, in Yield First and Neutral, own work that arrived on a device before
-  every principal now listed there MUST keep at least the share that leaves no single later
-  principal more than half of the device (constitution 8.1.0 "First-come GPU floor").
-  - On the time-slice path (FR-021) that is at least 2 × E_max − E own contexts running, E_max
-    being the most contexts of one principal and E all external contexts counted; elsewhere,
-    beside exactly one contending principal, half the device (500 thousandths), and beside more
-    than one, no floor.
+  every principal now listed there MUST keep at least the lesser of its fair share and half of the
+  device: half (500 thousandths) beside one later principal, the fair share beside more, as on CPU
+  (constitution 9.3.0 "First-come floor"; user, 2026-12-01).
   - Arrival is kept per UID and, for own work, per device: the interval in which it was first
     listed there, kept while it is listed again within 30 s. One absent for longer arrives again
     when next listed. An agent restart starts the record again, which only withholds the floor.
   - A system account's context (FR-059), such as a login screen's, is no principal's: it neither
-    arrives first nor counts in E_max or E.
+    arrives first nor counts among the principals.
   - A listed external context whose UID cannot be read, an unknown or incomplete listing, or an
     arrival in the same interval as own work's means no floor on that device.
   - The floor never pauses own work or starts it; it only limits what Yield First and Neutral

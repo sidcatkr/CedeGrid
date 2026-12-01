@@ -389,7 +389,7 @@ pub const REASON_CODES: &[(&str, &str)] = &[
     ),
     (
         "gpu_first_come_floor",
-        "Own GPU work was on the device before every other principal listed there, so it keeps at least the share that leaves none of them more than half of the device.",
+        "Own GPU work was on the device before every other principal listed there, so it keeps at least the lesser of its fair share and half the device.",
     ),
     (
         "gpu_time_slice_admission_held",

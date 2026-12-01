@@ -2609,10 +2609,9 @@ impl<'a> Interval<'a> {
     }
 
     /// The share the first-come floor keeps for own work on the device, in thousandths, where it
-    /// applies (FR-090): on a time-sliced device, the share 2 × E_max − E running own contexts
-    /// get beside E external ones, E_max the most of one principal; elsewhere half the device
-    /// beside exactly one listed principal, and none beside more. System accounts' contexts are
-    /// no principal's (FR-059).
+    /// applies (FR-090): the lesser of own work's fair share and half the device, so half beside
+    /// one later principal and the fair share beside more, as on CPU (FR-092). System accounts'
+    /// contexts are no principal's (FR-059).
     fn first_come_share(&self, gpu: &GpuSnapshot) -> Option<u64> {
         if !self.first_come.contains(&gpu.uuid) {
             return None;
@@ -2625,14 +2624,9 @@ impl<'a> Interval<'a> {
                 *by_uid.entry(uid).or_default() += 1;
             }
         }
-        let most = by_uid.values().copied().max()?;
-        let all: u64 = by_uid.values().sum();
-        if gpu.time_sliced == Some(true) {
-            let own = (2 * most).saturating_sub(all);
-            Some(GPU_COMPUTE_CAPACITY * own / (own + all).max(1))
-        } else {
-            (by_uid.len() == 1).then_some(GPU_COMPUTE_CAPACITY / 2)
-        }
+        // The principals counted, own work being one more beside them.
+        let later = by_uid.len() as u64;
+        (later > 0).then(|| GPU_COMPUTE_CAPACITY / (later + 1))
     }
 
     /// The time-slice hold at m × k > E (FR-021, FR-089): the slice-bound principals, from the

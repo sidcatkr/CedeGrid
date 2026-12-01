@@ -674,5 +674,6 @@ CPU count within the probe's 300 s; the contender switches 10 times:
 
 The p99 bound passes in every run. The step-change count is 11 or 12 against 10, each extra
 change a real reading of the contender's load: the interval that spans a start, or a wake at the
-principal floor.
+principal floor. The user accepted this as a pass on 2026-12-01: the bound exists for the
+contender's latency, which held, and holding a fall back would delay Neutral's give-back.
 
