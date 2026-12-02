@@ -11,6 +11,16 @@ import unittest
 from unittest.mock import patch
 from cedegrid import Client, RemoteError, DeadlineExceeded, ValidationError, command_task, parse_json, stringify_json, MAX_JOB_TASKS, MAX_REQUEST_BYTES
 
+
+def repository_file(test, relative):
+    """A file from the repository checkout. Run from an installed package, the tests find it
+    through CEDEGRID_REPOSITORY, and skip without it."""
+    root = Path(os.environ.get("CEDEGRID_REPOSITORY") or Path(__file__).resolve().parents[2])
+    path = root / relative
+    if not path.is_file():
+        test.skipTest(f"needs {relative} from the repository; set CEDEGRID_REPOSITORY")
+    return path
+
 class ReplyBoundTests(unittest.TestCase):
     def test_the_watchdog_cuts_a_read_that_never_ends(self):
         # A socket timeout bounds one read; a peer that keeps a reply going is cut at the deadline.
@@ -114,7 +124,7 @@ class TransportTests(unittest.TestCase):
         sent=body['job']['tasks']
         self.assertNotIn('contention',sent[0])
         self.assertEqual(sent[1]['contention'],{'modes':modes})
-        fixture=parse_json((Path(__file__).resolve().parents[2]/'tests/contracts/cedegrid-0.2.json').read_bytes())
+        fixture=parse_json(repository_file(self,'tests/contracts/cedegrid-0.2.json').read_bytes())
         for case in fixture['job_contention_cases']:
             if case['accepted']:
                 self.assertEqual(command_task('t',['worker'],'/home/user',contention_modes=case['modes'])['contention'],{'modes':case['modes']},case['id'])
@@ -171,7 +181,7 @@ class TransportTests(unittest.TestCase):
         with self.assertRaises(ValidationError) as caught:client.submit_batch('job','pool',[tasks[1],tasks[1]])
         self.assertEqual(str(caught.exception),'task ID batch-1 appears more than once in the batch')
     def test_batch_bounds_match_the_coordinator(self):
-        source=(Path(__file__).resolve().parents[2]/'src/coordinator.rs').read_text()
+        source=repository_file(self,'src/coordinator.rs').read_text()
         self.assertEqual(MAX_JOB_TASKS,100_000)
         self.assertIn('job.tasks.len() <= 100_000',source)
         self.assertEqual(MAX_REQUEST_BYTES,3*1024*1024)

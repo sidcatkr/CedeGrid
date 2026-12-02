@@ -7,6 +7,16 @@ import unittest
 from cedegrid import WorkerContext, DrainRequested, PublicationUncertain, RemoteError, command_task
 from cedegrid.codec import stringify_json
 
+
+def repository_file(test, relative):
+    """A file from the repository checkout. Run from an installed package, the tests find it
+    through CEDEGRID_REPOSITORY, and skip without it."""
+    root = Path(os.environ.get("CEDEGRID_REPOSITORY") or Path(__file__).resolve().parents[2])
+    path = root / relative
+    if not path.is_file():
+        test.skipTest(f"needs {relative} from the repository; set CEDEGRID_REPOSITORY")
+    return path
+
 class SupervisorFixture:
     def __init__(self):
         self.calls, self.data, self.publications = [], bytearray(), {}
@@ -412,7 +422,7 @@ class ResourceTargetTests(unittest.TestCase):
     def test_target_file_interop_cases(self):
         import json
         from cedegrid import ResourceSignals
-        fixture = json.loads((Path(__file__).resolve().parents[2]/'tests/contracts/cedegrid-0.2.json').read_text())
+        fixture = json.loads(repository_file(self, 'tests/contracts/cedegrid-0.2.json').read_text())
         for case in fixture['target_file_cases']:
             self.write_file(case['file'])
             signals = ResourceSignals(None, self.target_file)
@@ -431,7 +441,7 @@ class ResourceTargetTests(unittest.TestCase):
     def test_worker_context_cases(self):
         import json
         from cedegrid.errors import ValidationError
-        fixture = json.loads((Path(__file__).resolve().parents[2]/'tests/contracts/cedegrid-0.2.json').read_text())
+        fixture = json.loads(repository_file(self, 'tests/contracts/cedegrid-0.2.json').read_text())
         for case in fixture['worker_context_cases']:
             if not case['accepted']:
                 with self.assertRaises(ValidationError, msg=case['id']):
