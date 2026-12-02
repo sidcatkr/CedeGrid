@@ -22,17 +22,24 @@ recorded versions and do not qualify newer binaries.
 
 ## Install
 
-On Linux x86_64 or aarch64, install the command-line tool for your user, with no root, from the
-release you want:
+On Linux x86_64 or aarch64, install the newest release of the command-line tool for your user,
+with no root:
+
+```sh
+curl -fsSL https://github.com/sidcatkr/CedeGrid/releases/latest/download/install.sh | sh
+```
+
+The script installs into `~/.local/bin/cedegrid`, checks the download against the release's
+`SHA256SUMS` before installing it, and stops with nothing installed when the check fails. It
+refuses to run as root and says when `~/.local/bin` is not on `PATH`. Run the same command again
+to update; a local agent that is already running keeps the earlier version until it has had no
+runs for `local.idle_exit_s`. For one particular release, take that release's copy:
 
 ```sh
 curl -fsSL https://github.com/sidcatkr/CedeGrid/releases/download/v<version>/install.sh | sh
 ```
 
-Replace `<version>` with the release's version, as the release page shows it. The script
-installs that version into `~/.local/bin/cedegrid`, checks the download against the release's
-`SHA256SUMS` before installing it, and stops with nothing installed when the check fails. It
-refuses to run as root and says when `~/.local/bin` is not on `PATH`. Then:
+Then:
 
 ```sh
 cedegrid run python3 train.py

@@ -21,10 +21,11 @@ account, and the SDKs keep their APIs (003 FR-073, FR-080).
    npm uninstall --global cedegrid
    ```
 
-2. Install the release you want for your user:
+2. Install the newest release for your user, or replace `latest/download` with
+   `download/v<version>` for a particular one:
 
    ```sh
-   curl -fsSL https://github.com/sidcatkr/CedeGrid/releases/download/v<version>/install.sh | sh
+   curl -fsSL https://github.com/sidcatkr/CedeGrid/releases/latest/download/install.sh | sh
    ```
 
    The script installs into `~/.local/bin/cedegrid` and checks the download against

@@ -1,8 +1,8 @@
 """tools/install.sh against release files served on loopback (003 FR-073, SC-012).
 
 Each case runs the script with an empty HOME and a PATH of chosen tools: it installs the pinned
-version into ~/.local/bin, and stops with nothing installed on a changed tarball, a missing
-checksum line, no checksum tool, or root.
+version into ~/.local/bin, updates an earlier install when run again, and stops with nothing
+installed on a changed tarball, a missing checksum line, no checksum tool, or root.
 """
 import hashlib
 import http.server
@@ -10,6 +10,7 @@ import io
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -18,6 +19,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / 'tools' / 'install.sh'
+sys.path.insert(0, str(ROOT / 'tools'))
+import build_packages  # noqa: E402
+import release_version  # noqa: E402
 VERSION = '9.8.7'
 TARGET = 'linux-x64-gnu'
 TARBALL = f'cedegrid-{VERSION}-{TARGET}.tar.gz'
@@ -25,10 +29,10 @@ TOOLS = ['sh', 'curl', 'tar', 'gzip', 'mktemp', 'mkdir', 'cp', 'mv', 'chmod', 'r
          'uname', 'id', 'cat', 'env']
 
 
-def tarball(content: bytes) -> bytes:
+def tarball(content: bytes, version: str = VERSION) -> bytes:
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode='w:gz') as archive:
-        info = tarfile.TarInfo(f'cedegrid-{VERSION}-{TARGET}/cedegrid')
+        info = tarfile.TarInfo(f'cedegrid-{version}-{TARGET}/cedegrid')
         info.size = len(content)
         info.mode = 0o755
         archive.addfile(info, io.BytesIO(content))
@@ -77,7 +81,8 @@ class InstallScriptTest(unittest.TestCase):
                 (directory / tool).symlink_to(found)
         return directory
 
-    def run_script(self, files, bin_dir, env=None):
+    def run_script(self, files, bin_dir, env=None, script=SCRIPT):
+        """Runs the script against these release files; an env value of None unsets it."""
         release = Release(files)
         try:
             environment = {
@@ -88,7 +93,8 @@ class InstallScriptTest(unittest.TestCase):
                 'CEDEGRID_RELEASE_URL': release.url,
                 **(env or {}),
             }
-            return subprocess.run(['sh', str(SCRIPT)], env=environment, capture_output=True,
+            environment = {name: value for name, value in environment.items() if value is not None}
+            return subprocess.run(['sh', str(script)], env=environment, capture_output=True,
                                   text=True, timeout=60, executable=shutil.which('sh'))
         finally:
             release.close()
@@ -104,6 +110,62 @@ class InstallScriptTest(unittest.TestCase):
         self.assertIn(f'Installed cedegrid {VERSION}', result.stdout)
         # ~/.local/bin is not on this PATH, and the script says so.
         self.assertIn('is not on PATH', result.stdout)
+
+    def release_files(self, version, content):
+        archive = tarball(content, version)
+        name = f'cedegrid-{version}-{TARGET}.tar.gz'
+        return {name: archive, 'SHA256SUMS': f'{hashlib.sha256(archive).hexdigest()}  {name}\n'.encode()}
+
+    def release_copy(self, version):
+        """install.sh as a release attaches it, with that release's version written in."""
+        script = Path(self.tools.name) / f'install-{version}.sh'
+        script.write_text(build_packages.install_script(version))
+        return script
+
+    def test_a_releases_own_copy_installs_its_version_with_nothing_set(self):
+        # releases/latest/download/install.sh is the newest release's copy, so it installs the
+        # newest version.
+        result = self.run_script(self.release_files('9.8.8', b'newer'), self.path(),
+                                 env={'CEDEGRID_VERSION': None}, script=self.release_copy('9.8.8'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.installed().read_bytes(), b'newer')
+        self.assertIn('Installed cedegrid 9.8.8', result.stdout)
+
+    def test_an_explicit_version_installs_that_release(self):
+        result = self.run_script(self.release_files(VERSION, b'pinned'), self.path(),
+                                 env={'CEDEGRID_VERSION': VERSION}, script=self.release_copy('9.8.8'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.installed().read_bytes(), b'pinned')
+        self.assertIn(f'Installed cedegrid {VERSION}', result.stdout)
+
+    def test_running_it_again_updates_the_install(self):
+        first = self.run_script(self.release_files(VERSION, b'older'), self.path(),
+                                env={'CEDEGRID_VERSION': None}, script=self.release_copy(VERSION))
+        self.assertEqual(first.returncode, 0, first.stderr)
+        second = self.run_script(self.release_files('9.8.8', b'newer'), self.path(),
+                                 env={'CEDEGRID_VERSION': None}, script=self.release_copy('9.8.8'))
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(self.installed().read_bytes(), b'newer')
+        self.assertIn('to cedegrid 9.8.8', second.stdout)
+        self.assertIn('local agent', second.stdout)
+        self.assertEqual(sorted(path.name for path in self.installed().parent.iterdir()), ['cedegrid'])
+
+    def test_a_failed_update_keeps_the_earlier_install(self):
+        self.installed().parent.mkdir(parents=True)
+        self.installed().write_bytes(b'earlier')
+        files = self.release_files('9.8.8', b'newer')
+        files['SHA256SUMS'] = files['SHA256SUMS'].replace(files['SHA256SUMS'][:8], b'00000000')
+        result = self.run_script(files, self.path(), env={'CEDEGRID_VERSION': None},
+                                 script=self.release_copy('9.8.8'))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.installed().read_bytes(), b'earlier')
+
+    def test_the_readme_leads_with_the_latest_release_copy(self):
+        repository = release_version.RELEASE_URL.split('/releases/')[0]
+        latest = repository + '/releases/latest/download/install.sh'
+        install = (ROOT / 'README.md').read_text().split('\n## Install\n', 1)[1]
+        self.assertLess(install.index(latest), install.index(repository + '/releases/download/v<version>/install.sh'))
+        self.assertIn(latest, SCRIPT.read_text())
 
     def test_a_changed_byte_installs_nothing(self):
         changed = bytearray(self.archive)

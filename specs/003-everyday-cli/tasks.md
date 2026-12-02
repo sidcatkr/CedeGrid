@@ -411,6 +411,11 @@ Contended-CPU placement (FR-057, SC-013):
 
 ## Backlog (notes, not tasks)
 
+- `cedegrid update` (0.3.1, user, 2026-12-02): update the CLI in place from the latest release,
+  with the same checks as `install.sh` (that release's `SHA256SUMS`, no root, nothing replaced on a
+  failed check). In 0.3.0, running `releases/latest/download/install.sh` again is the update. With
+  it, the CLI and a running local agent should check each other's version: today an agent started
+  before an update keeps the earlier binary until it has had no runs for `local.idle_exit_s`.
 - `cedegrid state purge`: remove a stopped node's or coordinator's state directory together with the
   control directory beside it (`.<name>.cedegrid-control`). Until then `docs/guarantees.md` names
   the control directory, and removing state means removing both (feature 001, T418).
