@@ -312,7 +312,10 @@ class Client:
         digest = hashlib.sha256()
         offset = 0
         try:
-            with temporary.open("xb") as stream:
+            # 0644 whatever the umask: a group-writable copy would not match itself on the next
+            # download of the same artifact.
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o644)
+            with os.fdopen(descriptor, "wb") as stream:
                 while offset < artifact["size"]:
                     reply = self.request("read_artifact", sha256=artifact["sha256"], offset=offset, max_bytes=min(1024 * 1024, artifact["size"] - offset))
                     try: chunk = bytes.fromhex(reply.get("data_hex"))

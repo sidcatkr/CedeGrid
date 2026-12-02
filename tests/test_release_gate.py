@@ -222,6 +222,71 @@ class ReleaseGateTests(CandidateFixture):
         release.verify_checksums(self.root, self.manifest['artifacts'])
 
 
+class AcceptedBlockedGateTests(CandidateFixture):
+    """A hardware gate the maintainers cannot run may ship BLOCKED, only with a written acceptance."""
+
+    def block(self, gate_id, accepted=True):
+        gate = self.gate(gate_id)
+        gate.update(status='BLOCKED', artifact_sha256=[], evidence=[],
+                    reason='No Intel Mac on macOS 14 is available to the maintainers.')
+        if accepted:
+            gate['accepted'] = {'by': 'maintainer', 'on': '2026-12-02',
+                                'reason': 'Released without this hardware; see docs/hardware-validation.md.'}
+        return gate
+
+    def blocked(self):
+        self.gates['stable_readiness'] = False
+        return self.assertRaisesRegex(ValueError, 'stable release blocked by')
+
+    def test_an_accepted_blocked_hardware_gate_does_not_hold_the_release(self):
+        self.block('PLATFORM-MACOS-X64')
+        result = self.validate()
+        self.assertTrue(result['stable_readiness'])
+        self.assertEqual(result['accepted_blocked_gates'], ['PLATFORM-MACOS-X64'])
+        self.assertEqual(result['unqualified_gates'], [])
+
+    def test_a_blocked_gate_without_acceptance_holds_the_release(self):
+        self.block('PLATFORM-MACOS-X64', accepted=False)
+        with self.blocked():
+            self.validate()
+
+    def test_only_the_hardware_gates_may_be_accepted_blocked(self):
+        self.assertEqual(release.HARDWARE_GATES, {
+            'PLATFORM-LINUX-X64', 'PLATFORM-LINUX-ARM64', 'PLATFORM-MACOS-X64', 'PLATFORM-MACOS-ARM64',
+            'RECOVERY-MACOS', 'PHYSICAL-THREE-HOST', 'GPU-RTX5060TI', 'GPU-L4', 'ARTIFACT-CONTROL'})
+        for gate_id in sorted(release.REQUIRED - release.HARDWARE_GATES):
+            with self.subTest(gate=gate_id):
+                saved = copy.deepcopy(self.gates)
+                self.block(gate_id)
+                with self.blocked():
+                    self.validate()
+                self.gates = saved
+
+    def test_an_incomplete_acceptance_does_not_count(self):
+        changes = [('by', ''), ('on', 'today'), ('reason', ' '), ('extra', 'x')]
+        for field, value in changes:
+            with self.subTest(field=field):
+                saved = copy.deepcopy(self.gates)
+                self.block('GPU-L4')['accepted'][field] = value
+                with self.blocked():
+                    self.validate()
+                self.gates = saved
+        self.block('GPU-L4')['reason'] = ''
+        with self.blocked():
+            self.validate()
+
+    def test_an_acceptance_holds_only_for_its_own_candidate(self):
+        self.block('GPU-L4')['source_commit'] = 'b' * 40
+        with self.blocked():
+            self.validate()
+
+    def test_evidence_kept_on_a_blocked_gate_is_still_checked(self):
+        gate = self.block('PLATFORM-LINUX-X64')
+        gate['evidence'] = [{'path': 'evidence/qualification.json', 'sha256': '0' * 64}]
+        with self.assertRaisesRegex(ValueError, 'evidence hash mismatch'):
+            self.validate()
+
+
 class ReleaseFileTests(CandidateFixture):
     """0.3 ships files on GitHub Releases only (003 FR-073)."""
 
@@ -380,6 +445,27 @@ class HomebrewTapTests(unittest.TestCase):
                          ['https://github.com/sidcatkr/CedeGrid/releases', 'https://github.com/sidcatkr/CedeGrid'])
 
 
+class ReleaseNotesTests(unittest.TestCase):
+    """release.yml publishes docs/release.md as the notes, where relative links do not resolve."""
+
+    def test_every_link_is_absolute_and_repository_links_name_the_release_tag(self):
+        text = (REPOSITORY / 'docs/release.md').read_text()
+        cargo = (REPOSITORY / 'Cargo.toml').read_text()
+        prefix = release_version.table_value(cargo, 'package', 'repository') + '/blob/v' + V + '/'
+        inline = re.findall(r'\]\(([^)\s]+)\)', text)
+        defined = re.findall(r'^\[[^\]]+\]:\s*(\S+)\s*$', text, re.M)
+        self.assertTrue(defined)
+        for target in inline + defined:
+            with self.subTest(target=target):
+                self.assertRegex(target, r'^https://')
+                if target.startswith(prefix):
+                    self.assertTrue((REPOSITORY / target[len(prefix):].partition('#')[0]).is_file())
+                else:
+                    self.assertNotIn('/CedeGrid/blob/', target)
+        for key in re.findall(r'\]\[([^\]]+)\]', text):
+            self.assertIn('\n[' + key + ']: ', text)
+
+
 class ReleaseVersionTests(unittest.TestCase):
     def root(self, cargo, python, npm):
         directory = tempfile.TemporaryDirectory()
@@ -429,6 +515,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(source.count('tools/build_deb.py'), 1)
         for pair in ('linux-x64-gnu:amd64', 'linux-arm64-gnu:arm64'):
             self.assertIn(pair, source)
+        # The packages carry the license and notices of the CLI archive of the same binary.
+        self.assertIn('--standalone "candidate/standalone/cedegrid-$RELEASE_VERSION-${pair%%:*}.tar.gz"', source)
 
     def test_publish_workflow_does_not_rebuild_or_repack(self):
         source = (REPOSITORY / '.github/workflows/release.yml').read_text()

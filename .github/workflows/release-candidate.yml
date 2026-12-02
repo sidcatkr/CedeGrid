@@ -103,6 +103,7 @@ jobs:
           # The System mode Debian packages from the same Linux binaries (005 FR-033).
           for pair in linux-x64-gnu:amd64 linux-arm64-gnu:arm64; do
             python tools/build_deb.py --binary "native/native-${pair%%:*}/cedegrid" \
+              --standalone "candidate/standalone/cedegrid-$RELEASE_VERSION-${pair%%:*}.tar.gz" \
               --packaging packaging/deb --version "$RELEASE_VERSION" --arch "${pair##*:}" --output candidate/deb
           done
           python - <<'PY'

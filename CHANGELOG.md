@@ -216,6 +216,11 @@
   grant of an unprotected run that has an attempt still running on the host, and ends every other
   started grant. A grant is now recorded when its launch is authorized, and it also ends when an
   attempt of its run finishes with its result accepted.
+- **Blocked hardware gates.** `tools/release_manifest.py` lets the nine hardware gates (platform
+  minimums, Intel macOS recovery, three hosts, both GPUs, artifact load) ship BLOCKED with a
+  written acceptance of the exact candidate, and lists them as accepted, never as qualified.
+  Every other gate must still pass. The Debian packages carry the license and notices under
+  `/usr/share/doc`.
 
 ### Fixed
 
@@ -259,7 +264,8 @@ These come from security reviews of this release. None needs a configuration cha
   it never sends.
 - **SDKs.** The Python client's deadline also bounds the reply head. Both SDKs refuse oversized
   integer tokens before converting them and accept an existing download only as the caller's own
-  regular file.
+  regular file that no other account can write. Downloads are saved with mode 0644 whatever the
+  umask, so the same artifact downloaded again matches the first copy.
 - **Dependencies.** The bundled SQLite is 3.54.1 (RUSTSEC-2026-0459), and rustls, rustls-webpki,
   webpki-roots, url, tokio and rustix are on their patched releases. `cargo audit` reports no
   vulnerability; rustls-pemfile and unsafe-libyaml are flagged as unmaintained, with no fixed
