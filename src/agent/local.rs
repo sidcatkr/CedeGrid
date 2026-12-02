@@ -1391,11 +1391,11 @@ mod tests {
     fn local_state_follows_a_mergerfs_home_to_its_one_branch() {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let union = dir.path().join("union");
-        let existing = union.join("home/.local/state");
+        let existing = union.join("user/.local/state");
         std::fs::create_dir_all(&existing).unwrap();
         let state = existing.join("cedegrid/state");
-        let branch = dir.path().join("disk1/home/.local/state");
-        let other = dir.path().join("disk2/home/.local/state");
+        let branch = dir.path().join("disk1/user/.local/state");
+        let other = dir.path().join("disk2/user/.local/state");
         // FUSE under the union, and the branches a local disk unless `local` is false.
         let filesystem = |local: bool| {
             let union = union.clone();
@@ -1447,7 +1447,7 @@ mod tests {
             None
         );
         // Off FUSE, the state stays where it is without asking mergerfs.
-        let local = dir.path().join("disk1/home/.local/state/cedegrid/state");
+        let local = dir.path().join("disk1/user/.local/state/cedegrid/state");
         assert_eq!(
             union_branch(&local, &filesystem(true), &listing(vec![branch])),
             None
