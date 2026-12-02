@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Freeze or verify exact release bytes and enforce every stable qualification gate.
 
+Every gate must PASS, except that a hardware gate the maintainers cannot run may stay BLOCKED with
+a written acceptance of the exact candidate; such a gate is reported, never counted as qualified.
+
 The release version is Cargo.toml's; its gates file is docs/release-MAJOR.MINOR-gates.json. The
 release ships as files on GitHub Releases only: the standalone CLI archives, install.sh, the
 Homebrew formula, the SDK files and the Debian packages, with one SHA256SUMS whose names are the
@@ -29,6 +32,14 @@ REQUIRED = {
     'GPU-RTX5060TI', 'GPU-L4', 'ARTIFACT-CONTROL', 'SUPPLY-CHAIN', 'PUBLIC-EVIDENCE',
 }
 STATUSES = {'PASS', 'FAIL', 'BLOCKED', 'NOT_RUN'}
+# Gates that need hardware the maintainers may not have. Only these may ship BLOCKED, and only with
+# a written acceptance for the exact candidate; the release notes list them (user, 2026-12-02).
+HARDWARE_GATES = {
+    'PLATFORM-LINUX-X64', 'PLATFORM-LINUX-ARM64', 'PLATFORM-MACOS-X64', 'PLATFORM-MACOS-ARM64',
+    'RECOVERY-MACOS', 'PHYSICAL-THREE-HOST', 'GPU-RTX5060TI', 'GPU-L4', 'ARTIFACT-CONTROL',
+}
+ACCEPTANCE_FIELDS = {'by', 'on', 'reason'}
+DATE = re.compile(r'\d{4}-\d{2}-\d{2}\Z')
 ROOT = Path(__file__).resolve().parent.parent
 VERSION = release_version.version(ROOT)
 # Windows is not part of 0.3.0 (user, 2026-11-29).
@@ -239,6 +250,22 @@ def verify_evidence(packages, record):
             raise ValueError('PASS evidence hash mismatch: ' + record['id'])
     return True
 
+def accepted_blocked(packages, record, candidate):
+    """A BLOCKED hardware gate with a complete acceptance of this candidate; never qualified."""
+    accepted = record.get('accepted')
+    if not (record['id'] in HARDWARE_GATES and record['status'] == 'BLOCKED'
+            and isinstance(record.get('reason'), str) and record['reason'].strip()
+            and isinstance(accepted, dict) and set(accepted) == ACCEPTANCE_FIELDS
+            and all(isinstance(value, str) and value.strip() for value in accepted.values())
+            and DATE.fullmatch(accepted['on'])
+            and record.get('source_commit') == candidate.get('source_commit')
+            and record.get('source_sha256') == candidate.get('source_sha256')):
+        return False
+    # Partial evidence kept on the gate must still be the original files.
+    if record.get('evidence'):
+        verify_evidence(packages, record)
+    return True
+
 def checksums(artifacts):
     """SHA256SUMS as published: each file under its release name, which is its base name."""
     names = [Path(item['path']).name for item in artifacts]
@@ -282,7 +309,7 @@ def validate(packages, gates, require_stable=False):
     coherent = isinstance(sha, str) and bool(SHA256.fullmatch(sha)) and candidate.get('artifacts') == artifacts
     if sha is not None:
         verify_source_snapshot(packages, candidate)
-    reasons = []
+    reasons, accepted = [], []
     for record in records:
         referenced = record.get('artifact_sha256')
         qualified = (coherent and record['status'] == 'PASS' and record.get('source_sha256') == sha
@@ -291,7 +318,11 @@ def validate(packages, gates, require_stable=False):
                      and len(referenced) == len(set(referenced)) and set(referenced) <= artifact_hashes
                      and relevant_hashes(record['id'], artifacts, package_manifest.get('native_inputs', {})) <= set(referenced)
                      and verify_evidence(packages, record))
-        if not qualified:
+        if qualified:
+            continue
+        if coherent and accepted_blocked(packages, record, candidate):
+            accepted.append(record['id'])
+        else:
             reasons.append(record['id'])
     complete = (expected() | {source_archive()} <= {a['path'] for a in artifacts}
                 and set(package_manifest.get('native_inputs',{})) == NATIVE)
@@ -303,7 +334,8 @@ def validate(packages, gates, require_stable=False):
     if require_stable and not stable:
         raise ValueError('stable release blocked by: ' + ', '.join(reasons))
     return {'artifact_hashes_verified': len(artifacts), 'stable_readiness': stable,
-            'unqualified_gates': reasons, 'source_sha256': sha, 'publication': 'NOT_RUN'}
+            'unqualified_gates': reasons, 'accepted_blocked_gates': accepted,
+            'source_sha256': sha, 'publication': 'NOT_RUN'}
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

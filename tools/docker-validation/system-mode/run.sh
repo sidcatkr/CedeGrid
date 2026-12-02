@@ -25,8 +25,14 @@ runuser -u test -- env CEDEGRID_TEST_RELEASE="${CEDEGRID_TEST_RELEASE:-}" sh -eu
     fi
     profile=debug
     if [ "${CEDEGRID_TEST_RELEASE:-}" = 1 ]; then profile=release; fi
-    rm -rf "$HOME/debs"
+    rm -rf "$HOME/debs" "$HOME/cli"
+    # build_deb.py takes the notices from a CLI archive of the same binary, as the release does.
+    mkdir -p "$HOME/cli/cedegrid-test"
+    cp "target/$profile/cedegrid" LICENSE NOTICE "$HOME/cli/cedegrid-test/"
+    echo "# Native dependency notices" > "$HOME/cli/cedegrid-test/THIRD_PARTY_NOTICES.md"
+    tar -C "$HOME/cli" -czf "$HOME/cli/cedegrid-test.tar.gz" cedegrid-test
     python3 tools/build_deb.py --binary "target/$profile/cedegrid" --packaging packaging/deb \
+        --standalone "$HOME/cli/cedegrid-test.tar.gz" \
         --version 0.0.0~test --arch "$(dpkg --print-architecture)" --output "$HOME/debs"
     cargo test --locked --test system_mode --no-run --message-format=json \
         | python3 -c "import json,sys

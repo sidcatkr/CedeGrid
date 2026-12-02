@@ -53,6 +53,23 @@ test('download synchronizes new ancestors and reports uncertainty after publicat
         await client.download(artifact, join(directory, 'portable', 'out.bin'), { durability: 'portable' });
     } finally { fs.open = originalOpen; rmSync(directory, { recursive: true, force: true }); }
 });
+test('a repeated download matches itself under a group-writable umask', { skip: process.platform === 'win32' }, async () => {
+    // Ubuntu gives accounts with their own group umask 002; the SDK's own download must still
+    // match itself on a second download, so it is never left group-writable.
+    const directory = realpathSync(mkdtempSync(join(tmpdir(), 'cedegrid-download-')));
+    const payload = Buffer.from('artifact');
+    const artifact = { sha256: createHash('sha256').update(payload).digest('hex'), size: BigInt(payload.length) };
+    const client = Object.create(Client.prototype) as Client;
+    client.request = async () => ({ data_hex: payload.toString('hex') });
+    const previous = process.umask(0o002);
+    try {
+        const destination = join(directory, 'artifact.bin');
+        await client.download(artifact, destination);
+        assert.equal((await fs.stat(destination)).mode & 0o022, 0);
+        assert.equal(await client.download(artifact, destination), destination);
+        assert.deepEqual(readFileSync(destination), payload);
+    } finally { process.umask(previous); rmSync(directory, { recursive: true, force: true }); }
+});
 test('exact numeric kinds, Unicode, extreme finite floats and negative zero', () => {
     const value = parseJson('{"nested":[9007199254740993,18446744073709551615,-9223372036854775808,1,1.0,-0,-0.0,5e-324,1.7976931348623157e308],"语言":"한국어"}') as any;
     assert.deepEqual(value.nested.slice(0, 3), [9007199254740993n, U64_MAX, -9223372036854775808n]);

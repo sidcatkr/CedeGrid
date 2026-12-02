@@ -14,7 +14,7 @@
     "NOT_RUN"
   ],
   "stable_readiness": false,
-  "readiness_rule": "All listed required qualification gates must be PASS with verified source/artifact hashes matching one frozen candidate and complete evidence; missing or mismatched evidence is never PASS.",
+  "readiness_rule": "All listed required qualification gates must be PASS with verified source/artifact hashes matching one frozen candidate and complete evidence; missing or mismatched evidence is never PASS. A hardware gate the maintainers cannot run may instead be BLOCKED with its reason and an accepted record (by, on, reason) for the same candidate; it is reported as accepted, never as qualified.",
   "required_gates": [
     {
       "id": "SOURCE-RUST",

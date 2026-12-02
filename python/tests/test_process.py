@@ -375,6 +375,22 @@ class ClientDownloadTests(unittest.TestCase):
         self.assertEqual(empty_again.read_bytes(), payload)
 
     @unittest.skipIf(os.name == 'nt', 'strict directory durability requires POSIX')
+    def test_download_repeats_under_a_group_writable_umask(self):
+        # Ubuntu gives accounts with their own group umask 002; the SDK's own download must
+        # still match itself on a second download, so it is never left group-writable.
+        payload = b'artifact'
+        client = self._new_client_with_data(payload)
+        destination = self.root / 'umask' / 'artifact.bin'
+        artifact = {'sha256': hashlib.sha256(payload).hexdigest(), 'size': len(payload)}
+        previous = os.umask(0o002)
+        try:
+            client.download(artifact, destination)
+            self.assertEqual(destination.stat().st_mode & 0o022, 0)
+            self.assertEqual(client.download(artifact, destination).read_bytes(), payload)
+        finally:
+            os.umask(previous)
+
+    @unittest.skipIf(os.name == 'nt', 'strict directory durability requires POSIX')
     def test_download_rejects_conflicting_existing_destination(self):
         payload = b'accepted artifact'
         destination = self.root / 'conflict' / 'artifact.bin'

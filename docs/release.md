@@ -11,6 +11,21 @@ The executable, Rust library, Python import and environment prefix are `cedegrid
 Runtime configuration is TOML 1.0. Rust 1.89, Python 3.10 and Node 22.14 are the compatibility
 floors.
 
+## Not verified in 0.3.0
+
+Release 0.3.0 was qualified on the machines the maintainers have. Its gates for these
+environments are recorded as blocked, with what each was checked on instead:
+
+- macOS 14, the minimum, on Apple silicon: checked on macOS 27 on Apple silicon.
+- macOS on an Intel Mac: not run; the Intel binary is built and packaged only.
+- Linux at the minimum, glibc 2.35 with kernel 5.15: checked with glibc 2.35 on a 6.8 kernel on
+  arm64, and on Ubuntu 26.04 on x64.
+- The NVIDIA RTX 5060 Ti and L4 GPU scenarios: not run.
+- Three physical hosts, and three agents uploading 256 MiB artifacts at once: not run.
+
+If you run CedeGrid on one of these, [Hardware validation](hardware-validation.md) has the
+commands and how to report the result.
+
 ## Version
 
 The release version is the `version` in Cargo.toml's `[package]` table. Every release tool and
@@ -64,8 +79,10 @@ names exactly those archives with their sha256. It refuses an SDK tarball that d
 package or an install hook, verifies embedded binary bytes, and scans extracted archive members,
 including printable native strings, for accidental private data. The candidate job then builds
 the System mode Debian packages, `cedegrid` and `cedegrid-system` for amd64 and arm64, with
-`tools/build_deb.py` from the same two Linux binaries. Preserve failed candidates and create a
-new candidate after fixes; resume only an unfinished package set without rewriting its files.
+`tools/build_deb.py` from the same two Linux binaries. Each package carries the license and the
+notices of the CLI archive that holds its binary, under `/usr/share/doc`. Preserve failed
+candidates and create a new candidate after fixes; resume only an unfinished package set without
+rewriting its files.
 
 `tools/verify_python_packages.py` installs the original wheel and an independently rebuilt
 sdist on Python 3.10 to 3.14, and refuses a wheel that holds more than the SDK.
@@ -85,9 +102,12 @@ version, and installs nothing from a changed tarball). The other gates keep the 
 [the 0.2 contract](release-0.2-spec.md) defines.
 
 A gate that needs hardware the maintainers do not have is recorded as BLOCKED with its reason,
-and the release notes list those environments. [Hardware validation](hardware-validation.md)
-gives the commands for each one and how to report a run, through the repository's issue
-template.
+and the release notes list those environments. Only the hardware gates may ship that way: the
+four `PLATFORM-*` gates, `RECOVERY-MACOS`, `PHYSICAL-THREE-HOST`, `GPU-RTX5060TI`, `GPU-L4` and
+`ARTIFACT-CONTROL`. Each needs an `accepted` record with `by`, `on` (a date) and `reason`, for the
+exact candidate; `--require-stable` then lists it under `accepted_blocked_gates`, never as
+qualified. Every other gate must pass. [Hardware validation](hardware-validation.md) gives the
+commands for each one and how to report a run, through the repository's issue template.
 
 Before a merge into `main`, a release or a tag, one more gate applies: an independent security
 review of the commit to be published, run in an isolated environment. Nothing is merged into

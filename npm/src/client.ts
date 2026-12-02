@@ -383,7 +383,9 @@ export class Client {
         await downloadDirectory(dirname(destination), durability === 'strict');
         const operationId = randomUUID();
         const temporary = join(dirname(destination), `.${basename(destination)}.${operationId}.download`);
-        const target = await fs.open(temporary, 'wx');
+        // 0644 whatever the umask: a group-writable copy would not match itself on the next
+        // download of the same artifact.
+        const target = await fs.open(temporary, 'wx', 0o644);
         let offset = 0n;
         const hash = createHash('sha256');
         try {
