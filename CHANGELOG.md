@@ -155,6 +155,11 @@
 
 ### Changed
 
+- **Install from the latest release.** `curl -fsSL
+  https://github.com/sidcatkr/CedeGrid/releases/latest/download/install.sh | sh` installs the
+  newest release into `~/.local/bin`, checked against that release's `SHA256SUMS`, and running it
+  again updates in place; a failed check keeps the earlier binary. A release's own copy,
+  `releases/download/v<version>/install.sh`, still installs that version.
 - **No Windows build in 0.3.0.** Release 0.3.0 has no Windows file, CI job or gate; the
   Windows client paths stay in the code but are not checked.
 - **Rust 1.89 is the minimum.** Building from source, `cargo install` included, needs Rust 1.89

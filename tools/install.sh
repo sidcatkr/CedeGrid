@@ -8,7 +8,11 @@
 # to check the release itself, download the tarball and run
 # `gh attestation verify <tarball> --repo sidcatkr/CedeGrid`.
 #
+#   curl -fsSL https://github.com/sidcatkr/CedeGrid/releases/latest/download/install.sh | sh
 #   curl -fsSL https://github.com/sidcatkr/CedeGrid/releases/download/v<version>/install.sh | sh
+#
+# Each release's copy has that release's version written in, so the latest release's copy installs
+# the newest version, and running it again updates an earlier install in place.
 #
 # CEDEGRID_VERSION, CEDEGRID_TARGET and CEDEGRID_RELEASE_URL override the version, the target and
 # where the files come from; a URL other than https:// is accepted only on this host's loopback.
@@ -91,10 +95,19 @@ binary=$work/unpacked/cedegrid-$version-$target/cedegrid
 
 bin=$HOME/.local/bin
 mkdir -p "$bin"
+updating=
+[ ! -e "$bin/cedegrid" ] || updating=1
 cp "$binary" "$bin/.cedegrid.$$"
 chmod 755 "$bin/.cedegrid.$$"
 mv -f "$bin/.cedegrid.$$" "$bin/cedegrid"
-echo "Installed cedegrid $version into $bin/cedegrid."
+if [ -n "$updating" ]; then
+	echo "Updated $bin/cedegrid to cedegrid $version."
+	# A running local agent keeps the binary it started with; it exits once it has had no runs
+	# for local.idle_exit_s.
+	echo "A local agent that is already running keeps the earlier version until it has had no runs for local.idle_exit_s (600 s by default)."
+else
+	echo "Installed cedegrid $version into $bin/cedegrid."
+fi
 
 case ":$PATH:" in
 *":$bin:"*) ;;

@@ -39,7 +39,7 @@ together and run `cargo check` so Cargo.lock follows. The release's gates file i
 
 | File | What it holds |
 | --- | --- |
-| `install.sh` | The user-level installer, with the release version written in |
+| `install.sh` | The user-level installer, with the release version written in; the newest release's copy is at `releases/latest/download/install.sh` |
 | `cedegrid.rb` | The Homebrew formula, with each macOS and Linux tarball's sha256 written in |
 | `cedegrid-VERSION-linux-x64-gnu.tar.gz`, `cedegrid-VERSION-linux-arm64-gnu.tar.gz` | The CLI for Linux, glibc 2.35 and kernel 5.15 or newer |
 | `cedegrid-VERSION-darwin-arm64.tar.gz`, `cedegrid-VERSION-darwin-x64.tar.gz` | The CLI for macOS 14 or newer |
