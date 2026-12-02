@@ -50,7 +50,7 @@ fn family_termination_deadline_is_shared_and_unrelated_same_uid_child_survives()
             .spawn()
             .unwrap(),
     );
-    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let dir = StateDir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
     let store = StateStore::open(&dir.path().join("state")).unwrap();
     let code = r#"
 import sys,time
@@ -88,6 +88,9 @@ Path('leader-exit-time').write_text(str(time.clock_gettime_ns(time.CLOCK_MONOTON
         input_artifacts: vec![],
         required_controls: vec![],
         allow_fallback: true,
+        core_lever: false,
+        threads: None,
+        contention: None,
     };
     let options = SupervisorOptions {
         nice: 10,
@@ -96,6 +99,16 @@ Path('leader-exit-time').write_text(str(time.clock_gettime_ns(time.CLOCK_MONOTON
         lease_ms: 10000,
         prepare_timeout_ms: 3000,
         release_confirm_timeout_ms: 1000,
+        duty_period_ms: 100,
+        hint_deadline_ms: 5_000,
+        prefer_own_oom_victim: false,
+        ram_noise_tolerance_mib: 256,
+        ram_calm_window_ms: 1_500,
+        nofile_soft: None,
+        cpu_placement: None,
+        sched_idle: false,
+        tty: false,
+        logs: Default::default(),
     };
     let start = monotonic_now();
     let outcome = supervision::supervise(
@@ -139,3 +152,5 @@ Path('leader-exit-time').write_text(str(time.clock_gettime_ns(time.CLOCK_MONOTON
         "manager affected unrelated same-user child"
     );
 }
+
+include!("support/state_dir.rs");

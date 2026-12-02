@@ -5,8 +5,10 @@ use cedegrid::{
 };
 use std::collections::BTreeMap;
 
-fn store() -> (tempfile::TempDir, StateStore) {
-    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+include!("support/state_dir.rs");
+
+fn store() -> (StateDir, StateStore) {
+    let dir = StateDir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
     let store = StateStore::open(dir.path()).unwrap();
     (dir, store)
 }
@@ -34,6 +36,9 @@ fn request(task: &str, assignment: &str) -> LaunchRequest {
         input_artifacts: vec![],
         required_controls: vec![],
         allow_fallback: false,
+        core_lever: false,
+        threads: None,
+        contention: None,
     }
 }
 fn prepared(mut row: ExecutionRecord) -> ExecutionRecord {
@@ -251,7 +256,7 @@ fn offline_schema_two_upgrade_preserves_tasks_and_observations() {
         .unwrap();
     drop(db);
     assert!(StateStore::open(dir.path()).is_err());
-    let backup_root = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let backup_root = StateDir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
     cedegrid::upgrade::upgrade(
         dir.path(),
         &backup_root.path().join("bundle"),
@@ -266,7 +271,10 @@ fn offline_schema_two_upgrade_preserves_tasks_and_observations() {
     );
     assert!(upgraded.executions().unwrap().is_empty());
     assert_eq!(upgraded.observations(10).unwrap().len(), 1);
-    assert_eq!(upgraded.durability_settings().unwrap().schema_version, 5);
+    assert_eq!(
+        upgraded.durability_settings().unwrap().schema_version,
+        cedegrid::state::SCHEMA_VERSION
+    );
     assert!(upgraded.assign("existing-task", "forbidden-retry").is_err());
     upgraded
         .reserve(&request("new-task", "new-attempt"), &resources(1000))
@@ -283,7 +291,7 @@ fn unaudited_schema_one_requires_external_legacy_recovery_without_mutation() {
     drop(db);
     let before = std::fs::read(dir.path().join(DATABASE_FILENAME)).unwrap();
     assert!(StateStore::open(dir.path()).is_err());
-    let backup_root = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let backup_root = StateDir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
     let backup = backup_root.path().join("bundle");
     assert!(
         cedegrid::upgrade::upgrade(
@@ -440,10 +448,12 @@ fn assigned_multi_gpu_request_checks_every_requested_uuid_with_pending_charges()
 
 #[test]
 fn local_and_remote_reservations_cannot_exceed_or_change_task_attempt_cap() {
-    let d = tempfile::Builder::new()
-        .prefix(".attempt-limit-")
-        .tempdir_in(std::env::current_dir().unwrap())
-        .unwrap();
+    let d = StateDir(
+        tempfile::Builder::new()
+            .prefix(".attempt-limit-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap(),
+    );
     let s = StateStore::open(d.path()).unwrap();
     let mut r = request("bounded", "first");
     r.max_attempts = Some(1);
@@ -465,7 +475,7 @@ fn local_and_remote_reservations_cannot_exceed_or_change_task_attempt_cap() {
 #[test]
 fn rollback_profile_preserves_launch_barrier_and_uncertain_capacity_across_reopen() {
     use cedegrid::state::StorageProfile;
-    let directory = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let directory = StateDir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
     let store =
         StateStore::open_with_profile(directory.path(), StorageProfile::DeleteExtra).unwrap();
     let pending = store
@@ -508,4 +518,292 @@ fn rollback_profile_preserves_launch_barrier_and_uncertain_capacity_across_reope
             .reserve(&request("replacement", "replacement-1"), &resources(1000))
             .is_ok()
     );
+}
+
+#[test]
+fn applied_steps_are_journaled_for_the_running_attempt_only() {
+    use cedegrid::contention::{
+        AllocationContention, ResourceKey, StepRequest, YieldCause, YieldStep,
+    };
+    let (_dir, store) = store();
+    let row = store
+        .reserve(&request("a", "a1"), &resources(1000))
+        .unwrap();
+    let mut row = prepared(row);
+    store.transition(&row).unwrap();
+    row.phase = ExecutionPhase::Authorized;
+    store.transition(&row).unwrap();
+    row.phase = ExecutionPhase::Running;
+    store.transition(&row).unwrap();
+    let contention = AllocationContention {
+        sequence: 4,
+        applied: BTreeMap::from([(
+            ResourceKey::Cpu,
+            StepRequest {
+                step: YieldStep::Cap,
+                target: Some(250),
+                cause: YieldCause::ExternalGrowth,
+                deadline_ms: None,
+            },
+        )]),
+    };
+    assert!(store.contention("a1").unwrap().is_none());
+    store
+        .record_contention("a1", row.generation, &contention)
+        .unwrap();
+    assert_eq!(store.contention("a1").unwrap(), Some(contention.clone()));
+    // A stale generation never overwrites the live attempt's steps.
+    assert!(
+        store
+            .record_contention("a1", row.generation + 1, &contention)
+            .is_err()
+    );
+    // The record itself still reads back unchanged.
+    assert_eq!(
+        store.executions().unwrap()[0].phase,
+        ExecutionPhase::Running
+    );
+    row.phase = ExecutionPhase::Released;
+    store.transition(&row).unwrap();
+    assert!(
+        store
+            .record_contention("a1", row.generation, &contention)
+            .is_err()
+    );
+}
+
+/// A heartbeat reports unreleased work plus the last 256 released runs, so a node with a long
+/// history stays within the coordinator's 2048-entry bound (FR-081).
+#[test]
+fn a_heartbeat_reports_active_work_and_the_last_256_released_runs() {
+    let (dir, store) = store();
+    let mut row = store
+        .reserve(&request("seed", "seed1"), &resources(1000))
+        .unwrap();
+    row.phase = ExecutionPhase::Released;
+    store.transition(&row).unwrap();
+    // 2100 released runs, cloned from the seed in one transaction: one commit each would take
+    // minutes on a synced journal.
+    {
+        let mut db = rusqlite::Connection::open(dir.path().join(DATABASE_FILENAME)).unwrap();
+        let tx = db.transaction().unwrap();
+        let (request_json, record_json): (String, String) = tx
+            .query_row(
+                "SELECT request_json, record_json FROM executions WHERE assignment_id='seed1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        for i in 0..2100 {
+            let (task, assignment) = (format!("t{i}"), format!("a{i}"));
+            tx.execute(
+                "INSERT INTO tasks(task_id,replay_safe,status,generation,assignment_id) SELECT ?1,replay_safe,'assigned',1,?2 FROM tasks WHERE task_id='seed'",
+                rusqlite::params![task, assignment],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO assignments(assignment_id,task_id,generation) VALUES (?1,?2,1)",
+                rusqlite::params![assignment, task],
+            )
+            .unwrap();
+            let mut record: serde_json::Value = serde_json::from_str(&record_json).unwrap();
+            record["assignment_id"] = assignment.clone().into();
+            record["task_id"] = task.clone().into();
+            let mut request: serde_json::Value = serde_json::from_str(&request_json).unwrap();
+            request["assignment_id"] = assignment.clone().into();
+            request["task_id"] = task.into();
+            tx.execute(
+                "INSERT INTO executions(assignment_id,request_json,record_json) VALUES (?1,?2,?3)",
+                rusqlite::params![assignment, request.to_string(), record.to_string()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO execution_events(assignment_id,record_json) VALUES (?1,?2)",
+                rusqlite::params![assignment, record.to_string()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let running = store
+        .reserve(&request("live", "live1"), &resources(1000))
+        .unwrap();
+    let reported = store.heartbeat_executions().unwrap();
+    assert_eq!(
+        reported.len(),
+        1 + 256,
+        "the active run and the last 256 released"
+    );
+    assert!(
+        reported
+            .iter()
+            .any(|r| r.assignment_id == running.assignment_id)
+    );
+    // The newest released runs are the ones kept: a2099 back to a1844.
+    assert!(reported.iter().any(|r| r.assignment_id == "a2099"));
+    assert!(reported.iter().any(|r| r.assignment_id == "a1844"));
+    assert!(!reported.iter().any(|r| r.assignment_id == "a1843"));
+    assert!(reported.len() <= 2048);
+}
+
+/// 004 FR-016: observe lists a run as unprotected from its authorization until it is released,
+/// with its grant and, where recorded, the allowance and start of its first unprotected start.
+#[test]
+fn unprotected_runs_are_listed_from_authorization_until_release() {
+    use cedegrid::contention::{ContentionMode, ResourceKind};
+    let (dir, store) = store();
+    let grant = RunGrant {
+        confirmed: true,
+        requested_unix_ms: 7,
+    };
+    let mut granted = request("g", "g1");
+    granted.contention = Some(JobContention {
+        modes: BTreeMap::from([
+            (ResourceKind::Cpu, ContentionMode::Aggressive),
+            (ResourceKind::GpuCompute, ContentionMode::Aggressive),
+        ]),
+        admit_immediately: None,
+        unprotected: Some(grant),
+    });
+    let room = Resources {
+        cpu_millicores: 4000,
+        ram_mib: 1024,
+        gpu_memory_mib: BTreeMap::new(),
+    };
+    let row = store.reserve(&granted, &room).unwrap();
+    let plain = store.reserve(&request("p", "p1"), &room).unwrap();
+    assert!(store.unprotected_runs().unwrap().is_empty());
+    let mut candidate = prepared(row);
+    store.transition(&candidate).unwrap();
+    let mut other = prepared(plain);
+    store.transition(&other).unwrap();
+    assert!(store.unprotected_runs().unwrap().is_empty());
+    candidate.phase = ExecutionPhase::Authorized;
+    store.transition(&candidate).unwrap();
+    other.phase = ExecutionPhase::Authorized;
+    store.transition(&other).unwrap();
+    let listed = |allowance, started| {
+        vec![UnprotectedRun {
+            assignment_id: "g1".into(),
+            task_id: "g".into(),
+            grant,
+            allowance_set_at_unix_ms: allowance,
+            started_unix_ms: started,
+        }]
+    };
+    assert_eq!(store.unprotected_runs().unwrap(), listed(None, None));
+    cedegrid::state::record_grant(dir.path(), "g", 7, 5, 20).unwrap();
+    assert_eq!(store.unprotected_runs().unwrap(), listed(Some(5), Some(20)));
+    // doctor reads the same list without the store's locks, and marks each run.
+    let runs = cedegrid::state::read_unprotected_runs(dir.path()).unwrap();
+    assert_eq!(runs, listed(Some(5), Some(20)));
+    let text = cedegrid::explain::unprotected_text(&[], &runs, None);
+    assert!(
+        text.contains("  UNPROTECTED   g   since 1970-01-01 00:00 UTC"),
+        "{text}"
+    );
+    assert!(
+        cedegrid::explain::unprotected_text(&[], &[], Some("unknown reason"))
+            .contains("running unprotected: unknown, unknown reason")
+    );
+    candidate.phase = ExecutionPhase::Running;
+    store.transition(&candidate).unwrap();
+    assert_eq!(store.unprotected_runs().unwrap().len(), 1);
+    candidate.phase = ExecutionPhase::Released;
+    store.transition(&candidate).unwrap();
+    assert!(store.unprotected_runs().unwrap().is_empty());
+}
+
+/// 004 edge cases: turning the allowance off leaves a started grant only to a run with an
+/// attempt the journal has not released, which keeps it for its later attempts. A grant also
+/// ends when its run's result is taken.
+#[test]
+fn a_started_grant_ends_with_its_run_or_with_the_allowance() {
+    use cedegrid::state::{
+        Allowance, active_grant, allowance_for_run, clear_allowance, end_grant, record_grant,
+        set_allowance,
+    };
+    let (dir, store) = store();
+    let path = dir.path();
+    let room = Resources {
+        cpu_millicores: 4000,
+        ram_mib: 1024,
+        gpu_memory_mib: BTreeMap::new(),
+    };
+    store.reserve(&request("active", "a1"), &room).unwrap();
+    let mut done = prepared(store.reserve(&request("done", "d1"), &room).unwrap());
+    store.transition(&done).unwrap();
+    for phase in [
+        ExecutionPhase::Authorized,
+        ExecutionPhase::Running,
+        ExecutionPhase::Released,
+    ] {
+        done.phase = phase;
+        store.transition(&done).unwrap();
+    }
+    set_allowance(path, 5).unwrap();
+    for task in ["active", "done", "never"] {
+        record_grant(path, task, 7, 5, 20).unwrap();
+    }
+    clear_allowance(path).unwrap();
+    assert!(active_grant(path, "active", 7).is_some());
+    assert_eq!(active_grant(path, "done", 7), None);
+    assert_eq!(active_grant(path, "never", 7), None);
+    let off = Allowance::Off { reason: None };
+    assert_eq!(
+        allowance_for_run(path, "active", 7),
+        Allowance::On { set_at_unix_ms: 5 }
+    );
+    assert_eq!(allowance_for_run(path, "done", 7), off);
+    // The run's result was taken: a later launch under the same task reads the host's.
+    end_grant(path, "active").unwrap();
+    assert_eq!(active_grant(path, "active", 7), None);
+    assert_eq!(allowance_for_run(path, "active", 7), off);
+    end_grant(path, "active").unwrap();
+}
+
+/// A run's arrival stays with its unreleased work across a reopen. A launch beside unreleased
+/// work takes the earliest arrival there, a GPU launch counting only work on its devices, and a
+/// launch beside none takes its own time (006 FR-005).
+#[test]
+fn arrivals_follow_unreleased_work_and_survive_reopen() {
+    use std::collections::BTreeSet;
+    let (dir, store) = store();
+    let none = BTreeSet::new();
+    let gpu = BTreeSet::from(["GPU-a".to_string()]);
+    assert_eq!(store.launch_arrival(&none, 5_000).unwrap(), 5_000);
+    let first = store
+        .reserve(&request("a", "a1"), &resources(1000))
+        .unwrap();
+    store.record_arrival("a1", 5_000).unwrap();
+    assert_eq!(store.launch_arrival(&none, 9_000).unwrap(), 5_000);
+    // Nothing of own work holds that device yet.
+    assert_eq!(store.launch_arrival(&gpu, 9_000).unwrap(), 9_000);
+    let mut on_gpu = request("g", "g1");
+    on_gpu.resources.gpu_memory_mib = BTreeMap::from([("GPU-a".into(), 512)]);
+    let room = Resources {
+        cpu_millicores: 4000,
+        ram_mib: 1024,
+        gpu_memory_mib: BTreeMap::from([("GPU-a".into(), 8192)]),
+    };
+    store.reserve(&on_gpu, &room).unwrap();
+    store.record_arrival("g1", 9_000).unwrap();
+    assert_eq!(store.launch_arrival(&gpu, 12_000).unwrap(), 9_000);
+    assert_eq!(store.launch_arrival(&none, 12_000).unwrap(), 5_000);
+    drop(store);
+    let store = StateStore::open(dir.path()).unwrap();
+    assert_eq!(
+        store.arrivals().unwrap(),
+        BTreeMap::from([("a1".into(), 5_000), ("g1".into(), 9_000)])
+    );
+    let mut released = first;
+    released.phase = ExecutionPhase::Released;
+    store.transition(&released).unwrap();
+    assert_eq!(
+        store.arrivals().unwrap(),
+        BTreeMap::from([("g1".into(), 9_000)])
+    );
+    // CPU work beside the GPU run takes its arrival; once it is released too, a new run
+    // arrives anew.
+    assert_eq!(store.launch_arrival(&none, 15_000).unwrap(), 9_000);
 }

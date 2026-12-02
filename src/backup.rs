@@ -281,7 +281,11 @@ pub fn create(source: &Path, destination: &Path, limits: Limits) -> Result<Manif
     write_json(&destination.join(MANIFEST_FILENAME), &manifest)?;
     fs::remove_file(destination.join(INCOMPLETE_FILENAME))?;
     sync_dir(&destination)?;
-    sync_dir(destination.parent().unwrap())?;
+    sync_dir(
+        destination
+            .parent()
+            .context("backup destination has no parent")?,
+    )?;
     Ok(manifest)
 }
 
@@ -397,7 +401,10 @@ pub fn restore(
         )?;
         ensure!(actual == entry.sha256, "snapshot changed during restore");
     }
-    if original_schema < crate::state::SCHEMA_VERSION || original_distributed < 3 {
+    // Schema 5 migrates in place when the restored state is opened below.
+    if original_schema < crate::state::IN_PLACE_SCHEMA_VERSION
+        || original_distributed < crate::coordinator::DISTRIBUTED_SCHEMA
+    {
         crate::upgrade::migrate_database(
             &destination,
             manifest.storage_profile,
@@ -432,6 +439,10 @@ pub fn restore(
     checkpoint(&restored.connection)?;
     integrity(&restored.connection)?;
     drop(restored);
+    // A restored state never carries the unprotected allowance or a started grant
+    // (004 FR-015).
+    crate::state::clear_allowance(&destination)?;
+    crate::state::clear_grants(&destination)?;
     open_regular(&destination.join(DATABASE_FILENAME))?.sync_all()?;
     let report = RestoreReport {
         state_dir: destination.clone(),
@@ -443,7 +454,11 @@ pub fn restore(
     write_json(&destination.join("restore-receipt.json"), &report)?;
     fs::remove_file(destination.join(INCOMPLETE_FILENAME))?;
     sync_dir(&destination)?;
-    sync_dir(destination.parent().unwrap())?;
+    sync_dir(
+        destination
+            .parent()
+            .context("backup destination has no parent")?,
+    )?;
     Ok(report)
 }
 fn require_coordinator_only(store: &StateStore, root: &Path) -> Result<()> {
@@ -465,7 +480,10 @@ fn require_coordinator_only(store: &StateStore, root: &Path) -> Result<()> {
         [],
         |r| r.get(0),
     )?;
-    ensure!(matches!(schema, 1..=3), "unsupported distributed schema");
+    ensure!(
+        (1..=crate::coordinator::DISTRIBUTED_SCHEMA).contains(&schema),
+        "unsupported distributed schema"
+    );
     let local: i64 = store
         .connection
         .query_row("SELECT count(*) FROM executions", [], |r| r.get(0))?;
@@ -734,7 +752,11 @@ fn copy_or_hash(
     ensure!(bytes == size, "snapshot source shrank during copy");
     if let Some(out) = out {
         out.sync_all()?;
-        sync_dir(destination.unwrap().parent().unwrap())?;
+        sync_dir(
+            destination
+                .and_then(Path::parent)
+                .context("snapshot destination has no parent")?,
+        )?;
     } else {
         f.sync_all()?;
     }
@@ -772,7 +794,11 @@ fn copy_verified(
     }
     ensure!(bytes == entry.size, "snapshot shrank during restore");
     out.sync_all()?;
-    sync_dir(destination.parent().unwrap())?;
+    sync_dir(
+        destination
+            .parent()
+            .context("backup destination has no parent")?,
+    )?;
     Ok(hex::encode(digest.finalize()))
 }
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -785,7 +811,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     f.write_all(&data)?;
     f.write_all(b"\n")?;
     f.sync_all()?;
-    sync_dir(path.parent().unwrap())
+    sync_dir(path.parent().context("path has no parent directory")?)
 }
 fn sync_dir(path: &Path) -> Result<()> {
     File::open(path)?.sync_all()?;
@@ -797,10 +823,12 @@ mod lock_tests {
     use super::*;
     #[test]
     fn duplicate_description_retains_service_ownership_until_final_close() {
-        let directory = tempfile::Builder::new()
-            .prefix(".lock-test-")
-            .tempdir_in(std::env::current_dir().unwrap())
-            .unwrap();
+        let directory = crate::namespace::TestStateDir(
+            tempfile::Builder::new()
+                .prefix(".lock-test-")
+                .tempdir_in(std::env::current_dir().unwrap())
+                .unwrap(),
+        );
         let path = directory.path().join("coordinator.lock");
         let file = OpenOptions::new()
             .read(true)

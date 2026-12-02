@@ -123,6 +123,23 @@ impl VerifiedArtifact {
     }
 }
 
+/// The store has no room for another upload's reservation.
+#[derive(Debug)]
+pub struct QuotaExhausted;
+
+impl std::fmt::Display for QuotaExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("artifact quota exhausted")
+    }
+}
+
+impl std::error::Error for QuotaExhausted {}
+
+/// The most uploads one attempt may have begun and not yet published. An agent sends an
+/// attempt's artifacts one after another, so more than a few open at once is not its doing,
+/// and each open one holds a reservation of twice its declared size.
+pub const MAX_OPEN_UPLOADS_PER_ATTEMPT: usize = 8;
+
 impl ArtifactStore {
     pub fn open(root: &Path, max_bytes: u64, quota_bytes: u64) -> Result<Self> {
         ensure!(
@@ -165,19 +182,23 @@ impl ArtifactStore {
             regular_metadata(&meta)?;
             ensure!(fs::read(&meta)? == data, "upload metadata collision");
         } else {
-            let used = self.disk_usage()?;
+            let (used, open) = self.usage(Some((assignment_id, generation)))?;
             ensure!(
-                used.checked_add(
+                open < MAX_OPEN_UPLOADS_PER_ATTEMPT,
+                "this attempt has {MAX_OPEN_UPLOADS_PER_ATTEMPT} uploads begun and not committed; commit or abort one first"
+            );
+            let wanted = used
+                .checked_add(
                     artifact
                         .size
                         .checked_mul(2)
-                        .context("artifact size overflow")?
+                        .context("artifact size overflow")?,
                 )
                 .and_then(|n| n.checked_add(data.len() as u64))
-                .context("disk accounting overflow")?
-                    <= self.quota_bytes,
-                "artifact quota exhausted"
-            );
+                .context("disk accounting overflow")?;
+            if wanted > self.quota_bytes {
+                return Err(QuotaExhausted.into());
+            }
             let temporary = self
                 .root
                 .join("uploads")
@@ -380,7 +401,33 @@ impl ArtifactStore {
         Ok((data, eof))
     }
     pub fn disk_usage(&self) -> Result<u64> {
+        Ok(self.usage(None)?.0)
+    }
+    /// The uploads that were begun and whose content no blob holds yet, each with its ID.
+    /// They are the ones that hold a reservation for bytes that may never arrive.
+    pub fn unpublished(&self) -> Result<Vec<(String, UploadMetadata)>> {
+        let mut uploads = Vec::new();
+        for entry in fs::read_dir(self.root.join("uploads"))? {
+            let path = entry?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            regular_metadata(&path)?;
+            let metadata: UploadMetadata = serde_json::from_slice(&fs::read(&path)?)?;
+            if !self.blob(&metadata.artifact.sha256)?.exists() {
+                uploads.push((id.to_owned(), metadata));
+            }
+        }
+        Ok(uploads)
+    }
+    /// The bytes charged against the quota and, for `attempt`, how many of its uploads are
+    /// begun and not published.
+    fn usage(&self, attempt: Option<(&str, u64)>) -> Result<(u64, usize)> {
         let mut total = 0u64;
+        let mut open = 0usize;
         for directory in ["uploads", "blobs"] {
             for entry in fs::read_dir(self.root.join(directory))? {
                 let entry = entry?;
@@ -397,14 +444,19 @@ impl ArtifactStore {
                     }
                     let metadata: UploadMetadata =
                         serde_json::from_slice(&fs::read(entry.path())?)?;
+                    let published = self.blob(&metadata.artifact.sha256)?.exists();
+                    if !published
+                        && attempt.is_some_and(|(assignment, generation)| {
+                            metadata.assignment_id == assignment
+                                && metadata.generation == generation
+                        })
+                    {
+                        open += 1;
+                    }
                     metadata
                         .artifact
                         .size
-                        .saturating_mul(if self.blob(&metadata.artifact.sha256)?.exists() {
-                            1
-                        } else {
-                            2
-                        })
+                        .saturating_mul(if published { 1 } else { 2 })
                         .saturating_add(m.len())
                 } else {
                     m.len()
@@ -414,7 +466,7 @@ impl ArtifactStore {
                     .context("artifact quota overflow")?;
             }
         }
-        Ok(total)
+        Ok((total, open))
     }
     fn blob(&self, sha256: &str) -> Result<PathBuf> {
         validate_hash(sha256)?;

@@ -1,10 +1,13 @@
 use cedegrid::{execution_model::*, managed_children::*, model::Resources, state::StateStore};
 use std::{collections::BTreeMap, path::PathBuf};
-fn dir() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix(".managed-child-test-")
-        .tempdir_in(std::env::current_dir().unwrap())
-        .unwrap()
+include!("support/state_dir.rs");
+fn dir() -> StateDir {
+    StateDir(
+        tempfile::Builder::new()
+            .prefix(".managed-child-test-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap(),
+    )
 }
 fn setup(path: &std::path::Path) -> (StateStore, ExecutionRecord, LaunchRequest) {
     let store = StateStore::open(path).unwrap();
@@ -28,6 +31,9 @@ fn setup(path: &std::path::Path) -> (StateStore, ExecutionRecord, LaunchRequest)
         input_artifacts: vec![],
         required_controls: vec![],
         allow_fallback: true,
+        core_lever: false,
+        threads: None,
+        contention: None,
     };
     let mut parent = store.reserve(&request, &request.resources).unwrap();
     parent.phase = ExecutionPhase::Prepared;

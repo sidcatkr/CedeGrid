@@ -8,6 +8,50 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
 pub const API_VERSION: u32 = 1;
+pub const FEATURE_API: &str = "api/1";
+pub const FEATURE_CONTENTION: &str = "contention/1";
+/// `Request::Leases` and `Response::Leases` (FR-074).
+pub const FEATURE_LEASE_BATCH: &str = "lease_batch/1";
+/// `NodeReport.sample_age_ms`: freshness from the agent's own monotonic clock (FR-079).
+pub const FEATURE_REPORT_AGE: &str = "report_age/1";
+/// `Request::AwaitWork` and `Response::Work`: a node with room waits for new work instead of
+/// its next heartbeat (006 SC-001).
+pub const FEATURE_AWAIT_WORK: &str = "await_work/1";
+/// Features this coordinator advertises in every heartbeat reply.
+pub const COORDINATOR_FEATURES: [&str; 5] = [
+    FEATURE_API,
+    FEATURE_CONTENTION,
+    FEATURE_LEASE_BATCH,
+    FEATURE_REPORT_AGE,
+    FEATURE_AWAIT_WORK,
+];
+/// The most allocations one node report lists. A node never has more to report, so the
+/// coordinator also keeps no more unrecognized allocations than this for one node.
+pub const MAX_REPORT_ALLOCATIONS: usize = 2048;
+/// The largest reply a client takes. The coordinator keeps a heartbeat reply's offers under it.
+pub const MAX_RPC_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// The longest failure detail kept, on the node and in the coordinator's ledger.
+pub const MAX_FAILURE_DETAIL_BYTES: usize = 4096;
+/// The first `MAX_FAILURE_DETAIL_BYTES` of a failure detail, cut at a character boundary.
+pub fn bounded_failure_detail(detail: &str) -> &str {
+    let mut end = detail.len().min(MAX_FAILURE_DETAIL_BYTES);
+    while !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    &detail[..end]
+}
+/// Text from the other end of a connection with every control character replaced, so it
+/// cannot move a terminal's cursor or start a new line in a log.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+/// The longest one `Request::AwaitWork` is held, within the node client's 15 s deadline.
+pub const MAX_AWAIT_WORK_MS: u64 = 10_000;
+/// The most items, and serialized bytes of items, one lease batch carries (FR-074).
+pub const MAX_LEASE_BATCH_ITEMS: usize = 128;
+pub const MAX_LEASE_BATCH_BYTES: usize = 1024 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsIdentity {
@@ -104,6 +148,14 @@ pub struct AllocationReport {
     pub observed: Option<Resources>,
     #[serde(default)]
     pub detail: String,
+    /// Why the allocation yielded. Sent only after `contention/1` negotiation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yield_cause: Option<crate::contention::YieldCause>,
+    /// Readiness as the supervisor reports it (FR-062), after negotiation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint_ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observes_drain: Option<bool>,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -136,6 +188,92 @@ pub struct NodeReport {
     pub launch_slots: u32,
     pub available_controls: Vec<String>,
     pub allocations: Vec<AllocationReport>,
+    /// Agent features; present only after the coordinator advertised them, since
+    /// a 0.2 coordinator rejects unknown report fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contention: Option<NodeContentionReport>,
+    /// Milliseconds from the sample to the send, on the agent's monotonic clock, behind
+    /// `report_age/1`; freshness is judged by it rather than by two hosts' wall clocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_age_ms: Option<u64>,
+}
+
+impl NodeReport {
+    /// Whether the report was fresh when it arrived at `received_ms` (FR-079): by the
+    /// agent's sample age when it carries one, else by the wall clocks as before.
+    pub fn fresh_at(&self, received_ms: u64, ttl_ms: u64) -> bool {
+        match self.sample_age_ms {
+            Some(age) => age <= ttl_ms,
+            None => received_ms.saturating_sub(self.observed_at_unix_ms) <= ttl_ms,
+        }
+    }
+}
+/// Per-resource admission and mode summary (`contention/1`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct NodeContentionReport {
+    pub resources: BTreeMap<crate::contention::ResourceKey, ResourceContentionReport>,
+    pub exceptions: Vec<crate::model::ExceptionNotice>,
+    /// The node's cap on job-requested modes (FR-030).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_mode: Option<crate::contention::ContentionMode>,
+    /// The agent's worker limit, so zero launch slots at the limit tell a full node
+    /// from one that paces its growth.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_workers: Option<u32>,
+    /// The budget a run with admit immediately is placed against (006 FR-013): sent wherever
+    /// the node cap reaches Performance. Admit immediately needs no allowance; unprotected,
+    /// which implies it, is checked against the allowance at launch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admit_immediately_budget: Option<crate::model::Resources>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceContentionReport {
+    pub mode: crate::contention::ContentionMode,
+    pub admission: crate::contention::Admission,
+    /// CPU or RAM admission is closed only by the node's own allocations that have no
+    /// first measurement yet, or by the cooldown only they restarted (FR-028).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub admission_own_new: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_share: Option<u64>,
+    /// Allocations at each yield step above none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub step_summary: BTreeMap<crate::contention::YieldStep, u32>,
+    /// Steps by cause, so `status` shows own usage over its target apart (FR-018).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cause_summary: BTreeMap<crate::contention::YieldCause, u32>,
+    /// CPU in use by CedeGrid itself, shown apart from external usage (FR-069).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cedegrid: Option<u64>,
+    /// What the resource holds back and why (SC-016).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_back: Option<crate::model::HeldBack>,
+    /// Admission there is as plain Linux would start work (006 FR-007): on a GPU, the
+    /// coordinator may place more than one new task on the device in one pass.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plain_admission: bool,
+}
+/// The longest assignment ID a node takes. The coordinator's are 36 bytes; a file name holds 255.
+pub const ASSIGNMENT_ID_MAX: usize = 128;
+
+/// Whether an assignment ID is safe as one path component: letters, digits, `.`, `_` and `-`,
+/// no longer than `ASSIGNMENT_ID_MAX`, and not a name that means this directory or its parent.
+/// A node checks every ID a coordinator sends before the ID reaches a path.
+pub fn safe_assignment_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= ASSIGNMENT_ID_MAX
+        && !matches!(id, "." | "..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Assignment {
@@ -173,12 +311,52 @@ pub struct Lease {
     pub valid_for_ms: u64,
     pub drain: bool,
 }
+/// One item of a lease batch, with the fields of the single request (FR-074).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LeaseItem {
+    Prepared {
+        assignment_id: String,
+        generation: u64,
+        coordinator_epoch: u64,
+        record: Box<crate::execution_model::ExecutionRecord>,
+    },
+    Renew {
+        assignment_id: String,
+        generation: u64,
+        coordinator_epoch: u64,
+        previous_sequence: u64,
+    },
+}
+
+impl LeaseItem {
+    pub fn assignment_id(&self) -> &str {
+        match self {
+            LeaseItem::Prepared { assignment_id, .. } | LeaseItem::Renew { assignment_id, .. } => {
+                assignment_id
+            }
+        }
+    }
+}
+
+/// One lease batch item's result, in the item's position: a lease, or the single request's
+/// refusal message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LeaseResult {
+    Lease { lease: Lease },
+    Error { message: String },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeartbeatReply {
     pub coordinator_epoch: u64,
     pub assignments: Vec<Assignment>,
     pub drain: Vec<String>,
     pub uncertain: Vec<String>,
+    /// Coordinator features. 0.2 agents ignore the field; 0.2 coordinators omit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArtifactRef {
@@ -256,6 +434,12 @@ pub enum Request {
     Heartbeat {
         report: NodeReport,
     },
+    /// Held until the work generation differs from `seen` or `wait_ms` passes, at most
+    /// `MAX_AWAIT_WORK_MS`, behind `await_work/1`. Answered with `Response::Work`.
+    AwaitWork {
+        seen: u64,
+        wait_ms: u64,
+    },
     Prepared {
         assignment_id: String,
         generation: u64,
@@ -268,6 +452,10 @@ pub enum Request {
         coordinator_epoch: u64,
         previous_sequence: u64,
     },
+    /// Renewals and initial authorizations of one agent iteration, behind `lease_batch/1`.
+    Leases {
+        items: Vec<LeaseItem>,
+    },
     Complete {
         submission: ResultSubmission,
     },
@@ -277,6 +465,10 @@ pub enum Request {
         detail: String,
         #[serde(default)]
         failure_kind: FailureKind,
+        /// Why the allocation yielded, as the node classified it. Sent only after
+        /// `contention/1` negotiation (FR-076).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        yield_cause: Option<crate::contention::YieldCause>,
     },
     PublishCheckpoint {
         submission: ResultSubmission,
@@ -320,8 +512,15 @@ pub enum Response {
     Heartbeat {
         reply: HeartbeatReply,
     },
+    /// The coordinator's work generation: it moves whenever a task becomes queued.
+    Work {
+        generation: u64,
+    },
     Lease {
         lease: Lease,
+    },
+    Leases {
+        results: Vec<LeaseResult>,
     },
     Receipt {
         receipt: Receipt,
@@ -443,7 +642,7 @@ impl RpcClient {
             anyhow::ensure!(
                 response
                     .content_length()
-                    .is_none_or(|s| s <= 8 * 1024 * 1024),
+                    .is_none_or(|s| s <= MAX_RPC_RESPONSE_BYTES as u64),
                 "RPC response too large"
             );
             let mut body = Vec::new();
@@ -451,7 +650,7 @@ impl RpcClient {
                 anyhow::ensure!(
                     body.len()
                         .checked_add(chunk.len())
-                        .is_some_and(|len| len <= 8 * 1024 * 1024),
+                        .is_some_and(|len| len <= MAX_RPC_RESPONSE_BYTES),
                     "RPC response too large"
                 );
                 self.pace(chunk.len()).await?;
@@ -459,7 +658,12 @@ impl RpcClient {
             }
             let response: Response = crate::numeric::from_slice(&body)?;
             if let Response::Error { message } = &response {
-                anyhow::bail!("coordinator rejected request: {message}");
+                // The text reaches the user's terminal and the agent's event lines: the other
+                // end chose it, so control characters do not pass.
+                anyhow::bail!(
+                    "coordinator rejected request: {}",
+                    printable(bounded_failure_detail(message))
+                );
             }
             Ok(response)
         })
@@ -475,8 +679,8 @@ pub async fn rpc(endpoint: &str, tls: &TlsIdentity, request: &Request) -> anyhow
 impl NodeReport {
     pub fn validate_bounds(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.allocations.len() <= 2048,
-            "ERR_CEDEGRID_INVENTORY_LIMIT: maximum 2048 allocation entries; reservations remain retained"
+            self.allocations.len() <= MAX_REPORT_ALLOCATIONS,
+            "ERR_CEDEGRID_INVENTORY_LIMIT: maximum {MAX_REPORT_ALLOCATIONS} allocation entries; reservations remain retained"
         );
         anyhow::ensure!(
             self.available_controls.len() <= 64
@@ -485,6 +689,11 @@ impl NodeReport {
                     && c.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))),
             "ERR_CEDEGRID_INVENTORY_LIMIT: invalid controls"
+        );
+        // The ledger keeps integers as signed 64-bit values.
+        anyhow::ensure!(
+            self.observed_at_unix_ms <= i64::MAX as u64,
+            "ERR_CEDEGRID_INVENTORY_LIMIT: observation time out of range"
         );
         let mut ids = std::collections::BTreeSet::new();
         for a in &self.allocations {
@@ -555,12 +764,50 @@ pub fn validate_launch_request(request: &LaunchRequest) -> anyhow::Result<()> {
             && (request.managed_child_limit == 0 || (!request.single_process && request.no_escape)),
         "ERR_CEDEGRID_ARGUMENT: invalid managed-child contract"
     );
+    anyhow::ensure!(
+        request.contention.as_ref().is_none_or(|contention| {
+            !contention.modes.is_empty()
+                || contention.admit_immediately.is_some()
+                || contention.unprotected.is_some()
+        }),
+        "ERR_CEDEGRID_ARGUMENT: a per-job contention override needs a mode or an option"
+    );
+    // Each option needs its own confirmation; on Yield First or Neutral work it has no effect,
+    // which the run's decisions say (006 FR-012, FR-015).
+    if let Some(contention) = &request.contention {
+        anyhow::ensure!(
+            contention
+                .admit_immediately
+                .is_none_or(|grant| grant.confirmed),
+            "ERR_CEDEGRID_ADMIT_CONFIRMATION: confirm_admit_immediately is missing"
+        );
+        anyhow::ensure!(
+            contention.unprotected.is_none_or(|grant| grant.confirmed),
+            "ERR_CEDEGRID_UNPROTECTED_CONFIRMATION: confirm_unprotected is missing"
+        );
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::ResultSubmission;
+
+    /// Text the other end chose is shown without its control characters, and a failure detail
+    /// is cut at a character boundary.
+    #[test]
+    fn text_from_the_other_end_is_made_printable_and_bounded() {
+        use super::{MAX_FAILURE_DETAIL_BYTES, bounded_failure_detail, printable};
+        assert_eq!(
+            printable("ok\u{1b}[2Jgone\r\nnext\t\0"),
+            "ok?[2Jgone??next??"
+        );
+        assert_eq!(printable("한국어 text"), "한국어 text");
+        let long = "é".repeat(MAX_FAILURE_DETAIL_BYTES);
+        let cut = bounded_failure_detail(&long);
+        assert!(cut.len() <= MAX_FAILURE_DETAIL_BYTES && cut.chars().all(|c| c == 'é'));
+        assert_eq!(bounded_failure_detail("short"), "short");
+    }
 
     #[test]
     fn result_payload_numbers_survive_all_protocol_parse_hops() {

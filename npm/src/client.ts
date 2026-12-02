@@ -1,5 +1,5 @@
 import * as https from 'node:https';
-import { readFileSync, createReadStream, promises as fs } from 'node:fs';
+import { readFileSync, createReadStream, constants as fsConstants, promises as fs } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
@@ -10,6 +10,35 @@ import { CedeGridError, DeadlineExceeded, DownloadUncertain, RemoteError, Valida
 async function syncDirectory(path: string): Promise<void> {
     const directory = await fs.open(path, 'r');
     try { await directory.sync(); } finally { await directory.close(); }
+}
+/**
+ * Whether an existing destination is this account's own regular file with that content. The
+ * file is opened once without following a link and checked and hashed through that handle, so
+ * what is checked is what is read. A file another account owns or may write is refused: it
+ * could change after the check.
+ */
+async function sameContent(destination: string, sha256: string): Promise<boolean> {
+    let handle;
+    try {
+        handle = await fs.open(destination, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+    }
+    catch {
+        return false;
+    }
+    try {
+        const info = await handle.stat();
+        if (!info.isFile())
+            return false;
+        if (typeof process.getuid === 'function' && (info.uid !== process.getuid() || (info.mode & 0o022) !== 0))
+            return false;
+        const hash = createHash('sha256');
+        for await (const chunk of handle.createReadStream({ autoClose: false }))
+            hash.update(chunk);
+        return hash.digest('hex') === sha256;
+    }
+    finally {
+        await handle.close().catch(() => { });
+    }
 }
 async function downloadDirectory(path: string, strict: boolean): Promise<void> {
     const missing: string[] = [];
@@ -34,6 +63,10 @@ async function downloadDirectory(path: string, strict: boolean): Promise<void> {
     }
 }
 export type RpcReply = Record<string, any>;
+/** Task statuses in status replies. `completed` and `cancelled` are terminal. */
+export const TASK_STATUSES = ['queued', 'assigned', 'completed', 'needs_reconciliation', 'cancelled'] as const;
+export type TaskStatus = typeof TASK_STATUSES[number];
+export const TERMINAL_TASK_STATUSES: readonly TaskStatus[] = ['completed', 'cancelled'];
 export type StatusCollection = 'tasks' | 'jobs' | 'pools' | 'nodes' | 'allocations' | 'pool_nodes' | 'reported_allocations' | 'unrecognized_allocations';
 export interface StatusFilters {
     jobId?: string;
@@ -59,6 +92,39 @@ export interface CommandOptions {
     managedChildLimit?: IntegerInput;
     inputArtifacts?: JsonValue[];
     maxAttempts?: IntegerInput;
+    /** Requested mode per resource; the node's max_mode still caps it. */
+    contentionModes?: Partial<Record<ContentionResource, ContentionMode>>;
+    /** Admit immediately for this submission (006); needs the confirmation too. */
+    admitImmediately?: boolean;
+    /** The second explicit confirmation for admit immediately. */
+    confirmAdmitImmediately?: boolean;
+    /** Unprotected for this submission (006); needs the confirmation and the host's allowance. */
+    unprotected?: boolean;
+    /** The second explicit confirmation for unprotected. */
+    confirmUnprotected?: boolean;
+    /** With 'auto', the agent sets OpenMP, MKL and OpenBLAS thread counts to the CPUs the run may use at launch (003 FR-061). */
+    threads?: 'auto';
+}
+/** The task schema's fields as `commandTask` takes them (003 FR-060): its three arguments, then
+ * every `CommandOptions` key. The type check below fails to compile when the two drift apart. */
+export const COMMAND_TASK_FIELDS = ['taskId', 'argv', 'cwd', 'cpuMillicores', 'ramMib', 'gpuVramMib', 'env', 'replaySafe',
+    'allocationClass', 'requiredControls', 'singleProcess', 'noEscape', 'managedChildLimit', 'inputArtifacts', 'maxAttempts',
+    'contentionModes', 'admitImmediately', 'confirmAdmitImmediately', 'unprotected', 'confirmUnprotected', 'threads'] as const;
+type ListedOption = Exclude<typeof COMMAND_TASK_FIELDS[number], 'taskId' | 'argv' | 'cwd'>;
+const optionsListed: Exclude<keyof CommandOptions, ListedOption> extends never ? true : false = true;
+const listedOptionsExist: Exclude<ListedOption, keyof CommandOptions> extends never ? true : false = true;
+void optionsListed; void listedOptionsExist;
+export const CONTENTION_RESOURCES = ['cpu', 'ram', 'gpu_compute', 'gpu_memory'] as const;
+export const CONTENTION_MODES = ['yield_first', 'neutral', 'performance', 'aggressive'] as const;
+export type ContentionResource = typeof CONTENTION_RESOURCES[number];
+export type ContentionMode = typeof CONTENTION_MODES[number];
+/** The most tasks the coordinator accepts in one job (`submit` in src/coordinator.rs). */
+export const MAX_JOB_TASKS = 100000;
+/** The largest RPC request body the coordinator accepts. */
+export const MAX_REQUEST_BYTES = 3 * 1024 * 1024;
+/** The exact body `request` sends for this operation. */
+function requestBody(op: string, payload: Record<string, unknown>): Buffer {
+    return Buffer.from(stringifyJson(protocolValue({ op, ...payload })));
 }
 export function textField(value: unknown, name: string, nonempty = false): asserts value is string { if (typeof value !== 'string' || value.includes('\0') || (nonempty && !value))
     throw new ValidationError(`${name} must be ${nonempty ? 'nonempty ' : ''}text without NUL`); }
@@ -100,6 +166,35 @@ export function commandTask(taskId: string, argv: string[], cwd: string, options
         result.max_attempts = integer(options.maxAttempts, 'maxAttempts', 1n, 4294967295n);
     if (options.inputArtifacts)
         result.input_artifacts = options.inputArtifacts;
+    if (options.contentionModes !== undefined) {
+        const modes = options.contentionModes;
+        const entries = typeof modes === 'object' && modes !== null && !Array.isArray(modes) ? Object.entries(modes) : [];
+        if (!entries.length || entries.some(([k, v]) => !(CONTENTION_RESOURCES as readonly string[]).includes(k) || !(CONTENTION_MODES as readonly unknown[]).includes(v)))
+            throw new ValidationError('contentionModes must map resources to modes');
+        result.contention = { modes: Object.fromEntries(entries) as Record<string, string> };
+    }
+    // 006: each option is sent only with its confirmation; the launching agent still checks the
+    // host's allowance for unprotected. On Yield First or Neutral work an option has no effect.
+    const runOptions: [string, unknown, unknown, string][] = [
+        ['admit_immediately', options.admitImmediately ?? false, options.confirmAdmitImmediately ?? false, 'ERR_CEDEGRID_ADMIT_CONFIRMATION'],
+        ['unprotected', options.unprotected ?? false, options.confirmUnprotected ?? false, 'ERR_CEDEGRID_UNPROTECTED_CONFIRMATION'],
+    ];
+    for (const [name, value, confirmed, code] of runOptions) {
+        if (typeof value !== 'boolean' || typeof confirmed !== 'boolean')
+            throw new ValidationError(`${name} and confirm_${name} must be booleans`);
+        if (!value)
+            continue;
+        if (!confirmed)
+            throw new ValidationError(`${code}: confirm_${name} is missing`);
+        const contention = (result.contention ??= { modes: {} }) as Record<string, unknown>;
+        contention[name] = { confirmed: true, requested_unix_ms: Date.now() };
+    }
+    // 003 FR-061: the agent sets the thread-count variables the run does not set itself.
+    if (options.threads !== undefined) {
+        if (options.threads !== 'auto')
+            throw new ValidationError("threads must be 'auto' or absent");
+        result.threads = options.threads;
+    }
     return result;
 }
 export class Client {
@@ -137,8 +232,8 @@ export class Client {
         textField(op, 'op', true);
         if ('op' in payload)
             throw new ValidationError('payload cannot override operation');
-        const body = Buffer.from(stringifyJson(protocolValue({ op, ...payload })));
-        if (body.length > 3 * 1024 * 1024)
+        const body = requestBody(op, payload);
+        if (body.length > MAX_REQUEST_BYTES)
             throw new RemoteError('RPC request exceeds 3 MiB', 'ERR_CEDEGRID_REQUEST_TOO_LARGE');
         const reserve = op === 'read_artifact' ? 2 * Number(integer(payload.max_bytes ?? 0n, 'max_bytes', 0n, 1048576n)) + 512 : 0;
         await this.pace(body.length + reserve, deadline);
@@ -171,7 +266,14 @@ export class Client {
         await this.pace(Math.max(0, response.length - reserve), deadline);
         if (performance.now() >= deadline)
             throw new DeadlineExceeded();
-        const result = parseJson(new TextDecoder('utf-8', { fatal: true }).decode(response));
+        let text: string;
+        try {
+            text = new TextDecoder('utf-8', { fatal: true }).decode(response);
+        }
+        catch (cause) {
+            throw new ValidationError('invalid JSON', { cause });
+        }
+        const result = parseJson(text);
         if (performance.now() >= deadline)
             throw new DeadlineExceeded();
         if (!result || Array.isArray(result) || typeof result !== 'object')
@@ -188,6 +290,35 @@ export class Client {
     submit(jobId: string, poolId: string, tasks: Record<string, JsonValue>[], options: {
         priority?: IntegerInput;
     } = {}): Promise<RpcReply> { return this.request('submit', { job: { job_id: jobId, pool_id: poolId, tasks, priority: integer(options.priority ?? 0n, 'priority', -2147483648n, 2147483647n) } }); }
+    /** Submit many independent tasks as one job, in one request. The job is one coordinator
+     * commit, so the agent receives the whole burst at once. The batch is checked here before
+     * anything is sent; the coordinator accepts or refuses the whole job. */
+    async submitBatch(jobId: string, poolId: string, tasks: Record<string, JsonValue>[], options: {
+        priority?: IntegerInput;
+    } = {}): Promise<RpcReply> {
+        textField(jobId, 'jobId', true);
+        textField(poolId, 'poolId', true);
+        if (!Array.isArray(tasks))
+            throw new ValidationError('tasks must be an array of commandTask tasks');
+        if (!tasks.length)
+            throw new ValidationError('a batch needs at least one task');
+        if (tasks.length > MAX_JOB_TASKS)
+            throw new ValidationError(`a batch holds at most ${MAX_JOB_TASKS} tasks`);
+        const seen = new Set<string>();
+        for (const task of tasks) {
+            const taskId = task !== null && typeof task === 'object' && !Array.isArray(task) ? task.task_id : undefined;
+            if (typeof taskId !== 'string' || !taskId)
+                throw new ValidationError('each batch task must be a commandTask task with a task ID');
+            if (seen.has(taskId))
+                throw new ValidationError(`task ID ${taskId} appears more than once in the batch`);
+            seen.add(taskId);
+        }
+        const job = { job_id: jobId, pool_id: poolId, tasks: [...tasks], priority: integer(options.priority ?? 0n, 'priority', -2147483648n, 2147483647n) };
+        const size = requestBody('submit', { job }).length;
+        if (size > MAX_REQUEST_BYTES)
+            throw new ValidationError(`batch request is ${size} bytes, over the 3 MiB RPC limit; split it into smaller jobs`);
+        return this.request('submit', { job });
+    }
     status(jobId?: string): Promise<RpcReply> { return this.request('status', { job_id: jobId ?? null }); }
     statusPage(collection: StatusCollection, filters: StatusFilters = {}): Promise<RpcReply> { return this.request('status_page', { collection, job_id: filters.jobId ?? null, node_id: filters.nodeId ?? null, pool_id: filters.poolId ?? null, limit: integer(filters.limit ?? 100n, 'limit', 1n, 1000n), cursor: filters.cursor ?? null }); }
     async *iterStatus(collection: StatusCollection, filters: StatusFilters = {}): AsyncGenerator<RpcReply> { let cursor = filters.cursor; for (;;) {
@@ -200,6 +331,7 @@ export class Client {
             throw new RemoteError('status cursor did not advance', 'ERR_CEDEGRID_PROTOCOL');
         cursor = next;
     } }
+    /** Queued tasks end at once, running ones after their drain. Cancellation is terminal. */
     cancel(jobId: string): Promise<RpcReply> { return this.request('cancel', { job_id: jobId }); }
     drainNode(nodeId: string, drain = true): Promise<RpcReply> { return this.request('drain_node', { node_id: nodeId, drain }); }
     async result(taskId: string): Promise<RpcReply | null> { return (await this.request('get_result', { task_id: taskId })).submission; }
@@ -212,7 +344,12 @@ export class Client {
             hash.update(chunk);
         const artifact = { sha256: hash.digest('hex'), size: (await fs.stat(path, { bigint: true })).size };
         let reply = await this.request('begin_upload', { assignment_id: assignmentId, generation: integer(generation, 'generation', 1n, I64_MAX), artifact });
-        let offset = integer(reply.offset, 'offset', 0n, artifact.size);
+        const uploadId = reply.upload_id;
+        if (typeof uploadId !== 'string' || typeof reply.offset !== 'bigint')
+            throw new RemoteError('invalid upload reply');
+        if (reply.offset < 0n || reply.offset > artifact.size)
+            throw new RemoteError('invalid resumable upload offset');
+        let offset = reply.offset;
         const source = await fs.open(path, 'r');
         try {
             const buffer = Buffer.alloc(1024 * 1024);
@@ -220,7 +357,7 @@ export class Client {
                 const { bytesRead } = await source.read(buffer, 0, Number(artifact.size - offset < 1048576n ? artifact.size - offset : 1048576n), offset);
                 if (!bytesRead)
                     throw new RemoteError('artifact source changed');
-                reply = await this.request('upload_chunk', { upload_id: reply.upload_id, offset, data_hex: buffer.subarray(0, bytesRead).toString('hex') });
+                reply = await this.request('upload_chunk', { upload_id: uploadId, offset, data_hex: buffer.subarray(0, bytesRead).toString('hex') });
                 offset += BigInt(bytesRead);
                 if (reply.offset !== offset)
                     throw new RemoteError('upload offset mismatch');
@@ -229,7 +366,10 @@ export class Client {
         finally {
             await source.close();
         }
-        return (await this.request('commit_upload', { upload_id: reply.upload_id })).artifact;
+        const committed = (await this.request('commit_upload', { upload_id: uploadId })).artifact;
+        if (!committed || Array.isArray(committed) || typeof committed !== 'object')
+            throw new RemoteError('invalid upload reply');
+        return committed;
     }
     async download(artifact: Artifact, destination: string, options: { durability?: 'strict' | 'portable' } = {}): Promise<string> {
         const durability = options.durability ?? 'strict';
@@ -271,13 +411,7 @@ export class Client {
                 catch (error) {
                     if ((error as NodeJS.ErrnoException).code !== 'EEXIST')
                         throw error;
-                    const info = await fs.lstat(destination);
-                    if (!info.isFile())
-                        throw new ValidationError('destination is not a regular file');
-                    const existing = createHash('sha256');
-                    for await (const chunk of createReadStream(destination))
-                        existing.update(chunk);
-                    if (existing.digest('hex') !== artifact.sha256)
+                    if (!await sameContent(destination, artifact.sha256))
                         throw new ValidationError('immutable download conflict');
                 }
                 await fs.unlink(temporary);

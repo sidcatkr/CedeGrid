@@ -63,10 +63,12 @@ fn owned_cuda_context_is_observed_then_released_after_drain() {
         !evidence.exists(),
         "refuse overwriting an existing evidence file"
     );
-    let dir = tempfile::Builder::new()
-        .prefix("gpu-native-")
-        .tempdir_in(std::env::current_dir().unwrap())
-        .unwrap();
+    let dir = StateDir(
+        tempfile::Builder::new()
+            .prefix("gpu-native-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap(),
+    );
     let marker = dir.path().join("cuda-ready");
     let script = "import os,pathlib,time,torch; assert torch.cuda.is_available(); torch.set_num_threads(1); x=torch.ones(8*1024*1024,device='cuda'); torch.cuda.synchronize(); pathlib.Path(os.environ['READY']).write_text(str(x.sum().item())); time.sleep(30)";
     let request = LaunchRequest {
@@ -93,6 +95,9 @@ fn owned_cuda_context_is_observed_then_released_after_drain() {
         input_artifacts: vec![],
         required_controls: vec!["process_handle".into()],
         allow_fallback: false,
+        core_lever: false,
+        threads: None,
+        contention: None,
     };
     let capacity = request.resources.clone();
     let store = StateStore::open(&dir.path().join("state")).unwrap();
@@ -104,6 +109,16 @@ fn owned_cuda_context_is_observed_then_released_after_drain() {
         lease_ms: 30000,
         prepare_timeout_ms: 10000,
         release_confirm_timeout_ms: 10000,
+        duty_period_ms: 500,
+        hint_deadline_ms: 5_000,
+        prefer_own_oom_victim: false,
+        ram_noise_tolerance_mib: 256,
+        ram_calm_window_ms: 1_500,
+        nofile_soft: None,
+        cpu_placement: None,
+        sched_idle: false,
+        tty: false,
+        logs: Default::default(),
     };
     let mut control = GpuReadyDrain {
         marker,
@@ -143,3 +158,5 @@ fn owned_cuda_context_is_observed_then_released_after_drain() {
     )
     .unwrap();
 }
+
+include!("support/state_dir.rs");

@@ -21,10 +21,26 @@ dist/
 *.egg-info/
 .pytest_cache/
 
+# Source export output (tools/pack_source_review.py --output source-export).
+/source-export/
+
 # Private development evidence and retained failed test fixtures.
 /docs/work-log.md
 /.distributed-service-*/
+/.launch-burst-*/
+/.tmp*/
 
 # SDK build dependencies and package archives.
 /npm/node_modules/
 /npm/*.tgz
+
+# Local Docker validation files; only the Linux check and System mode images are tracked.
+/tools/docker-validation/*
+!/tools/docker-validation/linux-check/
+/tools/docker-validation/linux-check/*
+!/tools/docker-validation/linux-check/Dockerfile
+!/tools/docker-validation/linux-check/run.sh
+!/tools/docker-validation/system-mode/
+/tools/docker-validation/system-mode/*
+!/tools/docker-validation/system-mode/Dockerfile
+!/tools/docker-validation/system-mode/run.sh

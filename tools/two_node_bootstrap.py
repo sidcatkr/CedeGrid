@@ -22,7 +22,7 @@ from cedegrid import Client, sha256_file
 from make_test_pki import generate as generate_pki
 from soak import AllocationLedger
 from validation_runtime import OwnedProcess, atomic_json, home_executable, inside_home, local_guard
-from runtime_config import atomic_runtime_config
+from runtime_config import atomic_runtime_config, scale_up_cooldowns
 
 SERVICE_SECONDS = 1400
 WORK_SECONDS = 1200
@@ -127,7 +127,7 @@ def burst_settings(args):
         result = {'kind': 'docker', 'home': '/home/cedegrid', 'root': root, 'cpus': [0, 1], 'reserve_ram_mib': 1024,
                   'python': remote_path(root, 'venv-isolated/bin/python'),
                   'binary': remote_path(root, 'source/ResourceManager/target/release/cedegrid'),
-                  'source_root': remote_path(root, 'source/Kaggriculture'),
+                  'source_root': remote_path(root, 'source/application'),
                   'sdk_root': remote_path(root, 'source/ResourceManager/python')}
     result['storage_profile'] = storage_profile(getattr(args, 'burst_storage_profile', 'wal_full'))
     return result
@@ -141,7 +141,7 @@ def node_settings(node_id, mode, state, reserve_ram, reserve_cpu, profile='wal_f
                           'release_confirm_timeout_ms': 10000},
             'monitor': {'interval_ms': 500}, 'cpu': {'reserve_physical_cores': reserve_cpu, 'nice': 10},
             'ram': {'reserve_mib': reserve_ram, 'reserve_percent': 5},
-            'gpu': {'scale_up_cooldown_ms': 3000},
+            'gpu': {'scale_up_cooldown_ms': 3000}, 'contention': scale_up_cooldowns(3000),
             'lifecycle': {'drain_timeout_ms': 3000, 'term_grace_ms': 2000,
                           'heartbeat_interval_ms': 2000, 'allocation_lease_ms': 10000},
             'cgroup': {'enabled': False}}
@@ -161,7 +161,7 @@ def prepare(args):
         raise ValueError('distinct node identities required')
     cpus = cpu_list(args.anchor_cpus)
     python = home_executable(args.python); binary = home_executable(args.binary)
-    source = inside_home(getattr(args, 'source_root', None) or root / 'source/Kaggriculture')
+    source = inside_home(getattr(args, 'source_root', None) or root / 'source/application')
     sdk = inside_home(getattr(args, 'sdk_root', None) or root / 'source/ResourceManager/python')
     manager = sdk.parent
     placement = burst_settings(args)
@@ -467,7 +467,7 @@ def argument_parser():
     for name in ('root', 'run-id', 'python', 'binary', 'candidate', 'bootstrap', 'dataset', 'anchor-cpus', 'anchor-node-id', 'burst-node-id'):
         prep.add_argument('--' + name, required=True)
     prep.add_argument('--docker-root', default=DEFAULT_DOCKER_ROOT)
-    prep.add_argument('--source-root', help='existing anchor application source; default ROOT/source/Kaggriculture')
+    prep.add_argument('--source-root', help='existing anchor application source; default ROOT/source/application')
     prep.add_argument('--sdk-root', help='existing anchor Python SDK; default ROOT/source/ResourceManager/python')
     prep.add_argument('--burst-home', help='explicit physical burst runtime home; requires all burst paths, CPUs and endpoint')
     for name in ('root', 'python', 'binary', 'source-root', 'sdk-root', 'cpus'):

@@ -92,6 +92,41 @@
       "error": "ERR_CEDEGRID_CONFIG"
     },
     {
+      "id": "CFG-07-removed-floor-policy",
+      "kind": "node",
+      "toml": "config_version = 1\n[contention]\nfloor_policy = \"c\"\n",
+      "error": "ERR_CEDEGRID_CONFIG"
+    },
+    {
+      "id": "CFG-07-performance-loads-without-acknowledgement",
+      "kind": "node",
+      "toml": "config_version = 1\n[contention]\ndefault_mode = \"performance\"\n",
+      "expected": {
+        "cpu_weight": {
+          "kind": "integer",
+          "decimal": "10"
+        }
+      }
+    },
+    {
+      "id": "CFG-07-noise-tolerance-bound",
+      "kind": "node",
+      "toml": "config_version = 1\n[contention]\nacknowledge_caution = [\"relaxed_detection\"]\n[contention.gpu_memory]\nnoise_tolerance_mib = 1025\n",
+      "error": "ERR_CEDEGRID_CONFIG"
+    },
+    {
+      "id": "CFG-07-monitor-interval-bound",
+      "kind": "node",
+      "toml": "config_version = 1\n[monitor]\ninterval_ms = 10001\n",
+      "error": "ERR_CEDEGRID_CONFIG"
+    },
+    {
+      "id": "CFG-07-reduced-margin-unacknowledged",
+      "kind": "node",
+      "toml": "config_version = 1\n[contention.cpu]\nneutral_margin_percent = 3\n",
+      "error": "ERR_CEDEGRID_CONFIG"
+    },
+    {
       "id": "CFG-03-symlink-config",
       "kind": "node",
       "config_path": "links/config.toml",
@@ -721,6 +756,812 @@
         "No in-place downgrade"
       ]
     }
+  ],
+  "target_file_cases": [
+    {
+      "id": "TF-01",
+      "description": "An allowance without a target: no target, the allowance at its own sequence.",
+      "file": {
+        "version": 1,
+        "sequence": 0,
+        "deadline_unix_ms": 0,
+        "step": "none",
+        "targets": {},
+        "allowance": {
+          "cpu_millicores": 7000,
+          "ram_mib": 20480,
+          "gpu_memory_mib": {
+            "GPU-a": 18432
+          }
+        },
+        "allowance_sequence": 1
+      },
+      "targets": null,
+      "allowance": {
+        "sequence": 1,
+        "cpu_millicores": 7000,
+        "ram_mib": 20480,
+        "gpu_memory_mib": {
+          "GPU-a": 18432
+        }
+      },
+      "save_progress": 0
+    },
+    {
+      "id": "TF-02",
+      "description": "A hint and the allowance, each at its own sequence.",
+      "file": {
+        "version": 1,
+        "sequence": 3,
+        "deadline_unix_ms": 1793000000000,
+        "step": "hint",
+        "targets": {
+          "ram_mib": 6144
+        },
+        "allowance": {
+          "cpu_millicores": 7000,
+          "ram_mib": 20480,
+          "gpu_memory_mib": {
+            "GPU-a": 18432
+          }
+        },
+        "allowance_sequence": 2
+      },
+      "targets": {
+        "sequence": 3,
+        "deadline_unix_ms": 1793000000000,
+        "step": "hint",
+        "cpu_millicores": null,
+        "ram_mib": 6144,
+        "gpu_memory_mib": {}
+      },
+      "allowance": {
+        "sequence": 2,
+        "cpu_millicores": 7000,
+        "ram_mib": 20480,
+        "gpu_memory_mib": {
+          "GPU-a": 18432
+        }
+      },
+      "save_progress": 0
+    },
+    {
+      "id": "TF-03",
+      "description": "A target file without an allowance, as written before FR-071.",
+      "file": {
+        "version": 1,
+        "sequence": 4,
+        "deadline_unix_ms": 1793000000000,
+        "step": "none",
+        "targets": {}
+      },
+      "targets": {
+        "sequence": 4,
+        "deadline_unix_ms": 1793000000000,
+        "step": "none",
+        "cpu_millicores": null,
+        "ram_mib": null,
+        "gpu_memory_mib": {}
+      },
+      "allowance": null,
+      "save_progress": 0
+    },
+    {
+      "id": "TF-04",
+      "description": "An invalid allowance is ignored and the target kept.",
+      "file": {
+        "version": 1,
+        "sequence": 5,
+        "deadline_unix_ms": 1793000000000,
+        "step": "hint",
+        "targets": {
+          "cpu_millicores": 2000
+        },
+        "allowance": {
+          "ram_mib": -1
+        },
+        "allowance_sequence": 1
+      },
+      "targets": {
+        "sequence": 5,
+        "deadline_unix_ms": 1793000000000,
+        "step": "hint",
+        "cpu_millicores": 2000,
+        "ram_mib": null,
+        "gpu_memory_mib": {}
+      },
+      "allowance": null,
+      "save_progress": 0
+    },
+    {
+      "id": "TF-05",
+      "description": "A newer version is no file at all.",
+      "file": {
+        "version": 2,
+        "sequence": 6,
+        "deadline_unix_ms": 0,
+        "step": "hint",
+        "targets": {},
+        "allowance": {
+          "cpu_millicores": 7000,
+          "ram_mib": 20480,
+          "gpu_memory_mib": {
+            "GPU-a": 18432
+          }
+        },
+        "allowance_sequence": 1
+      },
+      "targets": null,
+      "allowance": null,
+      "save_progress": 0
+    },
+    {
+      "id": "TF-06",
+      "description": "A save-progress request without a target or an allowance.",
+      "file": {
+        "version": 1,
+        "sequence": 0,
+        "deadline_unix_ms": 0,
+        "step": "none",
+        "targets": {},
+        "save_progress_sequence": 1
+      },
+      "targets": null,
+      "allowance": null,
+      "save_progress": 1
+    },
+    {
+      "id": "TF-07",
+      "description": "An invalid save-progress sequence is ignored and the target kept.",
+      "file": {
+        "version": 1,
+        "sequence": 7,
+        "deadline_unix_ms": 1793000000000,
+        "step": "hint",
+        "targets": {
+          "ram_mib": 4096
+        },
+        "save_progress_sequence": -1
+      },
+      "targets": {
+        "sequence": 7,
+        "deadline_unix_ms": 1793000000000,
+        "step": "hint",
+        "cpu_millicores": null,
+        "ram_mib": 4096,
+        "gpu_memory_mib": {}
+      },
+      "allowance": null,
+      "save_progress": 0
+    },
+    {
+      "id": "TF-08",
+      "description": "An amount given as null is unset, in a target and in an allowance; the supervisor never writes one.",
+      "file": {
+        "version": 1,
+        "sequence": 8,
+        "deadline_unix_ms": 1793000000000,
+        "step": "hint",
+        "targets": {
+          "cpu_millicores": null,
+          "ram_mib": 2048
+        },
+        "allowance": {
+          "cpu_millicores": 7000,
+          "ram_mib": null
+        },
+        "allowance_sequence": 3,
+        "save_progress_sequence": 2
+      },
+      "targets": {
+        "sequence": 8,
+        "deadline_unix_ms": 1793000000000,
+        "step": "hint",
+        "cpu_millicores": null,
+        "ram_mib": 2048,
+        "gpu_memory_mib": {}
+      },
+      "allowance": {
+        "sequence": 3,
+        "cpu_millicores": 7000,
+        "ram_mib": null,
+        "gpu_memory_mib": {}
+      },
+      "save_progress": 2
+    },
+    {
+      "id": "TF-09",
+      "description": "A core grant without a target: how many CPUs the run may use now, and their IDs (003 FR-043).",
+      "file": {
+        "version": 1,
+        "sequence": 0,
+        "deadline_unix_ms": 0,
+        "step": "none",
+        "targets": {},
+        "granted_cores": 2,
+        "granted_cpus": [0, 4]
+      },
+      "targets": null,
+      "allowance": null,
+      "save_progress": 0,
+      "granted": {"count": 2, "cpus": [0, 4]}
+    },
+    {
+      "id": "TF-10",
+      "description": "A core grant whose count exceeds its CPU IDs is ignored without losing the target.",
+      "file": {
+        "version": 1,
+        "sequence": 5,
+        "deadline_unix_ms": 1793000000000,
+        "step": "hint",
+        "targets": {"cpu_millicores": 2000},
+        "granted_cores": 3,
+        "granted_cpus": [0, 4]
+      },
+      "targets": {
+        "sequence": 5,
+        "deadline_unix_ms": 1793000000000,
+        "step": "hint",
+        "cpu_millicores": 2000,
+        "ram_mib": null,
+        "gpu_memory_mib": {}
+      },
+      "allowance": null,
+      "save_progress": 0,
+      "granted": null
+    },
+    {
+      "id": "TF-11",
+      "description": "A cgroup's grant at the Full level: its CPU limit allows fewer whole cores than its CPUs (003 worker-events.md).",
+      "file": {
+        "version": 1,
+        "sequence": 0,
+        "deadline_unix_ms": 0,
+        "step": "none",
+        "targets": {},
+        "granted_cores": 2,
+        "granted_cpus": [0, 1, 2, 3]
+      },
+      "targets": null,
+      "allowance": null,
+      "save_progress": 0,
+      "granted": {"count": 2, "cpus": [0, 1, 2, 3]}
+    }
+  ],
+  "worker_context_cases": [
+    {
+      "id": "CTX-01",
+      "description": "A 0.2 version-2 context without the new keys.",
+      "context": {
+        "schema_version": 2,
+        "namespace_id": "namespace",
+        "session_id": "session",
+        "task_id": "task",
+        "assignment_id": "assignment",
+        "generation": 2
+      },
+      "accepted": true,
+      "resource_target_file": null,
+      "capabilities": []
+    },
+    {
+      "id": "CTX-02",
+      "description": "The optional resource-target keys; both SDKs accept them.",
+      "context": {
+        "schema_version": 2,
+        "namespace_id": "namespace",
+        "session_id": "session",
+        "task_id": "task",
+        "assignment_id": "assignment",
+        "generation": 2,
+        "resource_target_file": "/home/user/run/resource-target.json",
+        "capabilities": [
+          "resource_targets"
+        ]
+      },
+      "accepted": true,
+      "resource_target_file": "/home/user/run/resource-target.json",
+      "capabilities": [
+        "resource_targets"
+      ]
+    },
+    {
+      "id": "CTX-03",
+      "description": "A newer context version is refused.",
+      "context": {
+        "schema_version": 3,
+        "namespace_id": "namespace",
+        "session_id": "session",
+        "task_id": "task",
+        "assignment_id": "assignment",
+        "generation": 2
+      },
+      "accepted": false,
+      "resource_target_file": null,
+      "capabilities": []
+    }
+  ],
+  "negotiated_report_cases": [
+    {
+      "id": "NEG-01",
+      "description": "A heartbeat after contention/1 with per-resource admission, held-back amounts and allocation readiness.",
+      "request": {
+        "op": "heartbeat",
+        "report": {
+          "node_id": "node",
+          "boot_id": "boot",
+          "observed_at_unix_ms": 1,
+          "managed_budget": {
+            "cpu_millicores": 2000,
+            "ram_mib": 1000,
+            "gpu_memory_mib": {}
+          },
+          "expansion_allowed": true,
+          "gpu_expansion_allowed": false,
+          "gpu_guaranteed_allowed": true,
+          "launch_slots": 2,
+          "available_controls": [],
+          "allocations": [
+            {
+              "assignment_id": "a",
+              "generation": 1,
+              "phase": "running",
+              "observed": {
+                "cpu_millicores": 100,
+                "ram_mib": 100,
+                "gpu_memory_mib": {}
+              },
+              "detail": "",
+              "hint_ready": true,
+              "observes_drain": true
+            }
+          ],
+          "features": [
+            "api/1",
+            "contention/1"
+          ],
+          "contention": {
+            "resources": {
+              "cpu": {
+                "mode": "neutral",
+                "admission": {
+                  "state": "open"
+                },
+                "held_back": {
+                  "margin": 100,
+                  "ceiling": 25,
+                  "contention": 50
+                }
+              }
+            },
+            "exceptions": [],
+            "max_mode": "neutral",
+            "max_workers": 4
+          }
+        }
+      }
+    },
+    {
+      "id": "NEG-02",
+      "description": "A burst's own new allocations hold CPU admission: the report says so per resource, so the coordinator can authorize reservations it already placed (FR-028).",
+      "request": {
+        "op": "heartbeat",
+        "report": {
+          "node_id": "node",
+          "boot_id": "boot",
+          "observed_at_unix_ms": 1,
+          "managed_budget": {
+            "cpu_millicores": 2000,
+            "ram_mib": 1000,
+            "gpu_memory_mib": {}
+          },
+          "expansion_allowed": true,
+          "gpu_expansion_allowed": false,
+          "gpu_guaranteed_allowed": true,
+          "launch_slots": 2,
+          "available_controls": [],
+          "allocations": [
+            {
+              "assignment_id": "a",
+              "generation": 1,
+              "phase": "running",
+              "observed": {
+                "cpu_millicores": 100,
+                "ram_mib": 100,
+                "gpu_memory_mib": {}
+              },
+              "detail": "",
+              "hint_ready": true,
+              "observes_drain": true
+            }
+          ],
+          "features": [
+            "api/1",
+            "contention/1"
+          ],
+          "contention": {
+            "resources": {
+              "cpu": {
+                "mode": "neutral",
+                "admission": {
+                  "state": "held",
+                  "code": "admission_measurement_unknown",
+                  "reason": "The measurement is unknown, so admission waits for it."
+                },
+                "held_back": {
+                  "margin": 100,
+                  "ceiling": 25,
+                  "contention": 50
+                },
+                "admission_own_new": true
+              }
+            },
+            "exceptions": [],
+            "max_mode": "neutral",
+            "max_workers": 4
+          }
+        }
+      }
+    },
+    {
+      "id": "NEG-03",
+      "description": "An out-of-memory kill own work did not cause: the release carries yield_cause oom_not_own_fault, so the coordinator requeues it without a failure or an attempt (FR-076).",
+      "request": {
+        "op": "heartbeat",
+        "report": {
+          "node_id": "node",
+          "boot_id": "boot",
+          "observed_at_unix_ms": 1,
+          "managed_budget": {
+            "cpu_millicores": 2000,
+            "ram_mib": 1000,
+            "gpu_memory_mib": {}
+          },
+          "expansion_allowed": true,
+          "gpu_expansion_allowed": false,
+          "gpu_guaranteed_allowed": true,
+          "launch_slots": 2,
+          "available_controls": [],
+          "allocations": [
+            {
+              "assignment_id": "a",
+              "generation": 1,
+              "phase": "released",
+              "observed": null,
+              "detail": "killed by an out-of-memory condition it did not cause",
+              "yield_cause": "oom_not_own_fault"
+            }
+          ],
+          "features": [
+            "api/1",
+            "contention/1"
+          ],
+          "contention": {
+            "resources": {
+              "cpu": {
+                "mode": "neutral",
+                "admission": {
+                  "state": "open"
+                },
+                "held_back": {
+                  "margin": 100,
+                  "ceiling": 25,
+                  "contention": 50
+                }
+              }
+            },
+            "exceptions": [],
+            "max_mode": "neutral",
+            "max_workers": 4
+          }
+        }
+      }
+    },
+    {
+      "id": "NEG-04",
+      "description": "The failure report of that kill names the same cause after negotiation (FR-076).",
+      "request": {
+        "op": "fail",
+        "assignment_id": "a",
+        "generation": 1,
+        "detail": "killed by an out-of-memory condition it did not cause",
+        "failure_kind": "yielded",
+        "yield_cause": "oom_not_own_fault"
+      }
+    },
+    {
+      "id": "NEG-05",
+      "description": "A heartbeat behind report_age/1 carries the sample's age on the agent's monotonic clock; the coordinator judges freshness by it, not by the two hosts' wall clocks (FR-079).",
+      "request": {
+        "op": "heartbeat",
+        "report": {
+          "node_id": "node",
+          "boot_id": "boot",
+          "observed_at_unix_ms": 1,
+          "managed_budget": {
+            "cpu_millicores": 2000,
+            "ram_mib": 1000,
+            "gpu_memory_mib": {}
+          },
+          "expansion_allowed": true,
+          "gpu_expansion_allowed": false,
+          "gpu_guaranteed_allowed": true,
+          "launch_slots": 2,
+          "available_controls": [],
+          "allocations": [
+            {
+              "assignment_id": "a",
+              "generation": 1,
+              "phase": "running",
+              "observed": {
+                "cpu_millicores": 100,
+                "ram_mib": 100,
+                "gpu_memory_mib": {}
+              },
+              "detail": "",
+              "hint_ready": true,
+              "observes_drain": true
+            }
+          ],
+          "features": [
+            "api/1",
+            "contention/1",
+            "lease_batch/1",
+            "report_age/1"
+          ],
+          "contention": {
+            "resources": {
+              "cpu": {
+                "mode": "neutral",
+                "admission": {
+                  "state": "held",
+                  "code": "admission_measurement_unknown",
+                  "reason": "The measurement is unknown, so admission waits for it."
+                },
+                "held_back": {
+                  "margin": 100,
+                  "ceiling": 25,
+                  "contention": 50
+                },
+                "admission_own_new": true
+              }
+            },
+            "exceptions": [],
+            "max_mode": "neutral",
+            "max_workers": 4
+          },
+          "sample_age_ms": 40
+        }
+      }
+    },
+    {
+      "id": "NEG-06",
+      "description": "Performance with no first-comer admits CPU as plain Linux: the report marks it plain, and the coordinator charges the node's own reservations at their CPU requests (006 SC-002).",
+      "request": {
+        "op": "heartbeat",
+        "report": {
+          "node_id": "node",
+          "boot_id": "boot",
+          "observed_at_unix_ms": 1,
+          "managed_budget": {
+            "cpu_millicores": 2000,
+            "ram_mib": 1000,
+            "gpu_memory_mib": {}
+          },
+          "expansion_allowed": true,
+          "gpu_expansion_allowed": false,
+          "gpu_guaranteed_allowed": true,
+          "launch_slots": 2,
+          "available_controls": [],
+          "allocations": [
+            {
+              "assignment_id": "a",
+              "generation": 1,
+              "phase": "running",
+              "observed": {
+                "cpu_millicores": 100,
+                "ram_mib": 100,
+                "gpu_memory_mib": {}
+              },
+              "detail": "",
+              "hint_ready": true,
+              "observes_drain": true
+            }
+          ],
+          "features": [
+            "api/1",
+            "contention/1"
+          ],
+          "contention": {
+            "resources": {
+              "cpu": {
+                "mode": "performance",
+                "admission": {
+                  "state": "open"
+                },
+                "held_back": {
+                  "margin": 100,
+                  "ceiling": 25,
+                  "contention": 50
+                },
+                "plain_admission": true
+              }
+            },
+            "exceptions": [],
+            "max_mode": "neutral",
+            "max_workers": 4
+          }
+        }
+      }
+    }
+  ],
+  "job_contention_cases": [
+    {
+      "id": "JC-01",
+      "modes": {
+        "cpu": "yield_first",
+        "gpu_memory": "neutral"
+      },
+      "accepted": true
+    },
+    {
+      "id": "JC-02",
+      "modes": {},
+      "accepted": false
+    },
+    {
+      "id": "JC-03",
+      "modes": {
+        "disk": "neutral"
+      },
+      "accepted": false
+    },
+    {
+      "id": "JC-04",
+      "modes": {
+        "cpu": "turbo"
+      },
+      "accepted": false
+    },
+    {
+      "id": "JC-05",
+      "modes": {
+        "cpu": "aggressive"
+      },
+      "accepted": true
+    }
+  ],
+  "run_option_cases": [
+    {
+      "id": "RO-01",
+      "sdk": {"unprotected": true, "confirm_unprotected": true},
+      "wire": {"modes": {}, "unprotected": {"confirmed": true, "requested_unix_ms": 1}},
+      "accepted": true
+    },
+    {
+      "id": "RO-02",
+      "sdk": {"unprotected": true, "confirm_unprotected": false},
+      "wire": {"modes": {}, "unprotected": {"confirmed": false, "requested_unix_ms": 1}},
+      "accepted": false,
+      "code": "ERR_CEDEGRID_UNPROTECTED_CONFIRMATION"
+    },
+    {
+      "id": "RO-03",
+      "sdk": {"unprotected": true, "confirm_unprotected": true, "contention_modes": {"cpu": "performance"}},
+      "wire": {"modes": {"cpu": "performance"}, "unprotected": {"confirmed": true, "requested_unix_ms": 1}},
+      "accepted": true
+    },
+    {
+      "id": "RO-04",
+      "sdk": {"unprotected": false, "confirm_unprotected": true},
+      "wire": null,
+      "accepted": true
+    },
+    {
+      "id": "RO-05",
+      "sdk": {"admit_immediately": true, "confirm_admit_immediately": true},
+      "wire": {"modes": {}, "admit_immediately": {"confirmed": true, "requested_unix_ms": 1}},
+      "accepted": true
+    },
+    {
+      "id": "RO-06",
+      "sdk": {"admit_immediately": true, "confirm_admit_immediately": false},
+      "wire": {"modes": {}, "admit_immediately": {"confirmed": false, "requested_unix_ms": 1}},
+      "accepted": false,
+      "code": "ERR_CEDEGRID_ADMIT_CONFIRMATION"
+    },
+    {
+      "id": "RO-07",
+      "sdk": {"admit_immediately": true, "confirm_admit_immediately": true, "contention_modes": {"cpu": "neutral"}},
+      "wire": {"modes": {"cpu": "neutral"}, "admit_immediately": {"confirmed": true, "requested_unix_ms": 1}},
+      "accepted": true
+    },
+    {
+      "id": "RO-08",
+      "wire": {"modes": {}},
+      "accepted": false,
+      "code": "ERR_CEDEGRID_ARGUMENT"
+    }
+  ],
+  "lease_batch_cases": [
+    {
+      "id": "LB-01",
+      "description": "One iteration's renewals and initial authorizations as one batch, behind lease_batch/1; results in the items' positions, a refusal with the single request's message (FR-074).",
+      "request": {
+        "op": "leases",
+        "items": [
+          {
+            "op": "renew",
+            "assignment_id": "b",
+            "generation": 1,
+            "coordinator_epoch": 1,
+            "previous_sequence": 3
+          },
+          {
+            "op": "prepared",
+            "assignment_id": "a",
+            "generation": 1,
+            "coordinator_epoch": 1,
+            "record": {
+              "task_id": "task",
+              "assignment_id": "a",
+              "generation": 1,
+              "class": "opportunistic",
+              "phase": "prepared",
+              "resources": {
+                "cpu_millicores": 250,
+                "ram_mib": 64,
+                "gpu_memory_mib": {}
+              },
+              "identity": {
+                "pid": 123,
+                "boot_id": "boot",
+                "start_time": 456,
+                "assignment_id": "a",
+                "generation": 1
+              },
+              "backend": "rootless",
+              "evidence": [],
+              "detail": "verified"
+            }
+          }
+        ]
+      },
+      "response": {
+        "kind": "leases",
+        "results": [
+          {
+            "kind": "lease",
+            "lease": {
+              "assignment_id": "b",
+              "generation": 1,
+              "coordinator_epoch": 1,
+              "sequence": 4,
+              "valid_for_ms": 10000,
+              "drain": false
+            }
+          },
+          {
+            "kind": "error",
+            "message": "authorization requires fresh capacity evidence"
+          }
+        ]
+      }
+    }
+  ],
+  "await_work_cases": [
+    {
+      "id": "AW-01",
+      "description": "A node with room waits for work behind await_work/1; the reply carries the coordinator's work generation, which moves whenever a task becomes queued (006 SC-001).",
+      "request": {
+        "op": "await_work",
+        "seen": 4294967296,
+        "wait_ms": 10000
+      },
+      "response": {
+        "kind": "work",
+        "generation": 4294967297
+      }
+    }
   ]
 }
-

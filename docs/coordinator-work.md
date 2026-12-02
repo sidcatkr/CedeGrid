@@ -37,25 +37,6 @@ node session alone does not free capacity. Rejoin can remain blocked until absen
 is established. Strict nodes advertise `storage.durable_local`; replayable nodes
 advertise `storage.replayable_local`.
 
-## Explicit occupied GPU mode
-
-`gpu.execution_mode: best_effort_occupied` allows only opportunistic GPU work
-alongside independently tracked, explicitly authorized external competitors. Set
-`gpu.best_effort_external_processes` to a map from actual GPU UUID to identity
-records containing `pid`, `boot_id`, `start_ticks` and `uid`. The collector verifies
-all compute and graphics contexts against those device-scoped identities before
-and after collection. Same user, process name or numeric PID alone is insufficient;
-competitors stay external and are never adopted or signaled.
-
-Activity may remain active or unknown in this explicit mode. Basic inventory,
-memory and device-access observations must still be valid. New or mismatched
-contexts block admission and require yielding; headroom, reserves, external memory
-growth, cooldown and verified cleanup remain enforced. There is no production
-switch that fabricates idle telemetry. Tests may inject unavailable activity and
-must identify that as injected evidence. This mode cannot promise interference-free
-sharing or prevent every external allocation race. Actual occupied-hardware
-validation remains pending; default `auto` is unchanged.
-
 ## Source034 readiness
 
 The storage and GPU modes are reusable configuration-driven core behavior. Native
@@ -136,35 +117,40 @@ that. Host power loss and filesystem-daemon failure are outside this bounded tes
 Known-local filesystems still depend on the OS/storage honoring their documented
 synchronization semantics. See [guarantee boundaries](guarantees.md).
 
-## GPU capability modes
+## GPU modes
 
-Configure the existing node policy; execution still requires explicit opt-in:
+GPU compute and GPU memory follow the contention modes; execution still requires
+explicit opt-in:
 
 ```toml
-[gpu]
-execution_mode = "conservative_non_sharing"
-process_sample_max_age_ms = 2000
+[contention]
+never_share_occupied_gpus = false
+
+[contention.gpu_compute]
+mode = "neutral"
+
+[contention.gpu_memory]
+mode = "neutral"
 ```
 
-`auto` is the default and chooses only observed capabilities. `contention_aware`
-requires fresh process-activity evidence and refuses missing evidence instead of
-silently selecting a weaker mode. `conservative_non_sharing` requires reliable
-compute and graphics inventory, memory observations and device accessibility; it
-admits only devices without external contexts. A new external context freezes
-expansion and requests full opportunistic yield on that device. Missing or stale
-basic observations block admission and also require conservative yielding. A later
-complete empty inventory plus the configured stable-headroom cooldown permits
-recovery. Device utilization alone identifies neither external activity nor idle
-capacity. Process telemetry `NotFound`, unsupported, permission errors and stale
-cursor responses remain distinct diagnostics.
+Yield First admits new GPU work only on a quiet device. Neutral and Performance also
+admit on a device with active external compute or activity of unknown amount, and give
+own work a compute share by pausing it for part of each monitor interval.
+When per-process samples account for device utilization, the external amount is measured
+and own work keeps what that amount leaves, minus the mode's margin.
+`never_share_occupied_gpus` refuses new work on a device with external contexts or an
+unknown process list; running work is not drained for that alone. Unknown GPU memory or
+attribution blocks admission. GPU memory never pauses: it lowers the target, hints, then
+drains. Device utilization alone identifies neither external activity nor idle capacity.
+Process telemetry `NotFound`, unsupported, permission errors and stale cursor responses
+remain distinct diagnostics.
 
-Auto and conservative non-sharing modes reject guaranteed GPU assignments because
-full reactive yield cannot preserve that allocation class's continuity contract.
-The coordinator's `gpu_guaranteed_allowed` report field defaults false when absent
-and prevents incompatible placement. The agent independently checks the selected
-GPU and class before launch authorization. Explicit contention-aware mode does not
-remove normal headroom, freshness, reserve, or uncertainty checks. Guaranteed CPU
-work remains available independently of GPU eligibility.
+Guaranteed GPU work takes no GPU compute step, so it is allowed in every mode. Agents
+report `gpu_guaranteed_allowed: true`; the coordinator treats the field as false when an
+older agent omits it. Before launch authorization the agent rechecks the selected device
+with the same admission rule on a fresh observation. The legacy `gpu.execution_mode` and
+`gpu.best_effort_external_processes` are interpreted at load time, as
+[guarantees](guarantees.md) describes.
 
 Inspect `doctor`, `observe --no-state`, and node reports before execution. Each GPU
 snapshot's `observation` includes the entry-point/status, cursor and latest driver
@@ -483,7 +469,18 @@ Packaging correction (private evidence retained outside this source review).
   operator or one particular node. A CA signature alone does not grant a role.
   Redirects, built-in public CA roots, plaintext URLs and unauthenticated listeners
   are disabled. Request bodies/chunks, handshake time and concurrent connections
-  are bounded. Node roles cannot submit jobs, change pools, or act for other nodes.
+  are bounded. TLS handshakes in progress have a budget of their own (64 in all, 8 per
+  source address, the oldest giving way to a new one), so a peer without a certificate
+  holds none of the 64 connections allowed clients are served on. One client certificate
+  holds at most 16 of those. A connection takes requests for 60 s and is dropped 15 s
+  later, whatever it is doing. The server speaks HTTP/1 only. Node roles cannot submit
+  jobs, change pools, or act for other nodes.
+- A node certificate is bounded in what it can leave behind: at most one report's worth
+  (2048) of allocations the ledger does not know, at most eight uploads per attempt begun
+  and not committed, and a failure detail of 4096 bytes. Uploads of attempts that can no
+  longer commit give their reserved room back when the artifact quota is reached. A heartbeat
+  reply carries offers up to the client's reply limit and leaves the rest for the next
+  one. Only a task's current attempt counts as one of its pool's workers.
 - `src/coordinator.rs` runs one exclusively locked coordinator on the existing
   SQLite store, retaining its filesystem/version/WAL/FULL safeguards and original
   `tasks`/`assignments` ledger. Additive tables contain specifications, node reports,
@@ -610,7 +607,9 @@ cedegrid resume --deployment operator.toml --task-id released-task
 cedegrid rpc --deployment operator.toml --request request.json
 ```
 
-`resume` cannot override retained uncertainty. An unsafe task additionally requires
+`resume` cannot override retained uncertainty. It also takes a task that is still assigned
+once its node released the attempt, for a node that reported the release and never sent a
+result or a failure. An unsafe task additionally requires
 `--side-effects-reconciled`; this is a declaration by the authorized operator, not
 an automatic inference that the workload had no external side effects. Replaying
 an unchanged `submit` after a lost ACK is safe. Do not manually modify SQLite rows.
@@ -618,7 +617,7 @@ an unchanged `submit` after a lost ACK is safe. Do not manually modify SQLite ro
 `BeginUpload` → bounded hexadecimal `UploadChunk` requests → `CommitUpload` →
 `PublishCheckpoint` or `Complete` connect to the Python SDK and agent spool.
 `GetResult` returns the accepted real descriptor and artifact references for the
-Kaggriculture collector. Node artifact reads are restricted to assigned work or its
+application collector. Node artifact reads are restricted to assigned work or its
 previous checkpoints; operators can retrieve all accepted experiment outputs.
 
 ## Evidence and remaining validation scope
@@ -804,18 +803,21 @@ Linux kernel-control evidence, or the 24-hour soak.
 
 ## Bounded attempt starts and separate yield backoff
 
-The later real Kaggriculture trial exposed repeated cooperative yields, which do
+The later real application trial exposed repeated cooperative yields, which do
 not consume the execution-failure budget. This invalidated deriving a hard start
 ceiling from `retry_limit` alone. `LaunchRequest.max_attempts` is now an optional
-positive immutable cap on top-level task attempt reservations, counting yields and
-preparation failures conservatively as well as executions. Coordinator scheduling
+positive immutable cap on a task's attempts, counting yields and preparation failures
+conservatively as well as executions. Two requeues use no attempt: one after a launch
+that was never authorized, since nothing ran (its allocation's detail says "never
+authorized"), and one after an out-of-memory kill that own work did not cause, up to
+three times the cap. Coordinator scheduling
 and the local/remote execution journal enforce it. Exhaustion retains uncertain
 capacity and enters `needs_reconciliation` after release/failure; operator `Retry`
 cannot increase or bypass the declared cap. A new explicitly authorized task is
 needed for additional attempts. Existing serialized requests default to no explicit
 cap, preserving compatibility. This does not bound the number of SDK-mediated
 child processes inside one opted-in allocation; those retain their separate family
-contract. The bounded Kaggriculture game tasks use the single-process contract.
+contract. The bounded tasks of the example workload use the single-process contract.
 
 Cooperative yielding now has durable exponential delay, configured separately with
 `yield_retry_backoff_ms` (default 1000) and `yield_retry_backoff_max_ms` (30000).
@@ -859,7 +861,7 @@ with no failures**; two deliberately ignored subprocess fixture entrypoints are
 invoked by their owning integration tests. Strict all-target Clippy also passed.
 Raw output and exact source-file SHA256 values are retained privately.
 This supersedes the earlier local test totals for the recorded source snapshot.
-Real Linux runtime, real Kaggriculture two-server contribution, shared-server
+Real Linux runtime, real two-server application contribution, shared-server
 pressure experiments, optional delegated controls, and elapsed 24-hour soak each
 still require their own native evidence and authorization gates.
 
@@ -920,3 +922,17 @@ explicit drain, and loss of GPU admission evidence between offer and preparation
 Evidence is retained privately.
 A single consolidated native source004 pass remains
 required; these focused results do not replace it.
+
+## Waiting for work (006)
+
+A node learned of new work only from its next heartbeat, every 2 s by default, so a submission
+waited 1 s on average and up to 2 s before it was placed. Behind `await_work/1` an agent with
+room for a task keeps one request open at the coordinator, which answers when a task becomes
+queued: a submission, a retry, or a requeue after a release, a lease expiry or a failure. The
+answer wakes the agent's loop, whose next interval runs once arrivals have paused for 50 ms, so
+a burst of submissions lands in one heartbeat, but no sooner than half an interval after its last
+sample, so its CPU readings still span a usable window. That interval sends its heartbeat early;
+placement goes on as before. The wait
+changes no state. At most 32 nodes wait at once; beyond that a node is answered at once and
+finds the work at its heartbeat. The contract is in
+`specs/001-contention-modes/contracts/wire-negotiation.md`.

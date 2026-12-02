@@ -16,12 +16,24 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const DATABASE_FILENAME: &str = "state.sqlite3";
+/// How long a write waits for the journal's lock.
+pub(crate) const JOURNAL_WAIT: Duration = Duration::from_secs(5);
+/// How long an attempt pin waits for it: a busy pin defers its report to the next interval.
+pub(crate) const PIN_WAIT: Duration = Duration::from_millis(50);
+const BUSY_FIRST_US: u64 = 1_000;
+const BUSY_CAP_US: u64 = 16_000;
+/// How long observations are kept, and at most how many (FR-081).
+pub const OBSERVATION_RETENTION_MS: u64 = 24 * 3600 * 1000;
+pub const OBSERVATION_ROWS: u64 = 200_000;
 #[cfg(unix)]
 const INITIALIZATION_LOCK_FILENAME: &str = ".storage-profile.lock";
-/// Unified 0.2 schema fence. Legacy 0.1 databases require explicit offline upgrade.
-pub const SCHEMA_VERSION: i64 = 5;
-pub const DELETE_EXTRA_SCHEMA_VERSION: i64 = 5;
-pub const MAX_SCHEMA_VERSION: i64 = 5;
+/// Unified schema fence. Schema 6 adds the terminal `cancelled` task status.
+/// Legacy 0.1 databases require explicit offline upgrade.
+pub const SCHEMA_VERSION: i64 = 6;
+pub const DELETE_EXTRA_SCHEMA_VERSION: i64 = 6;
+pub const MAX_SCHEMA_VERSION: i64 = 6;
+/// The 0.2 schema, which migrates in place when the state is opened.
+pub const IN_PLACE_SCHEMA_VERSION: i64 = 5;
 
 /// SQLite transaction and storage-assurance profile. The replayable variant is
 /// an explicit deployment opt-in for non-authoritative, replay-safe local state.
@@ -132,9 +144,26 @@ pub struct StoragePreflight {
     pub filesystem: String,
     pub supported: bool,
     pub detail: String,
+    /// The mount's own type where it says more than `filesystem`, such as `fuse.mergerfs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_type: Option<String>,
 }
 
 impl StoragePreflight {
+    /// The file system type as people know it: the mount's own type where known.
+    pub fn shown_type(&self) -> &str {
+        self.mount_type.as_deref().unwrap_or(&self.filesystem)
+    }
+
+    /// Why the state cannot be kept here, naming the path and its file system, in one sentence.
+    pub fn refusal(&self) -> String {
+        format!(
+            "cannot keep the state in {}: {}",
+            self.requested_path.display(),
+            self.detail
+        )
+    }
+
     /// Explicit deployment selection can accept a FUSE namespace with no proven
     /// backing directory barrier. The operator must first verify actual locking
     /// and process-crash behavior; this classification supplies no such proof.
@@ -186,14 +215,89 @@ pub fn preflight(path: &Path) -> Result<StoragePreflight> {
         inspected_path.is_dir(),
         "state directory ancestor is not a directory"
     );
-    let (filesystem, supported, detail) = inspect_filesystem(&inspected_path)?;
+    let (filesystem, supported) = inspect_filesystem(&inspected_path)?;
+    #[cfg(target_os = "linux")]
+    let mount_type = (filesystem == "fuse")
+        .then(|| std::fs::read_to_string("/proc/self/mountinfo").ok())
+        .flatten()
+        .and_then(|table| mount_type_in(&table, &inspected_path));
+    #[cfg(not(target_os = "linux"))]
+    let mount_type = None;
+    let detail = if supported {
+        "Known local filesystem; durability still depends on reliable OS/storage sync and locking"
+            .to_owned()
+    } else {
+        unsupported_detail(&filesystem, mount_type.as_deref().unwrap_or(&filesystem))
+    };
     Ok(StoragePreflight {
         requested_path: absolute,
         inspected_path,
         filesystem,
         supported,
         detail,
+        mount_type,
     })
+}
+
+/// Why a file system cannot hold the state: `class` is the preflight's classification and
+/// `shown` the type people know it by.
+pub fn unsupported_detail(class: &str, shown: &str) -> String {
+    let why = match class {
+        "fuse" => "is a FUSE file system",
+        "nfs" | "smb" | "ceph" | "lustre" => "is a network file system",
+        "overlay" => "is an overlay file system",
+        "tmpfs" | "ramfs" => "keeps files only in memory",
+        "unknown" => "is a file system type CedeGrid does not know",
+        _ => "is not a local disk file system CedeGrid keeps state on",
+    };
+    format!("{shown} {why}; keep the state on a local disk file system such as ext4, xfs or APFS")
+}
+
+/// The type of the mount that holds `path` in a `/proc/self/mountinfo` table, such as
+/// `fuse.mergerfs`: the deepest mount point above it, the last one where mounts stack.
+pub fn mount_type_in(table: &str, path: &Path) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for line in table.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let (Some(point), Some(kind)) = (left.split(' ').nth(4), right.split(' ').next()) else {
+            continue;
+        };
+        let point = PathBuf::from(unescape_mount_field(point));
+        if path.starts_with(&point) {
+            let depth = point.components().count();
+            if best.as_ref().is_none_or(|(deepest, _)| depth >= *deepest) {
+                best = Some((depth, kind.to_owned()));
+            }
+        }
+    }
+    best.map(|(_, kind)| kind)
+}
+
+/// A mountinfo field with its octal escapes (`\040` for a space) decoded.
+fn unescape_mount_field(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let octal = bytes.get(index + 1..index + 4).and_then(|digits| {
+            std::str::from_utf8(digits)
+                .ok()
+                .and_then(|digits| u8::from_str_radix(digits, 8).ok())
+        });
+        match (bytes[index], octal) {
+            (b'\\', Some(byte)) => {
+                out.push(byte);
+                index += 4;
+            }
+            (byte, _) => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Name-based classification is intentionally conservative, including on systems
@@ -207,7 +311,7 @@ pub fn filesystem_supported(name: &str, locally_mounted: bool) -> bool {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn inspect_filesystem(path: &Path) -> Result<(String, bool, String)> {
+fn inspect_filesystem(path: &Path) -> Result<(String, bool)> {
     use std::ffi::CString;
     use std::mem::MaybeUninit;
     use std::os::unix::ffi::OsStrExt;
@@ -254,18 +358,12 @@ fn inspect_filesystem(path: &Path) -> Result<(String, bool, String)> {
         (name.to_owned(), true)
     };
     let supported = filesystem_supported(&name, local);
-    let detail = if supported {
-        "Known local filesystem; durability still depends on reliable OS/storage sync and locking"
-            .to_owned()
-    } else {
-        "Durable state storage requires a verified local disk filesystem for strong profiles; network, FUSE, overlay, volatile, and unknown filesystems are unsupported".to_owned()
-    };
-    Ok((name, supported, detail))
+    Ok((name, supported))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn inspect_filesystem(_path: &Path) -> Result<(String, bool, String)> {
-    Ok(("unknown".to_owned(), false, "Local filesystem verification is not implemented on this platform; storage writes are disabled".to_owned()))
+fn inspect_filesystem(_path: &Path) -> Result<(String, bool)> {
+    Ok(("unknown".to_owned(), false))
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -275,6 +373,8 @@ pub enum TaskStatus {
     Assigned,
     Completed,
     NeedsReconciliation,
+    /// Terminal: the job was cancelled and the task never runs again.
+    Cancelled,
 }
 
 impl TaskStatus {
@@ -284,6 +384,7 @@ impl TaskStatus {
             "assigned" => Ok(Self::Assigned),
             "completed" => Ok(Self::Completed),
             "needs_reconciliation" => Ok(Self::NeedsReconciliation),
+            "cancelled" => Ok(Self::Cancelled),
             _ => bail!("unknown task status {value:?}; refusing to infer recovery behavior"),
         }
     }
@@ -323,7 +424,7 @@ pub struct DurabilitySettings {
 }
 
 pub struct StateStore {
-    pub(crate) connection: Connection,
+    pub(crate) connection: Journal,
     path: PathBuf,
     profile: StorageProfile,
     // Last field: SQLite must close before the final lifecycle reference.
@@ -360,6 +461,16 @@ impl StateStore {
         profile: StorageProfile,
         namespace_guard: NamespaceGuard,
     ) -> Result<Self> {
+        Self::open_existing_with_wait_guarded(state_dir, profile, namespace_guard, JOURNAL_WAIT)
+    }
+
+    /// As `open_existing_with_profile_guarded`, with its own lock wait (an attempt pin's).
+    pub(crate) fn open_existing_with_wait_guarded(
+        state_dir: &Path,
+        profile: StorageProfile,
+        namespace_guard: NamespaceGuard,
+        wait: Duration,
+    ) -> Result<Self> {
         namespace_guard.validate_root(state_dir)?;
         ensure!(
             runtime_sqlite_supported(),
@@ -367,12 +478,7 @@ impl StateStore {
             sqlite_version()
         );
         let capability = preflight(state_dir)?;
-        ensure!(
-            capability.admitted_by(profile),
-            "unsafe existing-state filesystem {}: {}",
-            capability.filesystem,
-            capability.detail
-        );
+        ensure!(capability.admitted_by(profile), "{}", capability.refusal());
         validate_private_state_leaf(state_dir)?;
         let canonical_dir = state_dir
             .canonicalize()
@@ -393,7 +499,7 @@ impl StateStore {
             "existing state identity changed while opening SQLite"
         );
         verify_sqlite_named_inode(&connection)?;
-        connection.busy_timeout(Duration::from_secs(5))?;
+        let connection = Journal::with_wait(connection, wait)?;
         connection.pragma_update(None, "synchronous", profile.synchronous())?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         #[cfg(target_os = "macos")]
@@ -479,12 +585,7 @@ impl StateStore {
             sqlite_version()
         );
         let capability = preflight(state_dir)?;
-        ensure!(
-            capability.admitted_by(profile),
-            "unsafe state filesystem {}: {}",
-            capability.filesystem,
-            capability.detail
-        );
+        ensure!(capability.admitted_by(profile), "{}", capability.refusal());
         validate_private_state_leaf(state_dir)?;
         create_directory_with_profile(state_dir, profile, &mut sync_directory)
             .context("cannot durably create state directory")?;
@@ -510,11 +611,14 @@ impl StateStore {
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .context("cannot open private state database")?;
-        connection.busy_timeout(busy_timeout)?;
+        let connection = Journal::with_wait(connection, busy_timeout)?;
         let existing_version: i64 =
             connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         ensure!(
-            existing_version == 0 || existing_version == SCHEMA_VERSION,
+            matches!(
+                existing_version,
+                0 | IN_PLACE_SCHEMA_VERSION | SCHEMA_VERSION
+            ),
             "state upgrade required: schema {existing_version}; use offline state upgrade"
         );
         ensure!(
@@ -538,7 +642,8 @@ impl StateStore {
         if let Some(existing) = persisted {
             ensure!(
                 existing == StorageProfile::WalFull
-                    || existing_version == existing.schema_version(),
+                    || existing_version == existing.schema_version()
+                    || existing_version == IN_PLACE_SCHEMA_VERSION,
                 "persisted rollback profile schema fence is invalid; refusing automatic repair"
             );
             ensure!(
@@ -639,8 +744,8 @@ impl StateStore {
         let capability = preflight(state_dir)?;
         ensure!(
             capability.admitted_by(expected.unwrap_or_default()),
-            "unsupported state filesystem: {}",
-            capability.filesystem
+            "{}",
+            capability.refusal()
         );
         let canonical_dir = state_dir
             .canonicalize()
@@ -663,7 +768,7 @@ impl StateStore {
         connection.pragma_update(None, "synchronous", profile.synchronous())?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         let store = Self {
-            connection,
+            connection: Journal::without_wait(connection),
             path,
             profile,
             namespace_guard,
@@ -677,7 +782,7 @@ impl StateStore {
             };
             ensure!(
                 !profile.is_replayable()
-                    && matches!(settings.schema_version, version if version == legacy || version == SCHEMA_VERSION),
+                    && matches!(settings.schema_version, version if version == legacy || version == IN_PLACE_SCHEMA_VERSION || version == SCHEMA_VERSION),
                 "unsupported legacy snapshot schema"
             );
             ensure!(
@@ -688,9 +793,18 @@ impl StateStore {
             );
             verify_assurance(&store.connection, profile)?;
         } else {
-            store.verify_durability()?;
+            store.verify_durability_for(true)?;
         }
         Ok(store)
+    }
+
+    /// How many lock waits this connection began, and the longest of them.
+    pub fn lock_waits(&self) -> (u64, Duration) {
+        self.connection
+            .busy_wait()
+            .map_or((0, Duration::ZERO), |busy| {
+                (busy.waits.get(), busy.longest.get())
+            })
     }
 
     pub fn namespace_guard(&self) -> NamespaceGuard {
@@ -709,16 +823,39 @@ impl StateStore {
         sqlite_version()
     }
 
+    /// Run one write with the lock wait cut to `wait`, the connection's own limit restored after
+    /// it on every path (R84).
+    pub fn within<T>(&self, wait: Duration, write: impl FnOnce() -> Result<T>) -> Result<T> {
+        struct Restore<'a>(Option<(&'a BusyWait, Duration)>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                if let Some((busy, limit)) = self.0 {
+                    busy.limit.set(limit);
+                }
+            }
+        }
+        let _restore = Restore(
+            self.connection
+                .busy_wait()
+                .map(|busy| (busy, busy.limit.replace(wait))),
+        );
+        write()
+    }
+
     pub fn durability_settings(&self) -> Result<DurabilitySettings> {
         Ok(DurabilitySettings {
             profile: self.profile,
             assurance: self.profile.assurance(),
             assurance_detail: self.profile.assurance().detail().into(),
-            busy_timeout_ms: u64::try_from(self.connection.pragma_query_value(
-                None,
-                "busy_timeout",
-                |row| row.get::<_, i64>(0),
-            )?)?,
+            // A custom busy handler reads 0 from the pragma, so the store reports its own limit.
+            busy_timeout_ms: match self.connection.busy_wait() {
+                Some(busy) => u64::try_from(busy.limit.get().as_millis())?,
+                None => u64::try_from(self.connection.pragma_query_value(
+                    None,
+                    "busy_timeout",
+                    |row| row.get::<_, i64>(0),
+                )?)?,
+            },
             journal_mode: self
                 .connection
                 .pragma_query_value(None, "journal_mode", |row| row.get(0))?,
@@ -735,6 +872,12 @@ impl StateStore {
     }
 
     fn verify_durability(&self) -> Result<()> {
+        self.verify_durability_for(false)
+    }
+
+    /// Read-only handles also accept schema 5, so a snapshot can precede the
+    /// first open that migrates it.
+    fn verify_durability_for(&self, read_only: bool) -> Result<()> {
         verify_assurance(&self.connection, self.profile)?;
         let actual = self.durability_settings()?;
         ensure!(
@@ -752,7 +895,8 @@ impl StateStore {
         );
         ensure!(actual.foreign_keys, "SQLite did not enable foreign keys");
         ensure!(
-            actual.schema_version == self.profile.schema_version(),
+            actual.schema_version == self.profile.schema_version()
+                || (read_only && actual.schema_version == IN_PLACE_SCHEMA_VERSION),
             "unsupported database schema {}",
             actual.schema_version
         );
@@ -767,6 +911,17 @@ impl StateStore {
     }
 
     fn migrate(&self) -> Result<()> {
+        // Rebuilding `tasks` follows SQLite's table-rebuild procedure: foreign
+        // keys off outside the transaction, checked before it commits.
+        self.connection.pragma_update(None, "foreign_keys", "OFF")?;
+        let migrated = self.migrate_schema();
+        let restored = self.connection.pragma_update(None, "foreign_keys", "ON");
+        migrated?;
+        restored?;
+        Ok(())
+    }
+
+    fn migrate_schema(&self) -> Result<()> {
         let transaction = self.transaction()?;
         let version: i64 =
             transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -787,7 +942,7 @@ impl StateStore {
                 CREATE TABLE tasks (
                     task_id TEXT PRIMARY KEY NOT NULL,
                     replay_safe INTEGER NOT NULL CHECK(replay_safe IN (0, 1)),
-                    status TEXT NOT NULL CHECK(status IN ('queued','assigned','completed','needs_reconciliation')),
+                    status TEXT NOT NULL CHECK(status IN ('queued','assigned','completed','needs_reconciliation','cancelled')),
                     generation INTEGER NOT NULL DEFAULT 0 CHECK(generation >= 0),
                     assignment_id TEXT,
                     receipt_hash TEXT,
@@ -841,6 +996,7 @@ impl StateStore {
             )?;
         }
         verify_assurance(&transaction, self.profile)?;
+        migrate_task_statuses(&transaction)?;
         // Every profile fences all 0.1 writable readers.
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         transaction.commit()?;
@@ -873,6 +1029,27 @@ impl StateStore {
         let id = transaction.last_insert_rowid();
         transaction.commit()?;
         Ok(id)
+    }
+
+    /// Delete observations older than `max_age_ms` before `now_unix_ms` and beyond the newest
+    /// `max_rows`, in one statement (FR-081). Rows arrive in time order, so each bound is an
+    /// ID below which everything goes, and the larger one applies.
+    pub fn prune_observations(
+        &self,
+        now_unix_ms: u64,
+        max_age_ms: u64,
+        max_rows: u64,
+    ) -> Result<usize> {
+        let cutoff = i64::try_from(now_unix_ms.saturating_sub(max_age_ms))
+            .context("observation cutoff exceeds SQLite integer range")?;
+        let rows = i64::try_from(max_rows).context("observation row cap is too large")?;
+        Ok(self.connection.execute(
+            "DELETE FROM observations WHERE id < MAX(
+                (SELECT MAX(id) FROM observations) - ?2 + 1,
+                COALESCE((SELECT id FROM observations WHERE observed_at_unix_ms >= ?1 ORDER BY id LIMIT 1),
+                         (SELECT MAX(id) + 1 FROM observations)))",
+            params![cutoff, rows],
+        )?)
     }
 
     /// Newest-first, bounded by the caller; zero returns no observations.
@@ -988,25 +1165,7 @@ impl StateStore {
     /// Unsafe tasks require explicit operator reconciliation in a future executor.
     pub fn mark_uncertain(&self, task_id: &str, generation: u64) -> Result<TaskStatus> {
         let transaction = self.transaction()?;
-        let current = read_task(&transaction, task_id)?;
-        ensure!(
-            current.generation == generation && generation > 0,
-            "stale or invalid attempt generation"
-        );
-        let status = if current.status == TaskStatus::Assigned {
-            let (database_status, status) = if current.replay_safe {
-                ("queued", TaskStatus::Queued)
-            } else {
-                ("needs_reconciliation", TaskStatus::NeedsReconciliation)
-            };
-            transaction.execute(
-                "UPDATE tasks SET status=?2 WHERE task_id=?1",
-                params![task_id, database_status],
-            )?;
-            status
-        } else {
-            current.status
-        };
+        let status = mark_uncertain_in(&transaction, task_id, generation)?;
         transaction.commit()?;
         Ok(status)
     }
@@ -1067,6 +1226,286 @@ impl StateStore {
     }
 }
 
+/// The host's allowance for unprotected (004 FR-015): one row in its own table of the
+/// state database, set only by interactive setup. Every read fails closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Allowance {
+    On {
+        set_at_unix_ms: u64,
+    },
+    /// Off, with the reason when the record could not be read.
+    Off {
+        reason: Option<String>,
+    },
+}
+
+const ALLOWANCE_SET_BY: &str = "interactive_setup";
+
+/// Opens the existing database for the allowance only: a regular file, never through a link, on
+/// a schema this build reads. A read opens it read-only, so it never rolls a journal back
+/// before the schema is checked.
+fn allowance_connection(state_dir: &Path, write: bool) -> Result<Connection> {
+    ensure_existing_state(state_dir)?;
+    // SQLite's no-follow refuses a link anywhere in the path, so the directory is resolved
+    // first and only the database's own name is left to check.
+    let directory = state_dir
+        .canonicalize()
+        .context("existing state directory cannot be resolved")?;
+    let access = if write {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
+    let connection = Connection::open_with_flags(
+        directory.join(DATABASE_FILENAME),
+        access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    connection.busy_timeout(Duration::from_secs(2))?;
+    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    ensure!(
+        (IN_PLACE_SCHEMA_VERSION..=MAX_SCHEMA_VERSION).contains(&version),
+        "state schema version {version} is not one this build reads"
+    );
+    Ok(connection)
+}
+
+/// Reads the allowance. A missing, corrupt or unreadable database, a missing table or row, a
+/// schema this build does not read, or a row not set by interactive setup all read as off.
+pub fn read_allowance(state_dir: &Path) -> Allowance {
+    let read = || -> Result<Option<u64>> {
+        let connection = allowance_connection(state_dir, false)?;
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='unprotected_allowance')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(None);
+        }
+        let row: Option<(i64, Option<i64>, String)> = connection
+            .query_row(
+                "SELECT enabled, set_at_unix_ms, set_by FROM unprotected_allowance WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((1, Some(at), by)) if by == ALLOWANCE_SET_BY && at >= 0 => Some(at as u64),
+            _ => None,
+        })
+    };
+    // No database yet means the allowance was never set: off, with nothing to report.
+    if std::fs::symlink_metadata(state_dir.join(DATABASE_FILENAME))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Allowance::Off { reason: None };
+    }
+    match read() {
+        Ok(Some(set_at_unix_ms)) => Allowance::On { set_at_unix_ms },
+        Ok(None) => Allowance::Off { reason: None },
+        Err(error) => Allowance::Off {
+            reason: Some(format!("the allowance record cannot be read: {error:#}")),
+        },
+    }
+}
+
+/// Turns the allowance on. Only interactive setup calls this, after its two steps.
+pub fn set_allowance(state_dir: &Path, at_unix_ms: u64) -> Result<()> {
+    let mut connection = allowance_connection(state_dir, true)?;
+    let at = i64::try_from(at_unix_ms).context("allowance time out of range")?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS unprotected_allowance (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+            set_at_unix_ms INTEGER,
+            set_by TEXT NOT NULL
+        );",
+    )?;
+    transaction.execute(
+        "INSERT OR REPLACE INTO unprotected_allowance (id, enabled, set_at_unix_ms, set_by) VALUES (1, 1, ?1, ?2)",
+        params![at, ALLOWANCE_SET_BY],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+/// An unprotected grant that started on this host (004 data model). Later attempts of the same
+/// run keep it, even once the allowance is off. It ends when an attempt of the run finishes
+/// with its result taken, and when the allowance goes off while the run has nothing unreleased
+/// here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveGrant {
+    pub allowance_set_at_unix_ms: u64,
+    pub started_unix_ms: u64,
+}
+
+/// Records that `task_id`'s grant, requested at `requested_unix_ms`, started here under the
+/// allowance set at `allowance_set_at_unix_ms`. The first start's record stays.
+pub fn record_grant(
+    state_dir: &Path,
+    task_id: &str,
+    requested_unix_ms: u64,
+    allowance_set_at_unix_ms: u64,
+    started_unix_ms: u64,
+) -> Result<()> {
+    let connection = allowance_connection(state_dir, true)?;
+    let time = |value: u64| i64::try_from(value).context("grant time out of range");
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS unprotected_grants (
+            task_id TEXT NOT NULL,
+            requested_unix_ms INTEGER NOT NULL,
+            allowance_set_at_unix_ms INTEGER NOT NULL,
+            started_unix_ms INTEGER NOT NULL,
+            PRIMARY KEY (task_id, requested_unix_ms)
+        );",
+    )?;
+    connection.execute(
+        "INSERT OR IGNORE INTO unprotected_grants VALUES (?1, ?2, ?3, ?4)",
+        params![
+            task_id,
+            time(requested_unix_ms)?,
+            time(allowance_set_at_unix_ms)?,
+            time(started_unix_ms)?
+        ],
+    )?;
+    Ok(())
+}
+
+/// The record of `task_id`'s grant starting here, if any. Every read failure finds none.
+pub fn active_grant(
+    state_dir: &Path,
+    task_id: &str,
+    requested_unix_ms: u64,
+) -> Option<ActiveGrant> {
+    let read = || -> Result<Option<ActiveGrant>> {
+        let connection = allowance_connection(state_dir, false)?;
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='unprotected_grants')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(None);
+        }
+        let row: Option<(i64, i64)> = connection
+            .query_row(
+                "SELECT allowance_set_at_unix_ms, started_unix_ms FROM unprotected_grants
+                 WHERE task_id = ?1 AND requested_unix_ms = ?2",
+                params![task_id, i64::try_from(requested_unix_ms)?],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((allowance, started)) => Some(ActiveGrant {
+                allowance_set_at_unix_ms: u64::try_from(allowance)?,
+                started_unix_ms: u64::try_from(started)?,
+            }),
+            None => None,
+        })
+    };
+    if std::fs::symlink_metadata(state_dir.join(DATABASE_FILENAME)).is_err() {
+        return None;
+    }
+    read().unwrap_or(None)
+}
+
+/// The allowance a grant's launch check reads (004 data model): the host's, or, where it is off,
+/// the allowance a started run of this task began under here. An allowance that cannot be read
+/// stays unreadable, so even a started run is refused.
+pub fn allowance_for_run(state_dir: &Path, task_id: &str, requested_unix_ms: u64) -> Allowance {
+    match read_allowance(state_dir) {
+        Allowance::Off { reason: None } => active_grant(state_dir, task_id, requested_unix_ms)
+            .map_or(Allowance::Off { reason: None }, |grant| Allowance::On {
+                set_at_unix_ms: grant.allowance_set_at_unix_ms,
+            }),
+        allowance => allowance,
+    }
+}
+
+/// The node's started, unreleased unprotected runs, read without the store's locks so `doctor`
+/// can show them beside a running agent. No database yet has none.
+pub fn read_unprotected_runs(
+    state_dir: &Path,
+) -> Result<Vec<crate::execution_model::UnprotectedRun>> {
+    if std::fs::symlink_metadata(state_dir.join(DATABASE_FILENAME))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(Vec::new());
+    }
+    crate::execution_state::unprotected_runs_on(&allowance_connection(state_dir, false)?)
+}
+
+/// Forgets every started grant; a restore calls this. A missing database or table has none.
+pub fn clear_grants(state_dir: &Path) -> Result<()> {
+    if std::fs::symlink_metadata(state_dir.join(DATABASE_FILENAME))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(());
+    }
+    let connection = allowance_connection(state_dir, true)?;
+    connection.execute_batch("DROP TABLE IF EXISTS unprotected_grants;")?;
+    Ok(())
+}
+
+fn table_exists(connection: &Connection, name: &str) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get(0),
+    )?)
+}
+
+/// Ends `task_id`'s started grant: an attempt of the run finished and its result was taken, so
+/// a later launch under the same task is a new run and reads the host's allowance (004 data
+/// model). A missing database or table has none.
+pub fn end_grant(state_dir: &Path, task_id: &str) -> Result<()> {
+    if std::fs::symlink_metadata(state_dir.join(DATABASE_FILENAME))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(());
+    }
+    let connection = allowance_connection(state_dir, true)?;
+    if table_exists(&connection, "unprotected_grants")? {
+        connection.execute(
+            "DELETE FROM unprotected_grants WHERE task_id = ?1",
+            [task_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Turns the allowance off. Any caller may; a missing database or table is already off. A
+/// started grant stays only for a run with an attempt the journal has not released: that run
+/// keeps running and keeps its grant for its later attempts, and every other grant ends with
+/// the allowance.
+pub fn clear_allowance(state_dir: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(state_dir.join(DATABASE_FILENAME)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        _ => {}
+    }
+    let mut connection = allowance_connection(state_dir, true)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if table_exists(&transaction, "unprotected_allowance")? {
+        transaction.execute("DELETE FROM unprotected_allowance", [])?;
+    }
+    if table_exists(&transaction, "unprotected_grants")? {
+        if table_exists(&transaction, "executions")? {
+            // An attempt whose phase cannot be read counts as unreleased.
+            transaction.execute(
+                "DELETE FROM unprotected_grants WHERE task_id NOT IN (
+                     SELECT json_extract(record_json, '$.task_id') FROM executions
+                     WHERE json_extract(record_json, '$.phase') IS NOT 'released')",
+                [],
+            )?;
+        } else {
+            transaction.execute("DELETE FROM unprotected_grants", [])?;
+        }
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
 fn ensure_existing_state(state_dir: &Path) -> Result<()> {
     let directory =
         std::fs::symlink_metadata(state_dir).context("existing state directory is missing")?;
@@ -1115,13 +1554,14 @@ fn reject_legacy_before_mutation(state_dir: &Path) -> Result<()> {
     require_current_schema(version)
 }
 
+/// Read-only opens also accept schema 5: it differs only in a looser task CHECK.
 fn require_current_schema(version: i64) -> Result<()> {
     ensure!(
         version <= SCHEMA_VERSION,
         "database schema {version} is newer than supported schema {SCHEMA_VERSION}"
     );
     ensure!(
-        version == 0 || version == SCHEMA_VERSION,
+        matches!(version, 0 | IN_PLACE_SCHEMA_VERSION | SCHEMA_VERSION),
         "state upgrade required: database schema {version}; supported schema is {SCHEMA_VERSION}; unsupported future schemas must not be modified"
     );
     Ok(())
@@ -1340,6 +1780,87 @@ fn inspect_hot_rollback_schema(probe: &Connection, state_dir: &Path) -> Result<i
     Ok(version)
 }
 
+fn mark_uncertain_in(
+    connection: &Connection,
+    task_id: &str,
+    generation: u64,
+) -> Result<TaskStatus> {
+    let current = read_task(connection, task_id)?;
+    ensure!(
+        current.generation == generation && generation > 0,
+        "stale or invalid attempt generation"
+    );
+    if current.status != TaskStatus::Assigned {
+        return Ok(current.status);
+    }
+    let (database_status, status) = if current.replay_safe {
+        ("queued", TaskStatus::Queued)
+    } else {
+        ("needs_reconciliation", TaskStatus::NeedsReconciliation)
+    };
+    connection.execute(
+        "UPDATE tasks SET status=?2 WHERE task_id=?1",
+        params![task_id, database_status],
+    )?;
+    Ok(status)
+}
+
+/// Lease expiry inside the caller's transaction. When a newer attempt already
+/// owns the task, only the old reservation is fenced and the task is unchanged.
+pub(crate) fn expire_attempt(
+    connection: &Connection,
+    task_id: &str,
+    generation: u64,
+) -> Result<()> {
+    if read_task(connection, task_id)?.generation == generation {
+        mark_uncertain_in(connection, task_id, generation)?;
+    }
+    Ok(())
+}
+
+/// Brings `tasks` to schema 6, which admits the terminal `cancelled` status, in
+/// the caller's transaction. The caller turns foreign keys off before the
+/// transaction; a repeated run is a no-op.
+pub(crate) fn migrate_task_statuses(tx: &Connection) -> Result<()> {
+    let sql: String = tx.query_row(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='tasks'",
+        [],
+        |r| r.get(0),
+    )?;
+    if sql.contains("'cancelled'") {
+        return Ok(());
+    }
+    let enforced: bool = tx.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
+    ensure!(
+        !enforced,
+        "task table rebuild requires foreign keys off outside the transaction"
+    );
+    tx.execute_batch(
+        "CREATE TABLE tasks_v6 (
+            task_id TEXT PRIMARY KEY NOT NULL,
+            replay_safe INTEGER NOT NULL CHECK(replay_safe IN (0, 1)),
+            status TEXT NOT NULL CHECK(status IN ('queued','assigned','completed','needs_reconciliation','cancelled')),
+            generation INTEGER NOT NULL DEFAULT 0 CHECK(generation >= 0),
+            assignment_id TEXT,
+            receipt_hash TEXT,
+            CHECK((status = 'completed') = (receipt_hash IS NOT NULL))
+        ) STRICT;
+        INSERT INTO tasks_v6(task_id,replay_safe,status,generation,assignment_id,receipt_hash)
+            SELECT task_id,replay_safe,status,generation,assignment_id,receipt_hash FROM tasks;
+        DROP TABLE tasks;
+        ALTER TABLE tasks_v6 RENAME TO tasks;",
+    )?;
+    let violations: i64 =
+        tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })?;
+    ensure!(
+        violations == 0,
+        "task table rebuild left {violations} foreign key violations"
+    );
+    Ok(())
+}
+
 fn read_task(connection: &Connection, task_id: &str) -> Result<TaskRecord> {
     let raw = connection.query_row("SELECT replay_safe,status,generation,assignment_id,receipt_hash FROM tasks WHERE task_id=?1", [task_id], |row| {
         Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, Option<String>>(4)?))
@@ -1454,7 +1975,11 @@ fn prepare_private_state(requested: &Path, directory: &Path) -> Result<()> {
         if metadata.mode() & 0o7777 == 0o600 {
             continue;
         }
-        let name = std::ffi::CString::new(path.file_name().unwrap().as_encoded_bytes())?;
+        let name = std::ffi::CString::new(
+            path.file_name()
+                .context("SQLite file has no name")?
+                .as_encoded_bytes(),
+        )?;
         // SAFETY: leaf is an open directory, name is NUL terminated, and the
         // nofollow flag prevents chmod from following a substituted symlink.
         let changed = unsafe {
@@ -1807,11 +2332,7 @@ fn create_directory_with_profile(
             .parent()
             .context("missing directory has no parent")?;
         let capability = preflight(parent)?;
-        ensure!(
-            capability.admitted_by(profile),
-            "unsupported filesystem while creating state directory: {}",
-            capability.filesystem
-        );
+        ensure!(capability.admitted_by(profile), "{}", capability.refusal());
         let builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         let builder = {
@@ -1832,11 +2353,7 @@ fn create_directory_with_profile(
             Err(error) => return Err(error).context("cannot create state directory component"),
         }
         let capability = preflight(&directory)?;
-        ensure!(
-            capability.admitted_by(profile),
-            "unsupported newly created state directory filesystem: {}",
-            capability.filesystem
-        );
+        ensure!(capability.admitted_by(profile), "{}", capability.refusal());
         sync(&directory)?;
         sync(parent)?;
     }
@@ -1862,10 +2379,12 @@ mod directory_tests {
 
     #[test]
     fn nested_creation_syncs_each_directory_then_parent_before_next_child() {
-        let directory = tempfile::Builder::new()
-            .prefix(".directory-sync-test-")
-            .tempdir_in(std::env::current_dir().unwrap())
-            .unwrap();
+        let directory = crate::namespace::TestStateDir(
+            tempfile::Builder::new()
+                .prefix(".directory-sync-test-")
+                .tempdir_in(std::env::current_dir().unwrap())
+                .unwrap(),
+        );
         let root = directory.path();
         let child = root.join("a");
         let grandchild = child.join("b");
@@ -1894,10 +2413,12 @@ mod directory_tests {
 
     #[test]
     fn failed_directory_sync_stops_before_creating_deeper_children() {
-        let directory = tempfile::Builder::new()
-            .prefix(".directory-sync-test-")
-            .tempdir_in(std::env::current_dir().unwrap())
-            .unwrap();
+        let directory = crate::namespace::TestStateDir(
+            tempfile::Builder::new()
+                .prefix(".directory-sync-test-")
+                .tempdir_in(std::env::current_dir().unwrap())
+                .unwrap(),
+        );
         let child = directory.path().join("a");
         let grandchild = child.join("b");
         let result = create_directory_durably(&grandchild, &mut |path: &Path| {
@@ -1913,10 +2434,12 @@ mod directory_tests {
 
     #[test]
     fn replayable_directory_creation_still_propagates_sync_failure() {
-        let directory = tempfile::Builder::new()
-            .prefix(".replay-sync-test-")
-            .tempdir_in(std::env::current_dir().unwrap())
-            .unwrap();
+        let directory = crate::namespace::TestStateDir(
+            tempfile::Builder::new()
+                .prefix(".replay-sync-test-")
+                .tempdir_in(std::env::current_dir().unwrap())
+                .unwrap(),
+        );
         let child = directory.path().join("a");
         let grandchild = child.join("b");
         let result = create_directory_with_profile(
@@ -1932,5 +2455,484 @@ mod directory_tests {
         assert!(format!("{:#}", result.unwrap_err()).contains("injected I/O failure"));
         assert!(child.is_dir());
         assert!(!grandchild.exists());
+    }
+}
+
+/// Whether an error is the journal's lock wait running out: transient, so the interval ends
+/// and a pin's report waits (FR-077, FR-080). Matched by SQLite's code, never by text.
+pub(crate) fn journal_busy(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code)
+            == Some(rusqlite::ErrorCode::DatabaseBusy)
+    })
+}
+
+/// One connection's wait on a locked journal (R73).
+struct BusyWait {
+    /// The wait for one lock; `StateStore::within` cuts it for one write.
+    limit: std::cell::Cell<Duration>,
+    /// Set when SQLite's count is 0, at the start of each wait.
+    started: std::cell::Cell<Option<std::time::Instant>>,
+    /// xorshift64 state, seeded per connection so writers started together do not share it.
+    seed: std::cell::Cell<u64>,
+    waits: std::cell::Cell<u64>,
+    longest: std::cell::Cell<Duration>,
+}
+
+impl BusyWait {
+    fn new(limit: Duration) -> Self {
+        use std::hash::{BuildHasher, Hasher};
+        let seed = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+            | 1;
+        Self {
+            limit: std::cell::Cell::new(limit),
+            started: std::cell::Cell::new(None),
+            seed: std::cell::Cell::new(seed),
+            waits: std::cell::Cell::new(0),
+            longest: std::cell::Cell::new(Duration::ZERO),
+        }
+    }
+
+    /// The sleep before retry `count`, or `None` once the limit has passed.
+    fn next(&self, count: u32) -> Option<Duration> {
+        let now = std::time::Instant::now();
+        let started = match self.started.get() {
+            Some(started) if count > 0 => started,
+            _ => {
+                self.started.set(Some(now));
+                self.waits.set(self.waits.get() + 1);
+                now
+            }
+        };
+        let mut random = self.seed.get();
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        self.seed.set(random);
+        let waited = now.duration_since(started);
+        let sleep = busy_sleep(count, waited, self.limit.get(), random);
+        let total = waited + sleep.unwrap_or_default();
+        if total > self.longest.get() {
+            self.longest.set(total);
+        }
+        sleep
+    }
+}
+
+/// The sleep before retry `count`, `waited` into the wait: 1 ms doubling to a 16 ms cap, each
+/// sleep in the upper half of its step, cut to end at `limit`; `None` once the limit has passed.
+fn busy_sleep(count: u32, waited: Duration, limit: Duration, random: u64) -> Option<Duration> {
+    if waited >= limit {
+        return None;
+    }
+    let step = (BUSY_FIRST_US << count.min(4)).min(BUSY_CAP_US);
+    let half = step / 2;
+    let sleep = Duration::from_micros(half + random % (half + 1));
+    Some(sleep.min(limit - waited))
+}
+
+/// A journal connection and the context of its busy handler. The connection is the first field,
+/// so it closes before the context is freed on every path; the context is held through a raw
+/// pointer, so moving the journal never invalidates the pointer SQLite holds (R73).
+pub(crate) struct Journal {
+    connection: Connection,
+    busy: Option<BusyContext>,
+}
+
+impl Journal {
+    /// The connection with jittered, capped lock retries up to `limit`. Installing is the only
+    /// step that can fail once the context exists, and a failed install leaves SQLite no pointer.
+    fn with_wait(connection: Connection, limit: Duration) -> Result<Self> {
+        ensure!(
+            limit.as_millis() <= i32::MAX as u128,
+            "SQLite busy timeout exceeds supported range"
+        );
+        let busy = BusyContext::new(limit);
+        // SAFETY: the handle is this live connection's. The context is freed only when the
+        // `Journal` built below drops, after its `connection` field has closed.
+        let code = unsafe {
+            rusqlite::ffi::sqlite3_busy_handler(
+                connection.handle(),
+                Some(busy_callback),
+                busy.0.as_ptr().cast(),
+            )
+        };
+        ensure!(
+            code == rusqlite::ffi::SQLITE_OK,
+            "cannot install the journal's busy handler: {code}"
+        );
+        #[cfg(test)]
+        drop_order::watch_close(&connection);
+        Ok(Self {
+            connection,
+            busy: Some(busy),
+        })
+    }
+
+    /// A read-only connection, which keeps SQLite's own busy handler.
+    fn without_wait(connection: Connection) -> Self {
+        Self {
+            connection,
+            busy: None,
+        }
+    }
+
+    fn busy_wait(&self) -> Option<&BusyWait> {
+        self.busy.as_ref().map(BusyContext::get)
+    }
+}
+
+impl std::ops::Deref for Journal {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.connection
+    }
+}
+
+impl std::ops::DerefMut for Journal {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.connection
+    }
+}
+
+/// The busy handler's context, owned through the raw pointer `Box::into_raw` gives, and freed
+/// when this drops.
+struct BusyContext(std::ptr::NonNull<BusyWait>);
+
+impl BusyContext {
+    fn new(limit: Duration) -> Self {
+        Self(std::ptr::NonNull::from(Box::leak(Box::new(BusyWait::new(
+            limit,
+        )))))
+    }
+
+    fn get(&self) -> &BusyWait {
+        // SAFETY: the pointer came from `Box::leak` and is freed only by `drop`.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl Drop for BusyContext {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        drop_order::record("context freed");
+        // SAFETY: the pointer came from `Box::leak` and nothing else frees it.
+        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+    }
+}
+
+// SAFETY: the context is used by the connection's thread through SQLite's callback and through
+// `&self`; like the `Connection` beside it, it moves between threads but is never shared.
+unsafe impl Send for BusyContext {}
+
+#[cfg(test)]
+mod drop_order {
+    use std::cell::RefCell;
+    thread_local!(static EVENTS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) });
+    pub(super) fn record(event: &'static str) {
+        EVENTS.with(|events| events.borrow_mut().push(event));
+    }
+    pub(super) fn take() -> Vec<&'static str> {
+        EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut()))
+    }
+    unsafe extern "C" fn closed(
+        _event: std::os::raw::c_uint,
+        _context: *mut std::os::raw::c_void,
+        _p: *mut std::os::raw::c_void,
+        _x: *mut std::os::raw::c_void,
+    ) -> std::os::raw::c_int {
+        record("connection closed");
+        0
+    }
+    /// Records the connection's close, from SQLite's own close trace.
+    pub(super) fn watch_close(connection: &rusqlite::Connection) {
+        // SAFETY: a live handle; the callback takes no context.
+        let code = unsafe {
+            rusqlite::ffi::sqlite3_trace_v2(
+                connection.handle(),
+                rusqlite::ffi::SQLITE_TRACE_CLOSE as std::os::raw::c_uint,
+                Some(closed),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(code, rusqlite::ffi::SQLITE_OK);
+    }
+}
+
+/// SQLite's busy callback: the context is the `BusyWait` its `Journal` owns, which is freed only
+/// after the connection has closed. A panic gives up the wait, so the statement fails busy.
+unsafe extern "C" fn busy_callback(
+    context: *mut std::os::raw::c_void,
+    count: std::os::raw::c_int,
+) -> std::os::raw::c_int {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: SQLite passes back the pointer `Journal::with_wait` gave it; the context is
+        // freed only after the connection that calls this has closed.
+        let wait = unsafe { &*context.cast::<BusyWait>() };
+        wait.next(u32::try_from(count).unwrap_or(u32::MAX))
+    }));
+    match outcome {
+        Ok(Some(sleep)) => {
+            std::thread::sleep(sleep);
+            1
+        }
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod busy_sleep_tests {
+    use super::*;
+
+    /// The busy handler's context is freed only after its connection has closed: when a store
+    /// drops, and when an open fails after the handler was installed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_busy_context_outlives_its_connection_on_every_path() {
+        let directory = crate::namespace::TestStateDir(
+            tempfile::Builder::new()
+                .prefix(".busy-context-test-")
+                .tempdir_in(std::env::current_dir().unwrap())
+                .unwrap(),
+        );
+        let root = directory.path().join("state");
+        drop(StateStore::open(&root).unwrap());
+        drop_order::take();
+        let store = StateStore::open_existing_with_profile(&root, StorageProfile::WalFull).unwrap();
+        drop(store);
+        assert_eq!(drop_order::take(), ["connection closed", "context freed"]);
+        // An open that fails after installing the handler: the schema check refuses.
+        let raw = Connection::open(root.join(DATABASE_FILENAME)).unwrap();
+        raw.pragma_update(None, "user_version", 99).unwrap();
+        drop(raw);
+        drop_order::take();
+        assert!(StateStore::open_existing_with_profile(&root, StorageProfile::WalFull).is_err());
+        assert_eq!(drop_order::take(), ["connection closed", "context freed"]);
+    }
+
+    /// A locked journal is retried after short, jittered sleeps that double to 16 ms and never
+    /// pass the connection's limit (R73).
+    #[test]
+    fn a_locked_journal_is_retried_after_short_jittered_sleeps_until_its_limit() {
+        let limit = Duration::from_secs(5);
+        for random in [0, 1, 499, 500, 501, u64::MAX] {
+            let first = busy_sleep(0, Duration::ZERO, limit, random).unwrap();
+            assert!(first >= Duration::from_micros(500) && first <= Duration::from_millis(1));
+            for count in [4, 5, 20, 1000] {
+                let sleep = busy_sleep(count, Duration::from_secs(1), limit, random).unwrap();
+                assert!(sleep >= Duration::from_millis(8) && sleep <= Duration::from_millis(16));
+            }
+        }
+        assert_ne!(
+            busy_sleep(3, Duration::ZERO, limit, 1),
+            busy_sleep(3, Duration::ZERO, limit, 2)
+        );
+        assert_eq!(busy_sleep(4, limit, limit, 7), None);
+        assert_eq!(
+            busy_sleep(4, limit - Duration::from_millis(3), limit, 7),
+            Some(Duration::from_millis(3))
+        );
+        let pin = Duration::from_millis(50);
+        let mut waited = Duration::ZERO;
+        let mut count = 0;
+        while let Some(sleep) = busy_sleep(count, waited, pin, u64::from(count) * 7919) {
+            waited += sleep;
+            count += 1;
+            assert!(waited <= pin);
+        }
+        assert_eq!(waited, pin);
+    }
+
+    /// A write inside `within` waits for a held lock only as long as it is given, and the
+    /// store's own wait holds again after it (R84).
+    #[cfg(unix)]
+    #[test]
+    fn a_write_within_a_short_wait_gives_up_at_that_wait() {
+        let directory = crate::namespace::TestStateDir(
+            tempfile::Builder::new()
+                .prefix(".within-test-")
+                .tempdir_in(std::env::current_dir().unwrap())
+                .unwrap(),
+        );
+        let root = directory.path().join("state");
+        let store = StateStore::open_with_profile(&root, StorageProfile::WalFull).unwrap();
+        let rival = Connection::open(root.join(DATABASE_FILENAME)).unwrap();
+        rival.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = std::time::Instant::now();
+        let result = store.within(PIN_WAIT, || {
+            store.connection.execute_batch("BEGIN IMMEDIATE; COMMIT")?;
+            Ok(())
+        });
+        let waited = started.elapsed();
+        let error = result.unwrap_err();
+        assert!(journal_busy(&error), "{error:#}");
+        assert!(waited < Duration::from_millis(500), "waited {waited:?}");
+        assert_eq!(store.durability_settings().unwrap().busy_timeout_ms, 5_000);
+        rival.execute_batch("ROLLBACK").unwrap();
+        store
+            .within(PIN_WAIT, || {
+                store.connection.execute_batch("BEGIN IMMEDIATE; COMMIT")?;
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod lock_wait_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const WRITERS: usize = 40;
+    const HOLD: Duration = Duration::from_millis(8);
+
+    fn unix_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+
+    /// One writer: opens the journal as the product does, waits for the shared start, then
+    /// holds a write transaction for a fixed time. Launched by the test below.
+    #[test]
+    #[ignore = "subprocess fixture for processes_that_begin_a_transition_together_commit_within_the_bound"]
+    fn lock_wait_fixture() {
+        let dir = PathBuf::from(std::env::var("CEDEGRID_TEST_LOCK_WAIT_DIR").unwrap());
+        let mut store =
+            StateStore::open_with_profile(&dir.join("state"), StorageProfile::WalFull).unwrap();
+        // The disk's sync cost is not what is measured: the hold is fixed below.
+        store
+            .connection
+            .pragma_update(None, "synchronous", "OFF")
+            .unwrap();
+        #[cfg(target_os = "macos")]
+        store
+            .connection
+            .pragma_update(None, "fullfsync", "OFF")
+            .unwrap();
+        std::fs::write(dir.join(format!("ready-{}", std::process::id())), b"").unwrap();
+        let start = loop {
+            if let Ok(text) = std::fs::read_to_string(dir.join("start"))
+                && let Ok(start) = text.trim().parse::<u64>()
+            {
+                break start;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        while unix_ms() < start {
+            std::hint::spin_loop();
+        }
+        let transaction = store
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let held = std::time::Instant::now();
+        transaction
+            .execute(
+                "INSERT INTO lock_wait (pid) VALUES (?1)",
+                [std::process::id()],
+            )
+            .unwrap();
+        std::thread::sleep(HOLD);
+        let hold = held.elapsed();
+        transaction.commit().unwrap();
+        println!("lock_wait {} {}", hold.as_micros(), unix_ms());
+    }
+
+    /// Processes that begin a journal transition together all commit within a bound: half as
+    /// much again as the sum of their holds, plus 150 ms for polling. A writer that retries in
+    /// step with the others, one commit per retry instant, cannot meet it (FR-077, R73).
+    #[test]
+    fn processes_that_begin_a_transition_together_commit_within_the_bound() {
+        let directory = crate::namespace::TestStateDir(
+            tempfile::Builder::new()
+                .prefix(".lock-wait-test-")
+                .tempdir_in(std::env::current_dir().unwrap())
+                .unwrap(),
+        );
+        let root = directory.path().to_path_buf();
+        let store =
+            StateStore::open_with_profile(&root.join("state"), StorageProfile::WalFull).unwrap();
+        store
+            .connection
+            .execute("CREATE TABLE lock_wait (pid INTEGER NOT NULL)", [])
+            .unwrap();
+        drop(store);
+        let children: Vec<_> = (0..WRITERS)
+            .map(|_| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "state::lock_wait_tests::lock_wait_fixture",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env("CEDEGRID_TEST_LOCK_WAIT_DIR", &root)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let ready = std::fs::read_dir(&root)
+                .unwrap()
+                .filter(|entry| {
+                    entry
+                        .as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("ready-")
+                })
+                .count();
+            if ready == WRITERS {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{ready} writers ready"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let start = unix_ms() + 300;
+        std::fs::write(root.join("start"), start.to_string()).unwrap();
+        let (mut holds, mut last) = (Duration::ZERO, 0);
+        for child in children {
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "a writer failed: {}",
+                output.status
+            );
+            let text = String::from_utf8_lossy(&output.stdout);
+            let line = text
+                .lines()
+                .find_map(|line| line.split_once("lock_wait ").map(|(_, rest)| rest))
+                .unwrap_or_else(|| panic!("no result line: {text}"));
+            let mut fields = line.split_whitespace().map(|f| f.parse::<u64>().unwrap());
+            holds += Duration::from_micros(fields.next().unwrap());
+            last = last.max(fields.next().unwrap());
+        }
+        let store =
+            StateStore::open_with_profile(&root.join("state"), StorageProfile::WalFull).unwrap();
+        let rows: i64 = store
+            .connection
+            .query_row("SELECT count(*) FROM lock_wait", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, WRITERS as i64);
+        let took = Duration::from_millis(last.saturating_sub(start));
+        let bound = holds.mul_f64(1.5) + Duration::from_millis(150);
+        assert!(
+            took <= bound,
+            "the last of {WRITERS} writers committed {took:?} after the start, past {bound:?} (holds {holds:?})"
+        );
     }
 }

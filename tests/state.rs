@@ -7,9 +7,10 @@ use rusqlite::Connection;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Barrier};
-use tempfile::TempDir;
 
-fn storage_dir() -> TempDir {
+include!("support/state_dir.rs");
+
+fn storage_dir() -> StateDir {
     // Prefer the actual project filesystem: /tmp may be volatile or a container
     // overlay, both deliberately unsupported for this durable store.
     let current = std::env::current_dir().unwrap();
@@ -17,10 +18,12 @@ fn storage_dir() -> TempDir {
         preflight(&current).unwrap().supported,
         "state integration tests require a verified local disk filesystem"
     );
-    tempfile::Builder::new()
-        .prefix(".state-test-")
-        .tempdir_in(current)
-        .unwrap()
+    StateDir(
+        tempfile::Builder::new()
+            .prefix(".state-test-")
+            .tempdir_in(current)
+            .unwrap(),
+    )
 }
 
 fn observation() -> (Snapshot, Decision) {
@@ -31,23 +34,46 @@ fn observation() -> (Snapshot, Decision) {
         cpu_capacity_millicores: 4000,
         physical_cores: Some(2),
         cpu_busy_millicores: Some(500),
+        cpu_busy_lower_millicores: None,
+        managed_cpu_lower_millicores: None,
+        managed_cpu_window_lower_millicores: None,
+        cedegrid_cpu_lower_millicores: None,
+        cedegrid_cpu_window_lower_millicores: None,
+        contended_cpus: None,
         total_ram_mib: 8192,
         available_ram_mib: Some(4096),
         gpu_inventory: CapabilityStatus::Available,
         gpus: vec![],
         capabilities: BTreeMap::new(),
         kernel: None,
+        principals: None,
+        external_processes: None,
     };
     let decision = Decision {
         schema_version: 1,
         node_id: snapshot.node_id.clone(),
         observe_only: true,
         managed_budget: Resources::default(),
+        admit_immediately_budget: None,
+        cpu_beside_plain: false,
+        cpu_plain_admission: false,
         admission_headroom: Resources::default(),
         expansion_allowed: false,
         cpu_ram_expansion_allowed: false,
         would_drain: vec![],
         reasons: vec!["recorded decision".into()],
+        reason_codes: vec![],
+        resources: Default::default(),
+        actions: vec![],
+        granted_cores: Default::default(),
+        exceptions: vec![],
+        allocation_modes: Default::default(),
+        max_mode: None,
+        allowances: Default::default(),
+        oom_preferred: Default::default(),
+        save_progress: Default::default(),
+        ram_fair_share_mib: None,
+        cpu_admission_credit_millicores: 0,
     };
     (snapshot, decision)
 }
@@ -1195,8 +1221,15 @@ fn both_profiles_preserve_acknowledged_receipts_and_uncertainty_after_process_lo
 
 #[test]
 fn hot_rollback_recovery_checks_current_and_rolled_back_schema_before_mutation() {
-    for (original, pending, allowed) in [(5, 5, true), (3, 5, false), (6, 5, false), (5, 6, false)]
-    {
+    // Schema 5 migrates in place; legacy and future schemas are refused.
+    let current = SCHEMA_VERSION as i32;
+    for (original, pending, allowed) in [
+        (current, current, true),
+        (current - 1, current, true),
+        (3, current, false),
+        (current + 1, current, false),
+        (current, current + 1, false),
+    ] {
         let directory = storage_dir();
         let mode = format!("hot-rollback-{original}-{pending}");
         let mut child = profile_child(directory.path(), StorageProfile::DeleteExtra, &mode);
@@ -1421,7 +1454,7 @@ fn replayable_profile_is_explicit_persisted_and_fenced_from_strict_openers() {
     assert_eq!(settings["assurance"], "replayable_local");
     assert_eq!(settings["journal_mode"], "delete");
     assert_eq!(settings["synchronous"], 3);
-    assert_eq!(settings["schema_version"], 5);
+    assert_eq!(settings["schema_version"], SCHEMA_VERSION);
     store.submit("replayable", true).unwrap();
     let generation = store.assign("replayable", "attempt-one").unwrap();
     assert!(
@@ -1495,6 +1528,31 @@ fn replayable_profile_cannot_adopt_existing_strong_state_or_repair_invalid_assur
     }
 }
 
+/// A refusal names the mount's own type, such as `fuse.mergerfs` for a home on mergerfs, which is
+/// a FUSE union of local disks and not a network file system; the deepest mount point above the
+/// path decides it.
+#[test]
+fn a_refusal_names_the_mount_type_of_the_state_directory() {
+    use cedegrid::state::{mount_type_in, unsupported_detail};
+    let table = "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+                 40 22 0:40 / /home rw,relatime shared:20 - fuse.mergerfs disks rw,user_id=0\n\
+                 41 22 0:41 / /mnt/my\\040disk rw shared:21 - xfs /dev/sdb1 rw\n";
+    let kind = |path: &str| mount_type_in(table, std::path::Path::new(path));
+    assert_eq!(
+        kind("/home/user/.local/state").as_deref(),
+        Some("fuse.mergerfs")
+    );
+    assert_eq!(kind("/homeless/state").as_deref(), Some("ext4"));
+    assert_eq!(kind("/mnt/my disk/state").as_deref(), Some("xfs"));
+    let fuse = unsupported_detail("fuse", "fuse.mergerfs");
+    assert!(
+        fuse.starts_with("fuse.mergerfs is a FUSE file system;"),
+        "{fuse}"
+    );
+    assert!(!fuse.contains("network"), "{fuse}");
+    assert!(unsupported_detail("nfs", "nfs4").starts_with("nfs4 is a network file system;"));
+}
+
 #[test]
 fn replayable_filesystem_admission_is_explicit_and_does_not_change_strict_preflight() {
     use cedegrid::state::StoragePreflight;
@@ -1504,6 +1562,7 @@ fn replayable_filesystem_admission_is_explicit_and_does_not_change_strict_prefli
         filesystem: "fuse".into(),
         supported: false,
         detail: "namespace barrier unavailable".into(),
+        mount_type: None,
     };
     assert!(!capability.admitted_by(StorageProfile::WalFull));
     assert!(!capability.admitted_by(StorageProfile::DeleteExtra));
@@ -1680,4 +1739,289 @@ fn existing_only_open_preserves_normal_weak_state_and_effective_connection_setti
             .unwrap(),
         TaskStatus::Queued
     );
+}
+
+/// The Python and TypeScript SDKs list exactly the task statuses Rust serializes.
+#[test]
+fn task_statuses_match_both_sdks() {
+    let all = [
+        TaskStatus::Queued,
+        TaskStatus::Assigned,
+        TaskStatus::Completed,
+        TaskStatus::NeedsReconciliation,
+        TaskStatus::Cancelled,
+    ];
+    // A new variant fails to compile here until it is listed above.
+    for status in all {
+        match status {
+            TaskStatus::Queued
+            | TaskStatus::Assigned
+            | TaskStatus::Completed
+            | TaskStatus::NeedsReconciliation
+            | TaskStatus::Cancelled => {}
+        }
+    }
+    let names: Vec<String> = all
+        .iter()
+        .map(|s| {
+            serde_json::to_value(s)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (file, marker) in [
+        ("python/cedegrid/client.py", "TASK_STATUSES = ("),
+        ("npm/src/client.ts", "TASK_STATUSES = ["),
+    ] {
+        let source = std::fs::read_to_string(root.join(file)).unwrap();
+        let line = source
+            .lines()
+            .find(|line| line.contains(marker) && !line.contains("TERMINAL"))
+            .unwrap_or_else(|| panic!("{file} lists no task statuses"));
+        let listed: Vec<String> = line
+            .split(['"', '\''])
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(listed, names, "{file}");
+    }
+}
+
+/// The journal's change key moves when another connection commits, as a supervisor does, and
+/// when this connection writes, so a slot pass may skip reads only while neither happened.
+#[test]
+fn the_journal_change_key_moves_on_any_commit() {
+    let dir = storage_dir();
+    let store = StateStore::open(dir.path()).unwrap();
+    let first = store.change_key().unwrap();
+    assert_eq!(store.change_key().unwrap(), first);
+    let other = Connection::open(dir.path().join(DATABASE_FILENAME)).unwrap();
+    other
+        .execute_batch("CREATE TABLE IF NOT EXISTS change_probe(x INTEGER)")
+        .unwrap();
+    let after_other = store.change_key().unwrap();
+    assert_ne!(after_other, first);
+    let (snapshot, decision) = observation();
+    store.append_observation(&snapshot, &decision).unwrap();
+    assert_ne!(store.change_key().unwrap(), after_other);
+}
+
+/// Observations keep a bounded window: rows older than the age limit and rows beyond the row
+/// cap go, newest kept (FR-081).
+#[test]
+fn observations_are_pruned_by_age_and_row_count() {
+    let directory = storage_dir();
+    let store = StateStore::open(directory.path()).unwrap();
+    let day = 24 * 3600 * 1000;
+    let now = 10 * day;
+    for observed in [
+        now - 3 * day,
+        now - 2 * day,
+        now - day - 1,
+        now - 5,
+        now - 4,
+        now - 3,
+        now - 2,
+        now - 1,
+    ] {
+        let (mut snapshot, decision) = observation();
+        snapshot.observed_at_unix_ms = observed;
+        store.append_observation(&snapshot, &decision).unwrap();
+    }
+    assert_eq!(
+        store.prune_observations(now, day, 1000).unwrap(),
+        3,
+        "older than a day"
+    );
+    assert_eq!(store.observations(100).unwrap().len(), 5);
+    assert_eq!(
+        store.prune_observations(now, day, 2).unwrap(),
+        3,
+        "beyond the row cap"
+    );
+    let kept = store.observations(100).unwrap();
+    assert_eq!(kept.len(), 2);
+    assert_eq!(
+        kept[0]["snapshot"]["observed_at_unix_ms"],
+        now - 1,
+        "the newest stay"
+    );
+    assert_eq!(cedegrid::state::OBSERVATION_RETENTION_MS, day);
+    assert_eq!(cedegrid::state::OBSERVATION_ROWS, 200_000);
+}
+
+mod unprotected_allowance {
+    //! 004 FR-015: the host's allowance for unprotected fails closed.
+    use super::storage_dir;
+    use cedegrid::state::{
+        ActiveGrant, Allowance, DATABASE_FILENAME, StateStore, active_grant, allowance_for_run,
+        clear_allowance, clear_grants, read_allowance, record_grant, set_allowance,
+    };
+
+    fn off(allowance: &Allowance) -> bool {
+        matches!(allowance, Allowance::Off { .. })
+    }
+
+    #[test]
+    fn a_new_store_reads_off_and_a_set_reads_on_with_its_time() {
+        let directory = storage_dir();
+        drop(StateStore::open(directory.path()).unwrap());
+        assert!(off(&read_allowance(directory.path())));
+        set_allowance(directory.path(), 1_794_000_000_000).unwrap();
+        assert_eq!(
+            read_allowance(directory.path()),
+            Allowance::On {
+                set_at_unix_ms: 1_794_000_000_000
+            }
+        );
+        // The store still opens and works with the table present.
+        drop(StateStore::open(directory.path()).unwrap());
+        clear_allowance(directory.path()).unwrap();
+        assert!(off(&read_allowance(directory.path())));
+        // Clearing twice, or with no table, is fine.
+        clear_allowance(directory.path()).unwrap();
+    }
+
+    #[test]
+    fn a_missing_database_reads_off_and_clears_without_error() {
+        let directory = storage_dir();
+        let allowance = read_allowance(directory.path());
+        // Never set rather than unreadable, so a refusal says the setting is off.
+        assert_eq!(allowance, Allowance::Off { reason: None });
+        assert_eq!(
+            read_allowance(&directory.path().join("absent")),
+            Allowance::Off { reason: None }
+        );
+        clear_allowance(directory.path()).unwrap();
+        assert!(set_allowance(directory.path(), 1).is_err());
+    }
+
+    /// A grant that started here is kept per run, so later attempts of that run find it; a
+    /// different run, a different request time, or a database that cannot be read finds none.
+    #[test]
+    fn a_started_grant_is_kept_per_run_and_reads_fail_closed() {
+        let directory = storage_dir();
+        let path = directory.path();
+        assert_eq!(active_grant(path, "task-a", 10), None);
+        drop(StateStore::open(path).unwrap());
+        assert_eq!(active_grant(path, "task-a", 10), None);
+        record_grant(path, "task-a", 10, 5, 20).unwrap();
+        let kept = ActiveGrant {
+            allowance_set_at_unix_ms: 5,
+            started_unix_ms: 20,
+        };
+        assert_eq!(active_grant(path, "task-a", 10), Some(kept.clone()));
+        // A later attempt keeps the first start's record.
+        record_grant(path, "task-a", 10, 7, 30).unwrap();
+        assert_eq!(active_grant(path, "task-a", 10), Some(kept));
+        assert_eq!(active_grant(path, "task-a", 11), None);
+        assert_eq!(active_grant(path, "task-b", 10), None);
+        // Turning the allowance off ends the grant of a run with no attempt in the journal;
+        // `execution_state.rs` covers the run that keeps it.
+        clear_allowance(path).unwrap();
+        assert_eq!(active_grant(path, "task-a", 10), None);
+        record_grant(path, "task-a", 10, 5, 20).unwrap();
+        clear_grants(path).unwrap();
+        assert_eq!(active_grant(path, "task-a", 10), None);
+        record_grant(path, "task-a", 10, 5, 20).unwrap();
+        let connection = rusqlite::Connection::open(path.join(DATABASE_FILENAME)).unwrap();
+        connection.pragma_update(None, "user_version", 99).unwrap();
+        drop(connection);
+        assert_eq!(active_grant(path, "task-a", 10), None);
+        assert!(record_grant(path, "task-c", 1, 1, 1).is_err());
+    }
+
+    /// 004 edge cases: once a run started unprotected here, its later attempts keep the allowance
+    /// it started under; a new run reads the host's.
+    #[test]
+    fn a_later_attempt_of_a_started_run_keeps_the_allowance_it_started_under() {
+        let directory = storage_dir();
+        let path = directory.path();
+        let off = Allowance::Off { reason: None };
+        drop(StateStore::open(path).unwrap());
+        assert_eq!(allowance_for_run(path, "task-a", 10), off);
+        set_allowance(path, 5).unwrap();
+        let on = Allowance::On { set_at_unix_ms: 5 };
+        assert_eq!(allowance_for_run(path, "task-a", 10), on);
+        record_grant(path, "task-a", 10, 5, 20).unwrap();
+        // The allowance off with the grant kept, as for a run with an unreleased attempt.
+        let connection = rusqlite::Connection::open(path.join(DATABASE_FILENAME)).unwrap();
+        connection
+            .execute("DELETE FROM unprotected_allowance", [])
+            .unwrap();
+        drop(connection);
+        assert_eq!(allowance_for_run(path, "task-a", 10), on);
+        assert_eq!(allowance_for_run(path, "task-b", 10), off);
+        assert_eq!(allowance_for_run(path, "task-a", 11), off);
+        // A database this build cannot read refuses even a started run.
+        let connection = rusqlite::Connection::open(path.join(DATABASE_FILENAME)).unwrap();
+        connection.pragma_update(None, "user_version", 99).unwrap();
+        drop(connection);
+        assert!(matches!(
+            allowance_for_run(path, "task-a", 10),
+            Allowance::Off { reason: Some(_) }
+        ));
+    }
+
+    #[test]
+    fn a_corrupt_database_reads_off() {
+        let directory = storage_dir();
+        drop(StateStore::open(directory.path()).unwrap());
+        set_allowance(directory.path(), 1).unwrap();
+        let path = directory.path().join(DATABASE_FILENAME);
+        for name in ["state.sqlite3-wal", "state.sqlite3-shm"] {
+            let _ = std::fs::remove_file(directory.path().join(name));
+        }
+        std::fs::write(&path, b"not a database at all, just bytes").unwrap();
+        let allowance = read_allowance(directory.path());
+        assert!(off(&allowance), "{allowance:?}");
+    }
+
+    #[test]
+    fn another_schema_version_reads_off() {
+        let directory = storage_dir();
+        drop(StateStore::open(directory.path()).unwrap());
+        set_allowance(directory.path(), 1).unwrap();
+        let connection =
+            rusqlite::Connection::open(directory.path().join(DATABASE_FILENAME)).unwrap();
+        connection.pragma_update(None, "user_version", 99).unwrap();
+        drop(connection);
+        let allowance = read_allowance(directory.path());
+        assert!(off(&allowance), "{allowance:?}");
+    }
+
+    #[test]
+    fn a_row_set_by_anything_but_interactive_setup_reads_off() {
+        let directory = storage_dir();
+        drop(StateStore::open(directory.path()).unwrap());
+        set_allowance(directory.path(), 1).unwrap();
+        let connection =
+            rusqlite::Connection::open(directory.path().join(DATABASE_FILENAME)).unwrap();
+        connection
+            .execute("UPDATE unprotected_allowance SET set_by = 'script'", [])
+            .unwrap();
+        drop(connection);
+        assert!(off(&read_allowance(directory.path())));
+    }
+
+    #[test]
+    fn a_database_symlink_reads_off() {
+        let directory = storage_dir();
+        let real = storage_dir();
+        drop(StateStore::open(real.path()).unwrap());
+        set_allowance(real.path(), 1).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                real.path().join(DATABASE_FILENAME),
+                directory.path().join(DATABASE_FILENAME),
+            )
+            .unwrap();
+            assert!(off(&read_allowance(directory.path())));
+        }
+    }
 }

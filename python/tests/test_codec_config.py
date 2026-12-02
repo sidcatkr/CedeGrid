@@ -7,6 +7,12 @@ from cedegrid.config import endpoint_origin
 from cedegrid.codec import integer, I64_MAX, U64_MAX
 
 class CodecTests(unittest.TestCase):
+    def test_cancelled_is_a_terminal_task_status(self):
+        from cedegrid import TASK_STATUSES, TERMINAL_TASK_STATUSES
+        self.assertIn("cancelled", TASK_STATUSES)
+        self.assertEqual(set(TERMINAL_TASK_STATUSES), {"completed", "cancelled"})
+        self.assertLessEqual(set(TERMINAL_TASK_STATUSES), set(TASK_STATUSES))
+
     def test_exact_integer_and_float_kinds(self):
         value = parse_json('{"nested":[9007199254740993,18446744073709551615,-9223372036854775808,1,1.0,-0,-0.0,5e-324,1.7976931348623157e308],"语言":"한국어"}')
         items=value['nested']
@@ -16,6 +22,14 @@ class CodecTests(unittest.TestCase):
         self.assertEqual(math.copysign(1,items[6]),-1)
         self.assertEqual(parse_json(stringify_json(value)),value)
         self.assertIn('1.0',stringify_json(value));self.assertIn('-0.0',stringify_json(value))
+    def test_hostile_reply_shapes_are_validation_errors(self):
+        # An integer token far out of range is refused by its length, before it is converted.
+        for text in ['1'*100000,'-'+'9'*30,'184467440737095516150']:
+            with self.subTest(length=len(text)),self.assertRaises(ValidationError):parse_json(text)
+        self.assertEqual(parse_json('18446744073709551615'),2**64-1)
+        self.assertEqual(parse_json('-9223372036854775808'),-2**63)
+        # Nesting deeper than the interpreter's stack is invalid JSON, not another error type.
+        with self.assertRaises(ValidationError):parse_json('['*100000+']'*100000)
     def test_rejected_tokens_and_values(self):
         for text in ['18446744073709551616','-9223372036854775809','1e309','1e-999','NaN','Infinity','{"a":1,"a":2}','"\\ud800"']:
             with self.subTest(text=text),self.assertRaises(ValidationError):parse_json(text)

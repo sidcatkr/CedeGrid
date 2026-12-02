@@ -6,6 +6,43 @@ use cedegrid::{
 use rusqlite::Connection;
 use std::{fs, path::Path};
 
+/// Rebuild `tasks` with the schema 5 shape, which has no `cancelled` status,
+/// and mark the database with `version`.
+fn downgrade_tasks(root: &Path, version: i64) {
+    let db = Connection::open(root.join("state.sqlite3")).unwrap();
+    db.execute_batch(&format!(
+        "PRAGMA foreign_keys=OFF;
+         BEGIN;
+         CREATE TABLE tasks_v5 (task_id TEXT PRIMARY KEY NOT NULL, replay_safe INTEGER NOT NULL CHECK(replay_safe IN (0, 1)), status TEXT NOT NULL CHECK(status IN ('queued','assigned','completed','needs_reconciliation')), generation INTEGER NOT NULL DEFAULT 0 CHECK(generation >= 0), assignment_id TEXT, receipt_hash TEXT, CHECK((status = 'completed') = (receipt_hash IS NOT NULL))) STRICT;
+         INSERT INTO tasks_v5 SELECT task_id,replay_safe,status,generation,assignment_id,receipt_hash FROM tasks;
+         DROP TABLE tasks;
+         ALTER TABLE tasks_v5 RENAME TO tasks;
+         PRAGMA user_version={version};
+         COMMIT;
+         PRAGMA wal_checkpoint(TRUNCATE);"
+    ))
+    .unwrap();
+    assert!(!accepts_cancelled(&db));
+}
+
+fn accepts_cancelled(db: &Connection) -> bool {
+    let sql: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='tasks'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    sql.contains("'cancelled'")
+}
+
+fn foreign_key_violations(db: &Connection) -> i64 {
+    db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
 fn mark_legacy(root: &Path, version: i64) {
     let db = Connection::open(root.join("state.sqlite3")).unwrap();
     db.pragma_update(None, "user_version", version).unwrap();
@@ -18,7 +55,7 @@ fn offline_upgrade_preserves_payload_bytes_receipts_outboxes_and_profile() {
         (StorageProfile::WalFull, 2),
         (StorageProfile::DeleteExtra, 3),
     ] {
-        let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let temp = StateDir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
         let state = temp.path().join("state");
         let store = StateStore::open_with_profile(&state, profile).unwrap();
         store.submit("historical-RESMGR-identity", true).unwrap();
@@ -29,7 +66,7 @@ fn offline_upgrade_preserves_payload_bytes_receipts_outboxes_and_profile() {
             b"{ \"historical\": \"RESMGR\", \"n\": 9007199254740993 }\n",
         )
         .unwrap();
-        mark_legacy(&state, previous);
+        downgrade_tasks(&state, previous);
         assert!(
             StateStore::open_with_profile(&state, profile).is_err(),
             "startup must refuse implicit migration"
@@ -59,12 +96,17 @@ fn offline_upgrade_preserves_payload_bytes_receipts_outboxes_and_profile() {
             reopened.task("historical-RESMGR-identity").unwrap().status,
             cedegrid::state::TaskStatus::NeedsReconciliation
         );
+        drop(reopened);
+        // The offline upgrade runs the same task-status migration.
+        let db = Connection::open(state.join("state.sqlite3")).unwrap();
+        assert!(accepts_cancelled(&db));
+        assert_eq!(foreign_key_violations(&db), 0);
     }
 }
 
 #[test]
 fn future_schema_and_live_handles_fail_before_original_changes() {
-    let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let temp = StateDir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
     let state = temp.path().join("state");
     let store = StateStore::open(&state).unwrap();
     let bundle = temp.path().join("bundle");
@@ -80,7 +122,7 @@ fn future_schema_and_live_handles_fail_before_original_changes() {
 
 #[test]
 fn replay_upgrade_preserves_local_bytes_and_requires_authenticated_rebuild() {
-    let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let temp = StateDir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
     let state = temp.path().join("state");
     let profile = StorageProfile::BurstReplayDeleteExtra;
     let store = StateStore::open_with_profile(&state, profile).unwrap();
@@ -100,7 +142,7 @@ fn replay_upgrade_preserves_local_bytes_and_requires_authenticated_rebuild() {
 #[test]
 fn upgrade_requires_confirmation_and_refuses_symlink_members() {
     use std::os::unix::fs::symlink;
-    let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let temp = StateDir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
     let state = temp.path().join("state");
     drop(StateStore::open(&state).unwrap());
     mark_legacy(&state, 2);
@@ -126,11 +168,50 @@ fn upgrade_requires_confirmation_and_refuses_symlink_members() {
     assert!(!temp.path().join("bundle").exists());
 }
 
+/// The bundle holds the state's secrets and is filled by path, so it is refused under a
+/// directory another user can change; a sticky directory keeps other users' hands off it.
+#[test]
+fn upgrade_refuses_a_bundle_under_a_directory_others_can_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = StateDir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
+    let state = temp.path().join("state");
+    drop(StateStore::open(&state).unwrap());
+    mark_legacy(&state, 2);
+    let shared = temp.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+    let error = upgrade::upgrade(
+        &state,
+        &shared.join("bundle"),
+        StorageProfile::WalFull,
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("only this account or root can change"),
+        "{error:#}"
+    );
+    assert!(!shared.join("bundle").exists());
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+    upgrade::upgrade(
+        &state,
+        &shared.join("bundle"),
+        StorageProfile::WalFull,
+        true,
+    )
+    .unwrap();
+    let mode = fs::metadata(shared.join("bundle"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
 #[test]
 fn upgrade_indexes_valid_receipts_and_preserves_unresolved_outboxes() {
     use cedegrid::protocol::{Receipt, Response, ResultSubmission};
     use sha2::{Digest, Sha256};
-    let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let temp = StateDir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
     let state = temp.path().join("state");
     let store = StateStore::open(&state).unwrap();
     store.submit("legacy-task", true).unwrap();
@@ -211,7 +292,7 @@ fn upgrade_indexes_valid_receipts_and_preserves_unresolved_outboxes() {
 
 #[test]
 fn completed_upgrade_retry_does_not_hold_new_work_and_rejects_changed_bundle() {
-    let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let temp = StateDir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
     let state = temp.path().join("state");
     let store = StateStore::open(&state).unwrap();
     store.submit("old", true).unwrap();
@@ -233,7 +314,7 @@ fn completed_upgrade_retry_does_not_hold_new_work_and_rejects_changed_bundle() {
 
 #[test]
 fn native_writer_identity_blocks_upgrade_without_touching_legacy_state() {
-    let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let temp = StateDir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
     let state = temp.path().join("state");
     drop(StateStore::open(&state).unwrap());
     mark_legacy(&state, 2);
@@ -257,7 +338,7 @@ fn native_writer_identity_blocks_upgrade_without_touching_legacy_state() {
 fn interrupted_after_schema_commit_resumes_recorded_bundle_without_empty_replacement() {
     use cedegrid::namespace::Namespace;
     use std::time::Duration;
-    let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let temp = StateDir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
     let state = temp.path().join("state");
     let store = StateStore::open(&state).unwrap();
     store.submit("retained", true).unwrap();
@@ -290,3 +371,203 @@ fn interrupted_after_schema_commit_resumes_recorded_bundle_without_empty_replace
         cedegrid::state::TaskStatus::NeedsReconciliation
     );
 }
+
+fn coordinator_config(path: &Path) -> cedegrid::protocol::CoordinatorConfig {
+    serde_json::from_value(serde_json::json!({"state_dir":path,"listen":"127.0.0.1:0","tls":{"ca_cert":"","certificate":"","private_key":""},"clients":{}})).unwrap()
+}
+
+fn distributed_schema(db: &Connection) -> i64 {
+    db.query_row(
+        "SELECT value FROM distributed_meta WHERE key='schema'",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn assert_schema_four(db: &Connection) {
+    assert_eq!(distributed_schema(db), 4);
+    let columns = |table: &str| -> Vec<String> {
+        let mut statement = db
+            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .unwrap();
+        statement
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert!(columns("drain_requests").contains(&"cause".to_owned()));
+    assert!(columns("reservations").contains(&"yield_cause".to_owned()));
+    let default: String = db
+        .query_row(
+            "SELECT dflt_value FROM pragma_table_info('drain_requests') WHERE name='cause'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(default, "'coordinator_drain'");
+    let reservations: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='reservations'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(reservations.contains("CHECK(phase IN ("), "{reservations}");
+    for trigger in ["status_reservations_insert", "status_reservations_delete"] {
+        let present: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?1)",
+                [trigger],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(present, "{trigger} must exist after the migration");
+    }
+}
+
+#[test]
+fn new_coordinator_state_starts_at_distributed_schema_four() {
+    let root = StateDir(tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap());
+    let state = root.path().join("state");
+    drop(cedegrid::coordinator::Coordinator::open(coordinator_config(&state)).unwrap());
+    assert_schema_four(&Connection::open(state.join("state.sqlite3")).unwrap());
+}
+
+#[test]
+fn distributed_schema_three_migrates_to_four_with_check_and_recreated_triggers() {
+    let root = StateDir(tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap());
+    let state = root.path().join("state");
+    drop(cedegrid::coordinator::Coordinator::open(coordinator_config(&state)).unwrap());
+    {
+        // Reproduce the schema 3 shape: no cause/yield_cause columns, no phase CHECK.
+        let db = Connection::open(state.join("state.sqlite3")).unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             BEGIN;
+             DROP TRIGGER IF EXISTS status_reservations_insert;
+             ALTER TABLE drain_requests DROP COLUMN cause;
+             CREATE TABLE reservations_v3(assignment_id TEXT PRIMARY KEY REFERENCES assignments(assignment_id),node_id TEXT NOT NULL,phase TEXT NOT NULL,resources_json TEXT NOT NULL,observed_json TEXT,lease_sequence INTEGER NOT NULL DEFAULT 0,lease_deadline_ms INTEGER NOT NULL DEFAULT 0,epoch INTEGER NOT NULL,detail TEXT NOT NULL DEFAULT '') STRICT;
+             INSERT INTO reservations_v3 SELECT assignment_id,node_id,phase,resources_json,observed_json,lease_sequence,lease_deadline_ms,epoch,detail FROM reservations;
+             DROP TABLE reservations;
+             ALTER TABLE reservations_v3 RENAME TO reservations;
+             UPDATE distributed_meta SET value=3 WHERE key='schema';
+             COMMIT;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+        assert_eq!(distributed_schema(&db), 3);
+    }
+    drop(cedegrid::coordinator::Coordinator::open(coordinator_config(&state)).unwrap());
+    let db = Connection::open(state.join("state.sqlite3")).unwrap();
+    assert_schema_four(&db);
+    assert!(
+        db.execute(
+            "INSERT INTO reservations(assignment_id,node_id,phase,resources_json,epoch) VALUES ('x','n','bogus','{}',1)",
+            [],
+        )
+        .is_err(),
+        "an unknown reservation phase must be rejected"
+    );
+}
+
+/// Schema 5 state migrates in place when opened: `tasks` gains the terminal
+/// `cancelled` status, and rows and references survive the rebuild.
+#[test]
+fn schema_five_state_migrates_in_place_to_the_cancelled_status() {
+    use cedegrid::state::TaskStatus;
+    for profile in [
+        StorageProfile::WalFull,
+        StorageProfile::DeleteExtra,
+        StorageProfile::BurstReplayDeleteExtra,
+    ] {
+        let temp = StateDir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
+        let state = temp.path().join("state");
+        let store = StateStore::open_with_profile(&state, profile).unwrap();
+        store.submit("waiting", true).unwrap();
+        store.submit("running", true).unwrap();
+        assert_eq!(store.assign("running", "attempt-1").unwrap(), 1);
+        drop(store);
+        downgrade_tasks(&state, 5);
+        let store = StateStore::open_with_profile(&state, profile).unwrap();
+        assert_eq!(
+            store.durability_settings().unwrap().schema_version,
+            SCHEMA_VERSION,
+            "{profile:?}"
+        );
+        assert_eq!(store.task("waiting").unwrap().status, TaskStatus::Queued);
+        let running = store.task("running").unwrap();
+        assert_eq!(running.status, TaskStatus::Assigned);
+        assert_eq!(running.assignment_id.as_deref(), Some("attempt-1"));
+        drop(store);
+        let db = Connection::open(state.join("state.sqlite3")).unwrap();
+        assert!(accepts_cancelled(&db), "{profile:?}");
+        assert_eq!(foreign_key_violations(&db), 0);
+        db.execute(
+            "UPDATE tasks SET status='cancelled' WHERE task_id='waiting'",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        // Reopening neither repeats nor reverses the migration.
+        let store = StateStore::open_with_profile(&state, profile).unwrap();
+        assert_eq!(store.task("waiting").unwrap().status, TaskStatus::Cancelled);
+    }
+}
+
+/// A coordinator's schema 5 state migrates on open with every reference to
+/// `tasks` intact.
+#[test]
+fn schema_five_coordinator_state_migrates_with_its_references_intact() {
+    let root = StateDir(tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap());
+    let state = root.path().join("state");
+    drop(cedegrid::coordinator::Coordinator::open(coordinator_config(&state)).unwrap());
+    {
+        let db = Connection::open(state.join("state.sqlite3")).unwrap();
+        db.execute_batch(
+            "INSERT INTO pools(pool_id,spec_json) VALUES ('pool','{}');
+             INSERT INTO jobs(job_id,pool_id,priority,submitted_ms,spec_json) VALUES ('job','pool',0,1,'{}');
+             INSERT INTO tasks(task_id,replay_safe,status) VALUES ('task',1,'queued');
+             INSERT INTO task_specs(task_id,job_id,request_json) VALUES ('task','job','{}');
+             INSERT INTO retry_state(task_id,failures,not_before_ms) VALUES ('task',1,2);",
+        )
+        .unwrap();
+    }
+    downgrade_tasks(&state, 5);
+    drop(cedegrid::coordinator::Coordinator::open(coordinator_config(&state)).unwrap());
+    let db = Connection::open(state.join("state.sqlite3")).unwrap();
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, SCHEMA_VERSION);
+    assert!(accepts_cancelled(&db));
+    assert_eq!(foreign_key_violations(&db), 0);
+    let failures: i64 = db
+        .query_row(
+            "SELECT r.failures FROM retry_state r JOIN task_specs s USING(task_id) JOIN tasks t USING(task_id) WHERE t.status='queued'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(failures, 1);
+}
+
+/// Schema 5 needs no offline upgrade; the command refuses and changes nothing.
+#[test]
+fn offline_upgrade_refuses_schema_five_because_it_migrates_in_place() {
+    let temp = StateDir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
+    let state = temp.path().join("state");
+    drop(StateStore::open(&state).unwrap());
+    downgrade_tasks(&state, 5);
+    let before = fs::read(state.join("state.sqlite3")).unwrap();
+    let bundle = temp.path().join("bundle");
+    let error = upgrade::upgrade(&state, &bundle, StorageProfile::WalFull, true)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("in place"), "{error}");
+    assert_eq!(fs::read(state.join("state.sqlite3")).unwrap(), before);
+    assert!(!bundle.exists());
+}
+
+include!("support/state_dir.rs");

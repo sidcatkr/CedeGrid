@@ -42,9 +42,19 @@ struct Work {
 pub struct PublisherService {
     sender: Option<mpsc::SyncSender<Work>>,
     worker: Option<thread::JoinHandle<()>>,
+    /// The worker's answer to opening the publisher, until `wait_ready` takes it.
+    ready: Option<mpsc::Receiver<std::result::Result<(), String>>>,
 }
 impl PublisherService {
     pub fn new(settings: NativePublisherSettings, guard: NamespaceGuard) -> Result<Self> {
+        let mut service = Self::start(settings, guard)?;
+        service.wait_ready()?;
+        Ok(service)
+    }
+    /// Starts the worker, which opens the publisher on its own thread; `wait_ready` waits for
+    /// it. A supervisor starts it before the gate and waits before authorization, so the open
+    /// overlaps the gate's preparation (006 SC-001).
+    pub fn start(settings: NativePublisherSettings, guard: NamespaceGuard) -> Result<Self> {
         let (sender, receiver) = mpsc::sync_channel::<Work>(16);
         let (started, ready) = mpsc::channel();
         let worker = thread::Builder::new()
@@ -77,19 +87,30 @@ impl PublisherService {
                     let _ = work.reply.send(response);
                 }
             })?;
+        Ok(Self {
+            sender: Some(sender),
+            worker: Some(worker),
+            ready: Some(ready),
+        })
+    }
+    /// Waits for the publisher to open; an open that failed or took over 15 s fails it.
+    pub fn wait_ready(&mut self) -> Result<()> {
+        let Some(ready) = self.ready.take() else {
+            return Ok(());
+        };
         match ready.recv_timeout(std::time::Duration::from_secs(15)) {
-            Ok(Ok(())) => Ok(Self {
-                sender: Some(sender),
-                worker: Some(worker),
-            }),
+            Ok(Ok(())) => Ok(()),
             other => {
-                drop(sender);
-                let _ = worker.join();
+                self.sender.take();
+                if let Some(worker) = self.worker.take() {
+                    let _ = worker.join();
+                }
                 bail!("native publication initialization failed: {other:?}")
             }
         }
     }
     pub fn submit(&self, value: Value) -> Result<mpsc::Receiver<Value>> {
+        ensure!(self.ready.is_none(), "publication server not ready");
         let (reply, receiver) = mpsc::channel();
         self.sender
             .as_ref()
@@ -353,13 +374,17 @@ impl NativePublisher {
             Transaction::new_unchecked(&self.store.connection, TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE local_uploads SET path=?2,sha256=?3,sealed=1 WHERE upload_id=?1",
-            params![upload, destination.to_str().unwrap(), hash],
+            params![
+                upload,
+                destination.to_str().context("non-UTF8 spool path")?,
+                hash
+            ],
         )?;
         tx.execute(
             "DELETE FROM local_spool_entries WHERE path=?1",
-            [path.to_str().unwrap()],
+            [path.to_str().context("non-UTF8 spool path")?],
         )?;
-        tx.execute("INSERT INTO local_spool_entries(path,bytes,assignment_id) VALUES (?1,?2,?3) ON CONFLICT(path) DO UPDATE SET bytes=MAX(bytes,excluded.bytes)",params![destination.to_str().unwrap(),db(size)?,self.settings.assignment_id])?;
+        tx.execute("INSERT INTO local_spool_entries(path,bytes,assignment_id) VALUES (?1,?2,?3) ON CONFLICT(path) DO UPDATE SET bytes=MAX(bytes,excluded.bytes)",params![destination.to_str().context("non-UTF8 spool path")?,db(size)?,self.settings.assignment_id])?;
         tx.commit()?;
         Ok(json!({"ok":true,"artifact_id":upload,"name":name,"sha256":hash,"size":size}))
     }
@@ -402,7 +427,7 @@ impl NativePublisher {
                 [artifact_id],
                 |r| r.get(0),
             )?;
-            artifacts.push(json!({"name":name,"artifact_id":artifact_id,"path":path.strip_prefix(&self.settings.output_dir)?.to_str().unwrap(),"size":size,"sha256":sha}));
+            artifacts.push(json!({"name":name,"artifact_id":artifact_id,"path":path.strip_prefix(&self.settings.output_dir)?.to_str().context("non-UTF8 artifact path")?,"size":size,"sha256":sha}));
         }
         let tx =
             Transaction::new_unchecked(&self.store.connection, TransactionBehavior::Immediate)?;
@@ -446,7 +471,7 @@ impl NativePublisher {
             self.settings.max_spool_bytes,
             &self.settings.assignment_id,
         )?;
-        tx.execute("INSERT INTO local_publications(assignment_id,publication_id,kind,sequence,payload_hash,path,sha256,state) VALUES (?1,?2,?3,?4,?5,?6,?7,'pending')", params![self.settings.assignment_id,publication,kind,sequence,payload_hash,path.to_str().unwrap(),sha])?;
+        tx.execute("INSERT INTO local_publications(assignment_id,publication_id,kind,sequence,payload_hash,path,sha256,state) VALUES (?1,?2,?3,?4,?5,?6,?7,'pending')", params![self.settings.assignment_id,publication,kind,sequence,payload_hash,path.to_str().context("non-UTF8 spool path")?,sha])?;
         tx.commit()?;
         let durable = (|| -> Result<()> {
             let mut file = create_new(&path)?;
@@ -512,14 +537,18 @@ impl NativePublisher {
                 tx.execute("UPDATE local_publications SET state='rejected' WHERE assignment_id=?1 AND publication_id=?2",params![self.settings.assignment_id,publication])?;
                 tx.execute(
                     "DELETE FROM local_spool_entries WHERE path=?1",
-                    [path.to_str().unwrap()],
+                    [path.to_str().context("non-UTF8 spool path")?],
                 )?;
                 tx.commit()?;
                 return self.status(publication);
             }
             Err(_) => return Ok(state),
         };
-        if hex::encode(Sha256::digest(&bytes)) != state["sha256"].as_str().unwrap() {
+        if hex::encode(Sha256::digest(&bytes))
+            != state["sha256"]
+                .as_str()
+                .context("publication state has no sha256")?
+        {
             return Ok(state);
         }
         let descriptor: Value = crate::numeric::from_slice(&bytes)?;
@@ -536,8 +565,12 @@ impl NativePublisher {
         }
         let tx =
             Transaction::new_unchecked(&self.store.connection, TransactionBehavior::Immediate)?;
-        let kind = state["kind"].as_str().unwrap();
-        let sequence = state["sequence"].as_i64().unwrap();
+        let kind = state["kind"]
+            .as_str()
+            .context("publication state has no kind")?;
+        let sequence = state["sequence"]
+            .as_i64()
+            .context("publication state has no sequence")?;
         let head:Option<(i64,String)>=tx.query_row("SELECT sequence,publication_id FROM local_publication_heads WHERE assignment_id=?1 AND kind=?2",params![self.settings.assignment_id,kind],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         if head
             .as_ref()
@@ -778,13 +811,44 @@ fn collect_files(
     output: &mut Vec<(PathBuf, u64)>,
     exempt_root_database: bool,
 ) -> Result<()> {
-    for entry in fs::read_dir(root)? {
+    collect_tree(root, output, exempt_root_database, true)
+}
+
+/// An entry's metadata, or `None` when it was removed since it was listed: a released attempt's
+/// cleanup or a temporary file can remove it while another launch walks the tree, and it then
+/// holds no bytes.
+fn entry_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
+/// `collect_files` below `root`. A subdirectory removed while it is walked is skipped;
+/// the walk's own root (`required`) must exist.
+fn collect_tree(
+    root: &Path,
+    output: &mut Vec<(PathBuf, u64)>,
+    exempt_root_database: bool,
+    required: bool,
+) -> Result<()> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if !required && error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot list {}", root.display()));
+        }
+    };
+    for entry in entries {
         let entry = entry?;
         let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)?;
+        let Some(metadata) = entry_metadata(&path)? else {
+            continue;
+        };
         ensure!(!metadata.file_type().is_symlink(), "spool symlink refused");
         if metadata.is_dir() {
-            collect_files(&path, output, false)?;
+            collect_tree(&path, output, false, false)?;
         } else if metadata.is_file()
             && !(exempt_root_database
                 && [
@@ -875,6 +939,80 @@ impl CaptureCharge {
             assignment: settings.assignment_id.clone(),
         })
     }
+    /// Set this file's charge to the bytes it kept, after reservations taken ahead in chunks.
+    pub fn settle(&self, bytes: u64) -> Result<()> {
+        self.store.connection.execute(
+            "UPDATE local_spool_entries SET bytes=?2 WHERE path=?1",
+            params![
+                self.path.to_str().context("non-UTF8 capture path")?,
+                db(bytes)?
+            ],
+        )?;
+        Ok(())
+    }
+    /// After this capture's log rotated (003 FR-016): charge the file and each rotated copy
+    /// `<path>.N` the size `sizes[N]` gives, in one transaction. The caller has removed the
+    /// oldest file and synced the directory; a rotation only lowers or moves charge.
+    pub fn settle_rotation(&self, sizes: &[u64]) -> Result<()> {
+        let base = self.path.to_str().context("non-UTF8 capture path")?;
+        let paths: Vec<String> = (0..sizes.len())
+            .map(|index| match index {
+                0 => base.to_owned(),
+                _ => format!("{base}.{index}"),
+            })
+            .collect();
+        let tx =
+            Transaction::new_unchecked(&self.store.connection, TransactionBehavior::Immediate)?;
+        let mut before = 0u64;
+        for path in &paths {
+            let bytes: Option<i64> = tx
+                .query_row(
+                    "SELECT bytes FROM local_spool_entries WHERE path=?1",
+                    [path],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            before = before
+                .checked_add(u64::try_from(bytes.unwrap_or(0))?)
+                .context("charged byte count overflow")?;
+        }
+        let after = sizes
+            .iter()
+            .try_fold(0u64, |sum, bytes| sum.checked_add(*bytes))
+            .context("charged byte count overflow")?;
+        ensure!(after <= before, "a log rotation cannot add spool charge");
+        for (path, bytes) in paths.iter().zip(sizes) {
+            tx.execute("INSERT INTO local_spool_entries(path,bytes,assignment_id) VALUES (?1,?2,?3) ON CONFLICT(path) DO UPDATE SET bytes=excluded.bytes",params![path,db(*bytes)?,self.assignment])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    /// Reserves every entry's bytes in one transaction, against the node-wide quota as
+    /// `reserve` does, so a launch's files cost one ledger commit (006 SC-001).
+    pub fn reserve_paths(&self, entries: &[(&Path, u64)]) -> Result<()> {
+        let tx =
+            Transaction::new_unchecked(&self.store.connection, TransactionBehavior::Immediate)?;
+        let total: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(bytes),0) FROM local_spool_entries",
+            [],
+            |r| r.get(0),
+        )?;
+        let wanted = entries
+            .iter()
+            .try_fold(0u64, |sum, (_, bytes)| sum.checked_add(*bytes))
+            .context("reserved byte count overflow")?;
+        ensure!(
+            (total as u64)
+                .checked_add(wanted)
+                .is_some_and(|n| n <= self.quota),
+            "ERR_CEDEGRID_SPOOL_QUOTA: output capture exceeds node-wide quota"
+        );
+        for (path, bytes) in entries {
+            tx.execute("INSERT INTO local_spool_entries(path,bytes,assignment_id) VALUES (?1,?2,?3) ON CONFLICT(path) DO UPDATE SET bytes=bytes+excluded.bytes",params![path.to_str().context("non-UTF8 capture path")?,db(*bytes)?,self.assignment])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
     pub fn reserve(&self, bytes: u64) -> Result<()> {
         let tx =
             Transaction::new_unchecked(&self.store.connection, TransactionBehavior::Immediate)?;
@@ -899,8 +1037,10 @@ impl CaptureCharge {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    fn publisher() -> (tempfile::TempDir, NativePublisher) {
-        let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    fn publisher() -> (crate::namespace::TestStateDir, NativePublisher) {
+        let temp = crate::namespace::TestStateDir(
+            tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap(),
+        );
         let root = temp.path().join("state");
         let store = StateStore::open(&root).unwrap();
         let guard = store.namespace_guard();
@@ -929,9 +1069,133 @@ mod tests {
         value["generation"] = json!(1);
         p.request(&value)
     }
+    /// A file or directory removed while the spool tree is walked holds no bytes, so the walk
+    /// skips it instead of refusing a launch; the walk's own root must still exist.
+    #[test]
+    fn the_spool_walk_skips_what_was_removed_under_it() {
+        let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let root = temp.path().join("tree");
+        fs::create_dir_all(root.join("kept")).unwrap();
+        fs::write(root.join("kept/file"), [0u8; 10]).unwrap();
+        let mut files = Vec::new();
+        assert!(collect_tree(&root.join("gone"), &mut files, false, true).is_err());
+        collect_tree(&root.join("gone"), &mut files, false, false).unwrap();
+        assert!(files.is_empty());
+        assert!(entry_metadata(&root.join("gone/file")).unwrap().is_none());
+        collect_files(&root, &mut files, false).unwrap();
+        assert_eq!(files, vec![(root.join("kept/file"), 10)]);
+    }
+    /// A launch's files are reserved together: within the quota both are recorded in one
+    /// commit, and over it neither is (006 SC-001).
+    #[test]
+    fn reserve_paths_records_every_file_or_none() {
+        let temp = crate::namespace::TestStateDir(
+            tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap(),
+        );
+        let root = temp.path().join("state");
+        let store = StateStore::open(&root).unwrap();
+        let guard = store.namespace_guard();
+        let context = root.join("attempts/a/context.json");
+        let spec = root.join("attempts/a/supervisor-spec.json");
+        fs::create_dir_all(context.parent().unwrap()).unwrap();
+        let mut baseline = Vec::new();
+        collect_files(&root, &mut baseline, true).unwrap();
+        collect_files(
+            crate::namespace::Namespace::new(&root)
+                .unwrap()
+                .control_dir(),
+            &mut baseline,
+            false,
+        )
+        .unwrap();
+        let baseline_bytes: u64 = baseline.iter().map(|(_, bytes)| *bytes).sum();
+        let recorded = |path: &Path| -> Option<i64> {
+            store
+                .connection
+                .query_row(
+                    "SELECT bytes FROM local_spool_entries WHERE path=?1",
+                    [path.to_str().unwrap()],
+                    |row| row.get(0),
+                )
+                .ok()
+        };
+        let tight = CaptureCharge::for_download(
+            &root,
+            StorageProfile::WalFull,
+            guard.clone(),
+            &context,
+            baseline_bytes + 100,
+        )
+        .unwrap();
+        let error = tight
+            .reserve_paths(&[(&context, 60), (&spec, 60)])
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("SPOOL_QUOTA"));
+        assert_eq!((recorded(&context), recorded(&spec)), (None, None));
+        let room = CaptureCharge::for_download(
+            &root,
+            StorageProfile::WalFull,
+            guard,
+            &context,
+            baseline_bytes + 200,
+        )
+        .unwrap();
+        room.reserve_paths(&[(&context, 60), (&spec, 70)]).unwrap();
+        assert_eq!((recorded(&context), recorded(&spec)), (Some(60), Some(70)));
+    }
+    /// A rotated log's charge follows its files: the current file's moves to `.1`, the oldest
+    /// file's is released, and a rotation that would add charge is refused (003 FR-016).
+    #[test]
+    fn a_log_rotation_moves_and_releases_charge_but_never_adds_it() {
+        let temp = crate::namespace::TestStateDir(
+            tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap(),
+        );
+        let root = temp.path().join("state");
+        let store = StateStore::open(&root).unwrap();
+        let log = root.join("attempts/a/stdout.log");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let charge = CaptureCharge::for_download(
+            &root,
+            StorageProfile::WalFull,
+            store.namespace_guard(),
+            &log,
+            u64::MAX,
+        )
+        .unwrap();
+        let rows = || -> Vec<Option<i64>> {
+            ["", ".1", ".2"]
+                .iter()
+                .map(|suffix| {
+                    store
+                        .connection
+                        .query_row(
+                            "SELECT bytes FROM local_spool_entries WHERE path=?1",
+                            [format!("{}{suffix}", log.display())],
+                            |row| row.get(0),
+                        )
+                        .ok()
+                })
+                .collect()
+        };
+        charge.reserve(100).unwrap();
+        charge.settle_rotation(&[0, 100]).unwrap();
+        assert_eq!(rows(), [Some(0), Some(100), None]);
+        charge.reserve(100).unwrap();
+        charge.settle_rotation(&[0, 100, 100]).unwrap();
+        assert_eq!(rows(), [Some(0), Some(100), Some(100)]);
+        // The third rotation removes the oldest file: its 100 bytes are released.
+        charge.reserve(100).unwrap();
+        charge.settle_rotation(&[0, 100, 100]).unwrap();
+        assert_eq!(rows(), [Some(0), Some(100), Some(100)]);
+        let error = charge.settle_rotation(&[0, 150, 100]).unwrap_err();
+        assert!(format!("{error:#}").contains("cannot add"), "{error:#}");
+        assert_eq!(rows(), [Some(0), Some(100), Some(100)]);
+    }
     #[test]
     fn first_input_reservation_counts_retained_quarantine_without_a_publisher() {
-        let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let temp = crate::namespace::TestStateDir(
+            tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap(),
+        );
         let root = temp.path().join("state");
         let store = StateStore::open(&root).unwrap();
         let guard = store.namespace_guard();
@@ -988,7 +1252,9 @@ mod tests {
     }
     #[test]
     fn only_exact_database_names_at_state_roots_are_exempt_from_spool_accounting() {
-        let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let temp = crate::namespace::TestStateDir(
+            tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap(),
+        );
         let root = temp.path().join("state");
         let store = StateStore::open(&root).unwrap();
         let quarantine = temp.path().join(".state.quarantine-old");
@@ -1246,7 +1512,9 @@ mod tests {
     #[cfg(unix)]
     fn bounded_open_rejects_fifo_and_intermediate_symlink_without_blocking() {
         use std::os::unix::{ffi::OsStrExt, fs::symlink};
-        let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let temp = crate::namespace::TestStateDir(
+            tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap(),
+        );
         let root = temp.path();
         fs::create_dir(root.join("real")).unwrap();
         fs::write(root.join("real/data"), b"abcdef").unwrap();

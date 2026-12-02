@@ -37,8 +37,13 @@ impl Default for KernelConfig {
 
 impl KernelConfig {
     pub fn validate(&self) -> Result<(), String> {
-        if self.monitor_interval_ms == 0 || self.freshness_intervals == 0 {
-            return Err("kernel monitoring and freshness intervals must be positive".into());
+        if !(1..=10_000).contains(&self.monitor_interval_ms)
+            || !(1..=20).contains(&self.freshness_intervals)
+        {
+            return Err(
+                "kernel.monitor_interval_ms must be between 1 and 10000 and freshness_intervals between 1 and 20"
+                    .into(),
+            );
         }
         if self
             .monitor_interval_ms
@@ -68,6 +73,9 @@ pub struct KernelSnapshot {
     pub cpu: CpuTopology,
     pub hierarchy: Option<CgroupHierarchy>,
     pub psi: Vec<PressureReading>,
+    /// CPU pressure outside own work, own and system-wide (FR-072).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_pressure: Option<CpuPressure>,
     pub limitations: Vec<String>,
 }
 
@@ -79,10 +87,23 @@ pub struct CpuTopology {
     pub cores: Vec<CpuCore>,
     /// Count of effective logical CPUs, independent of a cgroup bandwidth quota.
     pub effective_cpu_capacity_millicores: Option<u64>,
-    /// Busy time on exactly effective_cpu_ids; never whole-host usage.
+    /// Busy time on exactly effective_cpu_ids; never whole-host usage. This is
+    /// the upper bound: the rounding allowance counts as busy, iowait as idle.
     pub busy_millicores: Option<u64>,
+    /// Lower bound of the same busy time, without the rounding allowance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_lower_millicores: Option<u64>,
     pub busy_status: CpuUsageStatus,
     pub busy_interval_ms: Option<u64>,
+    /// Busy time over the last 8 intervals with one tick of rounding for the whole window:
+    /// upper and lower bounds and the window's length (FR-073). Each CPU's run time from
+    /// `/proc/schedstat`, where it applies, tightens the upper bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_window_millicores: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_window_lower_millicores: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_window_ms: Option<u64>,
     /// A visible ceiling, NOT free capacity or guaranteed CPU time. Hidden
     /// ancestors may restrict it further; scoped usage must be budgeted separately.
     pub visible_cpu_ceiling_millicores: Option<u64>,
@@ -172,15 +193,46 @@ pub fn parse_cpu_stat(input: &str) -> Result<BTreeMap<u32, CpuTicks>, String> {
 pub struct CpuUsage {
     pub status: CpuUsageStatus,
     pub busy_millicores: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_lower_millicores: Option<u64>,
     pub interval_ms: Option<u64>,
+    /// Busy time over the last `window_intervals` intervals, with one tick of rounding for the
+    /// whole window (FR-073).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_window_millicores: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_window_lower_millicores: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_intervals: Option<u64>,
     pub detail: String,
 }
+
+/// A cgroup's cumulative CPU time in nanoseconds, from `usage_usec` in its `cpu.stat`.
+pub(crate) fn parse_usage_usec(stat: &str) -> Option<u64> {
+    stat.lines()
+        .find_map(|line| line.strip_prefix("usage_usec "))?
+        .trim()
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1_000)
+}
+
+/// Intervals in the busy-time window the steady-state budget uses (FR-073).
+pub const CPU_WINDOW_INTERVALS: usize = 8;
+
+/// Each CPU's run time in nanoseconds.
+type RunTime = BTreeMap<u32, u64>;
 
 #[derive(Default)]
 pub struct CpuUsageTracker {
     previous: Option<(u64, BTreeMap<u32, CpuTicks>)>,
     max_interval_ticks: Option<u64>,
     clock_tick_hz: Option<u64>,
+    /// Consecutive valid samples, oldest first, at most one more than the window's intervals.
+    history: std::collections::VecDeque<(u64, BTreeMap<u32, CpuTicks>, Option<RunTime>)>,
+    window_max_ticks: Option<u64>,
 }
 
 /// Read boundaries and a conservative divisor for managed CPU attribution.
@@ -200,7 +252,99 @@ impl CpuAccountingWindow {
     }
 }
 
+/// Each CPU's run time in nanoseconds from `/proc/schedstat`, in the formats whose per-CPU line
+/// is known; anything else leaves the ticks as the only measure.
+pub(crate) fn parse_run_time(input: &str) -> Option<RunTime> {
+    let mut lines = input.lines();
+    let version = lines.next()?.strip_prefix("version ")?.trim();
+    if !matches!(version, "15" | "16" | "17") {
+        return None;
+    }
+    let mut result = BTreeMap::new();
+    for line in lines {
+        let mut columns = line.split_whitespace();
+        let Some(id) = columns.next().and_then(|name| name.strip_prefix("cpu")) else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        let run_ns = columns.nth(6)?.parse::<u64>().ok()?;
+        result.insert(id.parse::<u32>().ok()?, run_ns);
+    }
+    (!result.is_empty()).then_some(result)
+}
+
+/// Busy upper and lower bounds and the largest selected tick total between two samples of the
+/// same CPUs over `interval_ms`, or the status that makes them unknown.
+fn busy_bounds(
+    previous: &BTreeMap<u32, CpuTicks>,
+    current: &BTreeMap<u32, CpuTicks>,
+    interval_ms: u64,
+    clock_tick_hz: Option<u64>,
+    run_time: Option<(&RunTime, &RunTime)>,
+    read_ms: u64,
+) -> Result<(u64, u64, u64), CpuUsageStatus> {
+    let mut busy = 0u64;
+    let mut busy_lower = 0u64;
+    let mut max_interval_ticks = 0u64;
+    for (id, current) in current {
+        let old = &previous[id];
+        let (total, idle) = current
+            .total
+            .checked_sub(old.total)
+            .zip(current.idle.checked_sub(old.idle))
+            .filter(|(total, idle)| total >= idle)
+            .ok_or(CpuUsageStatus::CounterReset)?;
+        if total == 0 {
+            return Err(CpuUsageStatus::NoInterval);
+        }
+        let tick_busy = ((u128::from(total - idle) * 1000).div_ceil(u128::from(total))) as u64;
+        let mut conservative_busy = tick_busy;
+        // Lower bound: busy ticks without iowait, less one tick of
+        // endpoint rounding, over the longer of ticks and elapsed time.
+        let mut lower_denominator = u128::from(total) * 1000;
+        if let Some(hz) = clock_tick_hz {
+            // One counter tick bounds endpoint rounding. Iowait is idle here too: the CPU
+            // was free for another task, and own CPU time never includes it.
+            let idle_lower = u128::from(idle.saturating_sub(1)) * 1000;
+            let elapsed_ticks = u128::from(interval_ms) * u128::from(hz);
+            // A CPU's counter is read after the read's start, so it can run past the interval
+            // between the starts by this read's length.
+            if idle_lower > u128::from(interval_ms.saturating_add(read_ms)) * u128::from(hz) {
+                return Err(CpuUsageStatus::Unknown);
+            }
+            let non_idle =
+                (elapsed_ticks.saturating_sub(idle_lower) * 1000).div_ceil(elapsed_ticks) as u64;
+            conservative_busy = conservative_busy.max(non_idle);
+            lower_denominator = lower_denominator.max(elapsed_ticks);
+            // Run time counts a slice when it leaves the CPU, in nanoseconds, so the ticks and
+            // one more cover a slice still on it. Zero, or more than the elapsed time, says it
+            // does not apply, and the idle complement stands (FR-073).
+            let elapsed_ns = u128::from(interval_ms) * 1_000_000;
+            if let Some(ran_ns) = run_time
+                .and_then(|(first, last)| last.get(id)?.checked_sub(*first.get(id)?))
+                .filter(|ran_ns| *ran_ns > 0 && u128::from(*ran_ns) <= elapsed_ns)
+            {
+                let ran = (u128::from(ran_ns) * 1000).div_ceil(elapsed_ns) as u64;
+                let tick = 1_000_000u128.div_ceil(elapsed_ticks) as u64;
+                conservative_busy = conservative_busy.min(tick_busy.max(ran).saturating_add(tick));
+            }
+        }
+        let lower =
+            (u128::from((total - idle).saturating_sub(1)) * 1_000_000 / lower_denominator) as u64;
+        busy += conservative_busy;
+        busy_lower += lower.min(conservative_busy);
+        max_interval_ticks = max_interval_ticks.max(total);
+    }
+    Ok((busy, busy_lower, max_interval_ticks))
+}
+
 impl CpuUsageTracker {
+    /// How many consecutive samples the window currently holds.
+    fn history_len(&self) -> usize {
+        self.history.len()
+    }
     /// Supply the actual USER_HZ timebase, not kernel CONFIG_HZ. The monotonic
     /// idle complement conservatively covers busy ticks omitted by tick sampling.
     pub fn with_clock_tick_hz(hz: std::num::NonZeroU64) -> Self {
@@ -217,11 +361,38 @@ impl CpuUsageTracker {
         monotonic_ms: u64,
         freshness_ms: u64,
     ) -> CpuUsage {
+        self.observe_with_run_time(
+            input,
+            None,
+            0,
+            effective_cpu_ids,
+            monotonic_ms,
+            freshness_ms,
+        )
+    }
+
+    /// As `observe`, with each CPU's run time in nanoseconds where it is readable, and how long
+    /// this read of the counters may have taken.
+    pub fn observe_with_run_time(
+        &mut self,
+        input: Result<&str, io::Error>,
+        run_time: Option<RunTime>,
+        read_ms: u64,
+        effective_cpu_ids: Option<&[u32]>,
+        monotonic_ms: u64,
+        freshness_ms: u64,
+    ) -> CpuUsage {
         self.max_interval_ticks = None;
+        self.window_max_ticks = None;
         let mut result = CpuUsage {
             status: CpuUsageStatus::Unknown,
             busy_millicores: None,
+            busy_lower_millicores: None,
             interval_ms: None,
+            busy_window_millicores: None,
+            busy_window_lower_millicores: None,
+            window_ms: None,
+            window_intervals: None,
             detail: "CPU usage unavailable; no free-capacity inference.".into(),
         };
         let selected = input
@@ -244,6 +415,7 @@ impl CpuUsageTracker {
             Ok(selected) => selected,
             Err(error) => {
                 self.previous = None;
+                self.history.clear();
                 result.detail = error;
                 return result;
             }
@@ -264,72 +436,63 @@ impl CpuUsageTracker {
                     result.detail = "CPU interval exceeded freshness limit; baseline reset.".into();
                 }
                 Some(interval) => {
-                    let mut busy = 0u64;
-                    let mut max_interval_ticks = 0u64;
-                    let mut valid = true;
-                    for (id, current) in &selected {
-                        let old = &previous[id];
-                        let Some((total, idle)) = current
-                            .total
-                            .checked_sub(old.total)
-                            .zip(current.idle.checked_sub(old.idle))
-                            .filter(|(total, idle)| total >= idle)
-                        else {
-                            result.status = CpuUsageStatus::CounterReset;
-                            valid = false;
-                            break;
-                        };
-                        if total == 0 {
-                            result.status = CpuUsageStatus::NoInterval;
-                            valid = false;
-                            break;
+                    match busy_bounds(
+                        previous,
+                        &selected,
+                        interval,
+                        self.clock_tick_hz,
+                        None,
+                        read_ms,
+                    ) {
+                        Ok((busy, busy_lower, max_interval_ticks)) => {
+                            result.status = CpuUsageStatus::Available;
+                            result.busy_millicores = Some(busy);
+                            result.busy_lower_millicores = Some(busy_lower);
+                            self.max_interval_ticks = Some(max_interval_ticks);
+                            result.detail = if self.clock_tick_hz.is_some() {
+                                "Per-effective-CPU conservative busy estimate: maximum of busy-tick ratio and monotonic non-idle fraction with one USER_HZ tick of idle rounding allowance. Missing busy ticks never manufacture spare capacity; iowait is idle in both bounds. Guest is not double counted. This is advisory observation, not a hard CPU limit."
+                            } else {
+                                "Per-effective-CPU tick ratio only; monotonic idle timebase unavailable. Guest is not double counted. Usage and hardware capacity share one CPU set; bandwidth quota is separate."
+                            }.into();
                         }
-                        let tick_busy =
-                            ((u128::from(total - idle) * 1000).div_ceil(u128::from(total))) as u64;
-                        let mut conservative_busy = tick_busy;
-                        if let Some(hz) = self.clock_tick_hz {
-                            let Some(idle_only) = current.idle_only.checked_sub(old.idle_only)
-                            else {
-                                result.status = CpuUsageStatus::CounterReset;
-                                valid = false;
-                                break;
-                            };
-                            // One counter tick bounds endpoint rounding. Treat
-                            // iowait as occupied in this upper estimate; it is
-                            // not reliable evidence of schedulable spare CPU.
-                            let idle_lower = u128::from(idle_only.saturating_sub(1)) * 1000;
-                            let elapsed_ticks = u128::from(interval) * u128::from(hz);
-                            if idle_lower > elapsed_ticks {
-                                result.status = CpuUsageStatus::Unknown;
-                                valid = false;
-                                break;
-                            }
-                            let non_idle = ((elapsed_ticks - idle_lower) * 1000)
-                                .div_ceil(elapsed_ticks)
-                                as u64;
-                            conservative_busy = conservative_busy.max(non_idle);
+                        Err(status) => {
+                            result.status = status;
+                            result.detail =
+                                "Counter reset, missing ticks or idle time inconsistent with elapsed time; busy usage is unknown.".into();
                         }
-                        busy += conservative_busy;
-                        max_interval_ticks = max_interval_ticks.max(total);
-                    }
-                    if valid {
-                        result.status = CpuUsageStatus::Available;
-                        result.busy_millicores = Some(busy);
-                        self.max_interval_ticks = Some(max_interval_ticks);
-                        result.detail = if self.clock_tick_hz.is_some() {
-                            "Per-effective-CPU conservative busy estimate: maximum of busy-tick ratio and monotonic non-idle fraction with one USER_HZ tick of idle rounding allowance. Missing busy ticks never manufacture spare capacity; iowait is occupied in the non-idle bound. Guest is not double counted. This is advisory observation, not a hard CPU limit."
-                        } else {
-                            "Per-effective-CPU tick ratio only; monotonic idle timebase unavailable. Guest is not double counted. Usage and hardware capacity share one CPU set; bandwidth quota is separate."
-                        }.into();
-                    } else {
-                        result.detail =
-                            "Counter reset, missing ticks or idle time inconsistent with elapsed time; busy usage is unknown.".into();
                     }
                 }
             }
         } else {
             result.status = CpuUsageStatus::Baseline;
             result.detail = "Initial or changed CPU set requires a baseline.".into();
+        }
+        // The window holds only consecutive valid intervals; anything else starts it again.
+        if result.status != CpuUsageStatus::Available {
+            self.history.clear();
+        }
+        self.history
+            .push_back((monotonic_ms, selected.clone(), run_time.clone()));
+        while self.history.len() > CPU_WINDOW_INTERVALS + 1 {
+            self.history.pop_front();
+        }
+        if self.history.len() == CPU_WINDOW_INTERVALS + 1
+            && let Some((first_time, first, first_run)) = self.history.front()
+            && let Some(window) = monotonic_ms.checked_sub(*first_time)
+            && let Ok((busy, busy_lower, max_ticks)) = busy_bounds(
+                first,
+                &selected,
+                window,
+                self.clock_tick_hz,
+                first_run.as_ref().zip(run_time.as_ref()),
+                read_ms,
+            )
+        {
+            self.window_max_ticks = Some(max_ticks);
+            result.busy_window_millicores = Some(busy);
+            result.busy_window_lower_millicores = Some(busy_lower);
+            result.window_ms = Some(window);
+            result.window_intervals = Some(CPU_WINDOW_INTERVALS as u64);
         }
         self.previous = Some((monotonic_ms, selected));
         result
@@ -384,6 +547,34 @@ impl CpuMax {
                 as u64
         })
     }
+}
+
+/// The cores a cgroup's processes may use, as the worker's granted-core event gives them at the
+/// Full level (003 contracts/worker-events.md): the CPUs in the leaf's `cpuset.cpus.effective`,
+/// else `own`, and how many whole cores the smallest `cpu.max` of the leaf and its ancestors
+/// allows, rounded down and never below one. Read-only; None when no CPU list can be read.
+pub fn cgroup_cpu_grant(leaf: &std::path::Path, own: Option<Vec<u32>>) -> Option<(u32, Vec<u32>)> {
+    let cpus = std::fs::read_to_string(leaf.join("cpuset.cpus.effective"))
+        .ok()
+        .and_then(|text| parse_cpu_list(&text).ok())
+        .filter(|cpus| !cpus.is_empty())
+        .or(own)
+        .filter(|cpus| !cpus.is_empty())?;
+    let mut count = u64::try_from(cpus.len()).ok()?;
+    // Up through the cgroup v2 tree: each level has `cgroup.controllers`; the root has no
+    // `cpu.max`.
+    let mut dir = Some(leaf);
+    while let Some(level) = dir.filter(|level| level.join("cgroup.controllers").exists()) {
+        if let Some(cores) = std::fs::read_to_string(level.join("cpu.max"))
+            .ok()
+            .and_then(|text| parse_cpu_max(&text).ok())
+            .and_then(|max| Some(max.quota_us? / max.period_us))
+        {
+            count = count.min(cores);
+        }
+        dir = level.parent();
+    }
+    Some((u32::try_from(count.max(1)).ok()?, cpus))
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -454,6 +645,216 @@ pub struct PressureReading {
     pub some_stall_delta_us: Option<u64>,
     pub full_stall_delta_us: Option<u64>,
     pub detail: String,
+}
+
+/// What CPU pressure shows about external waiting (FR-072).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CpuPressureStatus {
+    /// Cgroups outside own work were read.
+    Available,
+    /// Only system-wide pressure, which cannot tell own from external waiting.
+    SystemOnly,
+    /// Missing, unreadable or malformed.
+    Unknown,
+}
+
+/// Read-only CPU pressure. Only `external_some_avg10` is saturation evidence; own
+/// and system-wide pressure are shown.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CpuPressure {
+    pub status: CpuPressureStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_some_avg10: Option<f64>,
+    #[serde(default)]
+    pub external_cgroups: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_some_avg10: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_some_avg10: Option<f64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+fn cpu_some_avg10(path: &Path) -> Result<f64, (io::ErrorKind, String)> {
+    let text =
+        read_text(path).map_err(|error| (error.kind(), format!("{}: {error}", path.display())))?;
+    parse_psi(&text)
+        .map(|counters| counters.some.avg10)
+        .map_err(|error| {
+            (
+                io::ErrorKind::InvalidData,
+                format!("{}: {error}", path.display()),
+            )
+        })
+}
+
+/// The CPU pressure of every sibling of each cgroup on the path from the cgroup v2
+/// root down to own work's user slice (`user-<uid>.slice`), or down to the agent's
+/// own cgroup outside any user slice; the highest `some` avg10 among them is the
+/// external pressure. `own` names where own work runs when it is not the agent's
+/// cgroup, such as a delegated subtree. Reads only.
+pub fn cpu_pressure(roots: &ProbeRoots, own: Option<&Path>) -> CpuPressure {
+    let system = cpu_some_avg10(&roots.proc.join("pressure/cpu"));
+    let mut result = CpuPressure {
+        status: CpuPressureStatus::Unknown,
+        external_some_avg10: None,
+        external_cgroups: 0,
+        own_some_avg10: None,
+        system_some_avg10: system.as_ref().ok().copied(),
+        detail: String::new(),
+    };
+    let without_cgroups = |mut result: CpuPressure, why: String| {
+        match &system {
+            Ok(_) => {
+                result.status = CpuPressureStatus::SystemOnly;
+                result.detail =
+                    format!("{why}; system-wide pressure cannot tell own from external waiting");
+            }
+            Err((_, error)) => result.detail = format!("{why}; {error}"),
+        }
+        result
+    };
+    let located = (|| -> Result<(PathBuf, PathBuf), String> {
+        let mounts = parse_cgroup_mounts(
+            &read_text(&roots.proc.join("self/mountinfo"))
+                .map_err(|error| format!("mountinfo unavailable: {error}"))?,
+        )?;
+        let membership = parse_self_cgroup(
+            &read_text(&roots.proc.join("self/cgroup"))
+                .map_err(|error| format!("cgroup membership unavailable: {error}"))?,
+        )?
+        .ok_or("no cgroup v2 membership")?;
+        mounts
+            .iter()
+            .filter_map(|mount| {
+                membership
+                    .strip_prefix(&mount.root)
+                    .ok()
+                    .map(|relative| (mount, mount.mount_point.join(relative)))
+            })
+            .max_by_key(|(mount, _)| mount.root.components().count())
+            .map(|(mount, path)| (mount.mount_point.clone(), path))
+            .ok_or_else(|| "no cgroup v2 mount holds own membership".to_string())
+    })();
+    let (mount, membership) = match located {
+        Ok(located) => located,
+        Err(why) => return without_cgroups(result, why),
+    };
+    let own = own.unwrap_or(&membership).to_owned();
+    result.own_some_avg10 = cpu_some_avg10(&own.join("cpu.pressure")).ok();
+    let user_slice = |path: &Path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("user-")?.strip_suffix(".slice"))
+            .is_some_and(|uid| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let boundary = membership
+        .ancestors()
+        .take_while(|path| path.starts_with(&mount))
+        .find(|path| user_slice(path))
+        .unwrap_or(&membership)
+        .to_owned();
+    let mut readings = Vec::new();
+    let mut errors = Vec::new();
+    let mut on_path = boundary.as_path();
+    while let Some(parent) = on_path.parent().filter(|_| on_path != mount) {
+        let children = match fs::read_dir(parent) {
+            Ok(children) => children,
+            Err(error) => {
+                errors.push(format!("{}: {error}", parent.display()));
+                break;
+            }
+        };
+        for child in children.flatten() {
+            let path = child.path();
+            // Own work's path and anything inside or around own work is not external.
+            if path == on_path
+                || own.starts_with(&path)
+                || path.starts_with(&own)
+                || !child.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                continue;
+            }
+            match cpu_some_avg10(&path.join("cpu.pressure")) {
+                Ok(avg10) => readings.push(avg10),
+                Err((io::ErrorKind::NotFound, _)) => {}
+                Err((_, error)) => errors.push(error),
+            }
+        }
+        on_path = parent;
+    }
+    if !readings.is_empty() {
+        result.status = CpuPressureStatus::Available;
+        result.external_cgroups = u32::try_from(readings.len()).unwrap_or(u32::MAX);
+        result.external_some_avg10 = readings.into_iter().reduce(f64::max);
+        result.detail = errors.join("; ");
+        return result;
+    }
+    if errors.is_empty() {
+        return without_cgroups(
+            result,
+            "no cgroup outside own work exposes cpu.pressure".into(),
+        );
+    }
+    result.detail = errors.join("; ");
+    result
+}
+
+/// Reads a `/proc` text file that carries bytes a process chooses, such as its name in `stat`,
+/// `status` and `comm`. A process can set a name that is not UTF-8; those bytes are replaced,
+/// so the name never makes the file unreadable. Read-only.
+pub fn read_text_lossy(path: impl AsRef<Path>) -> io::Result<String> {
+    Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
+}
+
+/// One `key value` count from a flat-keyed file such as `/proc/vmstat` or a cgroup's
+/// `memory.events`; a missing or malformed count is unknown.
+/// The CPU a process last ran on, from field 39 of its `/proc/<pid>/stat`; `None` when the
+/// process is gone or the line does not parse. Read-only.
+pub fn last_cpu(pid: u32) -> Option<u32> {
+    last_cpu_of(&read_text_lossy(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// Field 39 of a `/proc/<pid>/stat` line: the 37th after the command's closing parenthesis.
+pub fn last_cpu_of(stat: &str) -> Option<u32> {
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(36)?
+        .parse()
+        .ok()
+}
+
+/// A process's start time in clock ticks since boot, from field 22 of its `/proc/<pid>/stat`;
+/// `None` when it is gone or the line does not parse. Read-only.
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    start_time_of(&read_text_lossy(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// Whether a process is runnable now (state `R`), with its start time, so the caller can tell
+/// it is still the same process; `None` when it is gone or the line does not parse. Read-only.
+pub fn process_runnable(pid: u32) -> Option<(bool, u64)> {
+    let stat = read_text_lossy(format!("/proc/{pid}/stat")).ok()?;
+    let state = stat.rsplit_once(')')?.1.split_whitespace().next()?;
+    Some((state == "R", start_time_of(&stat)?))
+}
+
+/// Field 22 of a `/proc/<pid>/stat` line: the 20th after the command's closing parenthesis.
+pub fn start_time_of(stat: &str) -> Option<u64> {
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+pub fn event_count(text: &str, key: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let (name, value) = line.split_once(' ')?;
+        (name == key).then(|| value.trim().parse().ok())?
+    })
 }
 
 /// Bounded parser for Linux CPU-list syntax, including sparse SMT identities.
@@ -777,12 +1178,44 @@ pub struct KernelCollector {
     cpu_usage: CpuUsageTracker,
     cpu_read_started: Option<Instant>,
     cpu_window: Option<CpuAccountingWindow>,
+    /// Read starts of the samples the tracker's window holds, oldest first.
+    cpu_read_history: std::collections::VecDeque<Instant>,
+    /// The delegated root's CPU time read beside each of those samples (FR-073).
+    delegated_history: std::collections::VecDeque<Option<u64>>,
+    cpu_window_span: Option<(CpuAccountingWindow, u64)>,
     fixture: bool,
+    /// The monotonic clock; tests replace it.
+    clock: fn() -> Instant,
 }
 
 impl KernelCollector {
     pub(crate) fn cpu_accounting_window(&self) -> Option<CpuAccountingWindow> {
         self.cpu_window
+    }
+
+    /// Read boundaries of the busy-time window and how many intervals it spans (FR-073).
+    pub(crate) fn cpu_window_accounting(&self) -> Option<(CpuAccountingWindow, u64)> {
+        self.cpu_window_span
+    }
+
+    /// The delegated root's CPU time, in nanoseconds, over the last interval and over the
+    /// busy-time window, each read beside the host's CPU counters (FR-073).
+    pub(crate) fn delegated_cpu_usage(&self) -> (Option<u64>, Option<u64>) {
+        let latest = self.delegated_history.back().copied().flatten();
+        let previous = self
+            .delegated_history
+            .len()
+            .checked_sub(2)
+            .and_then(|index| self.delegated_history[index]);
+        let first = self.delegated_history.front().copied().flatten();
+        (
+            latest
+                .zip(previous)
+                .and_then(|(now, then)| now.checked_sub(then)),
+            self.cpu_window_span
+                .and(latest.zip(first))
+                .and_then(|(now, then)| now.checked_sub(then)),
+        )
     }
 
     pub fn new(config: KernelConfig) -> Self {
@@ -795,7 +1228,11 @@ impl KernelCollector {
             cpu_usage: runtime_cpu_tracker(),
             cpu_read_started: None,
             cpu_window: None,
+            cpu_read_history: std::collections::VecDeque::new(),
+            delegated_history: std::collections::VecDeque::new(),
+            cpu_window_span: None,
             fixture: false,
+            clock: Instant::now,
         }
     }
 
@@ -811,7 +1248,12 @@ impl KernelCollector {
 
     pub fn sample(&mut self) -> KernelSnapshot {
         self.cpu_window = None;
-        let now = millis(self.started.elapsed().as_millis());
+        self.cpu_window_span = None;
+        let now = millis(
+            (self.clock)()
+                .saturating_duration_since(self.started)
+                .as_millis(),
+        );
         let wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|value| millis(value.as_millis()))
@@ -834,6 +1276,7 @@ impl KernelCollector {
             cpu: CpuTopology::default(),
             hierarchy: None,
             psi: Vec::new(),
+            cpu_pressure: None,
             limitations: Vec::new(),
         };
         if let Err(error) = self.config.validate() {
@@ -922,20 +1365,73 @@ impl KernelCollector {
             )),
         }
         result.cpu = inspect_cpu(&self.roots, result.hierarchy.as_ref());
-        let cpu_read_started = Instant::now();
+        let cpu_read_started = (self.clock)();
         let cpu_stat = read_text(&self.roots.proc.join("stat"));
-        let cpu_read_ended = Instant::now();
-        let usage = self.cpu_usage.observe(
+        let cpu_read_ended = (self.clock)();
+        let run_time = read_text(&self.roots.proc.join("schedstat"))
+            .ok()
+            .as_deref()
+            .and_then(parse_run_time);
+        // Next to the host counters, the delegated root's CPU time, for own CPU in Full.
+        let delegated = self
+            .config
+            .delegated_root
+            .as_ref()
+            .and_then(|root| read_text(&root.join("cpu.stat")).ok())
+            .as_deref()
+            .and_then(parse_usage_usec);
+        // The interval between the counter reads themselves: the inspection before the read
+        // takes a varying time, and an idle CPU's ticks over a longer gap than the samples'
+        // starts show would read as idle beyond elapsed time.
+        let read_at = millis(
+            cpu_read_started
+                .saturating_duration_since(self.started)
+                .as_millis(),
+        );
+        let usage = self.cpu_usage.observe_with_run_time(
             cpu_stat
                 .as_deref()
                 .map_err(|error| io::Error::new(error.kind(), error.to_string())),
+            run_time,
+            // The read's length, rounded up, and a millisecond for rounding the interval.
+            millis(
+                cpu_read_ended
+                    .saturating_duration_since(cpu_read_started)
+                    .as_millis(),
+            )
+            .saturating_add(2),
             result.cpu.effective_cpu_ids.as_deref(),
-            now,
+            read_at,
             ttl,
         );
         result.cpu.busy_millicores = usage.busy_millicores;
+        result.cpu.busy_lower_millicores = usage.busy_lower_millicores;
         result.cpu.busy_status = usage.status;
         result.cpu.busy_interval_ms = usage.interval_ms;
+        result.cpu.busy_window_millicores = usage.busy_window_millicores;
+        result.cpu.busy_window_lower_millicores = usage.busy_window_lower_millicores;
+        result.cpu.busy_window_ms = usage.window_ms;
+        self.cpu_read_history.push_back(cpu_read_started);
+        self.delegated_history.push_back(delegated);
+        while self.cpu_read_history.len() > self.cpu_usage.history_len() {
+            self.cpu_read_history.pop_front();
+            self.delegated_history.pop_front();
+        }
+        if let (Some(intervals), Some(started), Some(ticks)) = (
+            usage.window_intervals,
+            self.cpu_read_history.front(),
+            self.cpu_usage.window_max_ticks,
+        ) && let Some(counter_interval) = cpu_tick_duration(ticks)
+        {
+            self.cpu_window_span = Some((
+                CpuAccountingWindow {
+                    started: *started,
+                    ended: cpu_read_ended,
+                    counter_interval,
+                },
+                intervals,
+            ));
+        }
         if let Some(started) = self.cpu_read_started
             && let Some(ticks) = self.cpu_usage.max_interval_ticks
             && let Some(counter_interval) = cpu_tick_duration(ticks)
@@ -1018,6 +1514,10 @@ impl KernelCollector {
                     result.psi.push(reading);
                 }
             }
+            result.cpu_pressure = Some(cpu_pressure(
+                &self.roots,
+                self.config.delegated_root.as_deref(),
+            ));
         } else {
             result.controls.push(evidence(
                 "psi",
@@ -1314,17 +1814,23 @@ fn inspect_cpu(roots: &ProbeRoots, hierarchy: Option<&CgroupHierarchy>) -> CpuTo
     let effective_cgroup_cpu_ids = hierarchy
         .and_then(|hierarchy| hierarchy.ancestors.first())
         .and_then(|level| level.cpuset_effective.clone());
-    let effective_cpu_ids =
-        allowed_cpu_ids
-            .as_ref()
-            .map(|allowed| match &effective_cgroup_cpu_ids {
-                Some(effective) => allowed
-                    .iter()
-                    .filter(|cpu| effective.contains(cpu))
-                    .copied()
-                    .collect(),
-                None => allowed.clone(),
-            });
+    // A CPU allowed but offline has no /proc/stat counter; without the online list every
+    // allowed CPU stays.
+    let online = read_text(&roots.sys.join("devices/system/cpu/online"))
+        .ok()
+        .and_then(|value| parse_cpu_list(&value).ok());
+    let effective_cpu_ids = allowed_cpu_ids.as_ref().map(|allowed| {
+        allowed
+            .iter()
+            .filter(|cpu| {
+                effective_cgroup_cpu_ids
+                    .as_ref()
+                    .is_none_or(|effective| effective.contains(cpu))
+                    && online.as_ref().is_none_or(|online| online.contains(cpu))
+            })
+            .copied()
+            .collect::<Vec<u32>>()
+    });
     let effective_cpu_capacity_millicores = effective_cpu_ids
         .as_ref()
         .map(|values: &Vec<u32>| (values.len() as u64).saturating_mul(1000));
@@ -1361,13 +1867,315 @@ fn inspect_cpu(roots: &ProbeRoots, hierarchy: Option<&CgroupHierarchy>) -> CpuTo
                 .collect()
         })
         .unwrap_or_default();
-    CpuTopology { allowed_cpu_ids, effective_cgroup_cpu_ids, effective_cpu_ids, cores, effective_cpu_capacity_millicores, busy_millicores: None, busy_status: CpuUsageStatus::Unknown, busy_interval_ms: None, visible_cpu_ceiling_millicores: ceiling,
+    CpuTopology { allowed_cpu_ids, effective_cgroup_cpu_ids, effective_cpu_ids, cores, effective_cpu_capacity_millicores, busy_millicores: None, busy_lower_millicores: None, busy_status: CpuUsageStatus::Unknown, busy_interval_ms: None, busy_window_millicores: None, busy_window_lower_millicores: None, busy_window_ms: None, visible_cpu_ceiling_millicores: ceiling,
         detail: "Observer task affinity intersected with the observed cgroup effective set; minimum visible ancestor cpu.max. This is a ceiling only: no guaranteed share or headroom. Namespace-hidden ancestors and future workload affinity may differ. Never subtract whole-host CPU usage from this restricted budget.".into() }
+}
+
+#[cfg(test)]
+mod cpu_grant_tests {
+    use super::*;
+
+    /// The smallest whole-core `cpu.max` on the way up limits the count, a quota under one core
+    /// still grants one, and the leaf's effective cpuset names the CPUs.
+    #[test]
+    fn the_tightest_cpu_max_up_the_tree_sets_the_count() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("user.slice");
+        let leaf = parent.join("jobs/run");
+        std::fs::create_dir_all(&leaf).unwrap();
+        for dir in [
+            root.path(),
+            parent.as_path(),
+            leaf.parent().unwrap(),
+            leaf.as_path(),
+        ] {
+            std::fs::write(dir.join("cgroup.controllers"), "cpu cpuset memory\n").unwrap();
+        }
+        std::fs::write(leaf.join("cpuset.cpus.effective"), "0-7\n").unwrap();
+        std::fs::write(leaf.join("cpu.max"), "max 100000\n").unwrap();
+        assert_eq!(cgroup_cpu_grant(&leaf, None), Some((8, (0..8).collect())));
+        std::fs::write(parent.join("cpu.max"), "350000 100000\n").unwrap();
+        assert_eq!(cgroup_cpu_grant(&leaf, None).map(|grant| grant.0), Some(3));
+        std::fs::write(leaf.join("cpu.max"), "50000 100000\n").unwrap();
+        assert_eq!(cgroup_cpu_grant(&leaf, None).map(|grant| grant.0), Some(1));
+        // Without a cpuset, the caller's own CPUs count; with neither, nothing is known.
+        std::fs::remove_file(leaf.join("cpuset.cpus.effective")).unwrap();
+        std::fs::write(leaf.join("cpu.max"), "max 100000\n").unwrap();
+        assert_eq!(
+            cgroup_cpu_grant(&leaf, Some(vec![2, 3, 4, 5])),
+            Some((3, vec![2, 3, 4, 5]))
+        );
+        assert_eq!(cgroup_cpu_grant(&leaf, None), None);
+    }
 }
 
 #[cfg(test)]
 mod cpu_alignment_tests {
     use super::*;
+
+    thread_local! {
+        /// The fake clock's base and the offsets, in milliseconds, its next calls return.
+        static FAKE: std::cell::RefCell<(Option<Instant>, std::collections::VecDeque<u64>)> =
+            const { std::cell::RefCell::new((None, std::collections::VecDeque::new())) };
+    }
+
+    fn fake_clock() -> Instant {
+        FAKE.with(|fake| {
+            let mut fake = fake.borrow_mut();
+            let offset = fake.1.pop_front().expect("a scripted clock reading");
+            fake.0.unwrap() + Duration::from_millis(offset)
+        })
+    }
+
+    /// The busy interval is the time between the two `/proc/stat` reads, not between the two
+    /// samples' starts: the inspection before the read takes 5 ms in one sample and 55 ms in the
+    /// next, and an idle CPU's 55 ticks over the 550 ms between the reads are no overshoot.
+    #[cfg(unix)]
+    #[test]
+    fn the_busy_interval_is_measured_between_the_counter_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let (proc, sys) = (base.join("proc"), base.join("sys"));
+        let write = |dir: &Path, name: &str, text: &str| {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(name), text).unwrap();
+        };
+        write(
+            &proc.join("self"),
+            "status",
+            "Name:\tfixture\nCpus_allowed_list:\t0\n",
+        );
+        write(&proc.join("sys/kernel"), "osrelease", "6.6.fixture");
+        write(&sys.join("devices/system/cpu"), "online", "0\n");
+        write(&proc, "stat", "cpu0 100 0 0 1000 0 0 0 0\n");
+        let start = Instant::now();
+        FAKE.with(|fake| *fake.borrow_mut() = (Some(start), [0, 5, 6, 500, 555, 556].into()));
+        let mut collector = KernelCollector {
+            started: start,
+            clock: fake_clock,
+            cpu_usage: CpuUsageTracker::with_clock_tick_hz(std::num::NonZeroU64::new(100).unwrap()),
+            ..KernelCollector::inspect_at(
+                KernelConfig::default(),
+                ProbeRoots {
+                    proc: proc.clone(),
+                    sys,
+                },
+            )
+        };
+        collector.sample();
+        write(&proc, "stat", "cpu0 100 0 0 1055 0 0 0 0\n");
+        let snapshot = collector.sample();
+        assert_eq!(snapshot.cpu.busy_interval_ms, Some(550));
+        assert_eq!(snapshot.cpu.busy_status, CpuUsageStatus::Available);
+        assert!(collector.cpu_accounting_window().is_some());
+    }
+
+    /// Two CPUs at 100 ticks a second, CPU 0 busy half of every 500 ms interval and CPU 1 idle,
+    /// sampled 9 times: one interval carries a tick of rounding per CPU, the 8-interval window
+    /// one tick per CPU over the whole window (FR-073).
+    #[test]
+    fn host_busy_over_eight_intervals_carries_one_tick_of_rounding() {
+        let mut tracker =
+            CpuUsageTracker::with_clock_tick_hz(std::num::NonZeroU64::new(100).unwrap());
+        let stat = |k: u64| {
+            format!(
+                "cpu0 {} 0 0 {} 0 0 0 0\ncpu1 0 0 0 {} 0 0 0 0\n",
+                1000 + 25 * k,
+                1000 + 25 * k,
+                2000 + 50 * k
+            )
+        };
+        let mut last = None;
+        for k in 0..=8 {
+            let usage = tracker.observe(Ok(&stat(k)), Some(&[0, 1]), k * 500, 1500);
+            if k < 8 {
+                assert_eq!(usage.busy_window_millicores, None, "sample {k}");
+            }
+            last = Some(usage);
+        }
+        let usage = last.unwrap();
+        // One interval: 25 of 50 ticks busy, one tick of rounding either way on each CPU.
+        assert_eq!(usage.busy_millicores, Some(520 + 20));
+        assert_eq!(usage.busy_lower_millicores, Some(480));
+        // The window: 200 of 400 ticks busy on CPU 0, one tick of rounding per CPU.
+        assert_eq!(usage.busy_window_millicores, Some(503 + 3));
+        assert_eq!(usage.busy_window_lower_millicores, Some(497));
+        assert_eq!(usage.window_ms, Some(4000));
+        assert_eq!(usage.window_intervals, Some(8));
+        // A counter reset starts the window again.
+        let reset = tracker.observe(Ok(&stat(0)), Some(&[0, 1]), 4500, 1500);
+        assert_eq!(reset.busy_window_millicores, None);
+    }
+
+    /// Two CPUs at 100 ticks a second over 9 samples 500 ms apart, with `idle` and `busy` ticks
+    /// on each CPU over the 4 s window, and the bound the window then reads.
+    fn window_with_run_time(idle: u64, busy: u64, run_ns: Option<[u64; 2]>) -> Option<u64> {
+        let mut tracker =
+            CpuUsageTracker::with_clock_tick_hz(std::num::NonZeroU64::new(100).unwrap());
+        let mut last = None;
+        for k in 0..=8u64 {
+            let line = |id: u64| {
+                format!(
+                    "cpu{id} {} 0 0 {} 0 0 0 0\n",
+                    1000 + busy * k / 8,
+                    1000 + idle * k / 8
+                )
+            };
+            let stat = format!("{}{}", line(0), line(1));
+            let run = run_ns.map(|run| {
+                BTreeMap::from([
+                    (0, 5_000_000 + run[0] * k / 8),
+                    (1, 5_000_000 + run[1] * k / 8),
+                ])
+            });
+            last = Some(tracker.observe_with_run_time(
+                Ok(&stat),
+                run,
+                0,
+                Some(&[0, 1]),
+                k * 500,
+                1500,
+            ));
+        }
+        last.unwrap().busy_window_millicores
+    }
+
+    /// A CPU's counter is read some time after the read's start, so its idle ticks can run past
+    /// the interval between the starts by this read's length. Beyond that it stays unknown.
+    #[test]
+    fn idle_ticks_past_the_interval_by_the_reads_length_are_not_unknown() {
+        let observe = |idle: u64, read_ms: u64| {
+            let mut tracker =
+                CpuUsageTracker::with_clock_tick_hz(std::num::NonZeroU64::new(100).unwrap());
+            let stat = |idle: u64| format!("cpu0 100 0 0 {idle} 0 0 0 0\n");
+            tracker.observe(Ok(&stat(1000)), Some(&[0]), 1000, 1500);
+            tracker.observe_with_run_time(
+                Ok(&stat(1000 + idle)),
+                None,
+                read_ms,
+                Some(&[0]),
+                1499,
+                1500,
+            )
+        };
+        // 51 idle ticks in 499 ms, one tick of rounding leaves 50: 500 ms of idle.
+        assert_eq!(observe(51, 0).status, CpuUsageStatus::Unknown);
+        let usage = observe(51, 3);
+        assert_eq!(usage.status, CpuUsageStatus::Available);
+        assert!(usage.busy_millicores.is_some());
+        // 60 ticks are more than any read's length explains.
+        assert_eq!(observe(60, 3).status, CpuUsageStatus::Unknown);
+    }
+
+    /// An idle CPU's ticks lag elapsed time by a few, which reads as busy in the idle complement.
+    /// Its run time says what ran, and one tick stays for a slice still on the CPU (FR-073).
+    #[test]
+    fn run_time_tightens_the_windows_upper_bound() {
+        // 396 idle ticks of 400 elapsed: the complement allows 13m a CPU. One busy tick is 3m,
+        // and 2 ms of run time 1m, with a tick of 3m on top.
+        assert_eq!(window_with_run_time(396, 1, None), Some(26));
+        assert_eq!(
+            window_with_run_time(396, 1, Some([2_000_000, 2_000_000])),
+            Some(12)
+        );
+    }
+
+    /// Run time counts a slice when it leaves the CPU, so a task that has not left shows only in
+    /// the ticks: unknown is never free.
+    #[test]
+    fn a_task_still_on_the_cpu_keeps_the_bound_high() {
+        let bound = window_with_run_time(0, 400, Some([1_000_000, 1_000_000])).unwrap();
+        assert!(bound >= 2000, "{bound}");
+    }
+
+    #[test]
+    fn run_time_that_cannot_be_right_leaves_the_ticks() {
+        let ticks = window_with_run_time(396, 1, None);
+        // Zero: the counter is switched off. More than the elapsed 4 s: a slice from before the
+        // window, or a counter that does not apply.
+        assert_eq!(window_with_run_time(396, 1, Some([0, 0])), ticks);
+        assert_eq!(
+            window_with_run_time(396, 1, Some([5_000_000_000, 5_000_000_000])),
+            ticks
+        );
+    }
+
+    #[test]
+    fn run_time_is_read_only_from_a_known_format() {
+        let line = "cpu0 0 0 0 0 0 0 43133045425834 7734812993764 81482387\n";
+        let domain = "domain0 0000,00000002 0 0 0 0\n";
+        for version in [15, 16, 17] {
+            let text = format!("version {version}\ntimestamp 5\n{line}{domain}");
+            assert_eq!(
+                parse_run_time(&text),
+                Some(BTreeMap::from([(0, 43_133_045_425_834)])),
+                "version {version}"
+            );
+        }
+        for text in [
+            format!("version 14\ntimestamp 5\n{line}"),
+            line.to_string(),
+            "version 17\ntimestamp 5\n".to_string(),
+            "version 17\ncpu0 0 0 0 0 0 0\n".to_string(),
+            "version 17\ncpu0 0 0 0 0 0 0 x 0 0\n".to_string(),
+            "version 17\ncpux 0 0 0 0 0 0 1 0 0\n".to_string(),
+        ] {
+            assert_eq!(parse_run_time(&text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_collector_reads_run_time_beside_the_ticks() {
+        let root = tempfile::tempdir().unwrap();
+        let (proc, sys) = (root.path().join("proc"), root.path().join("sys"));
+        let write = |dir: &Path, name: &str, text: &str| {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(name), text).unwrap();
+        };
+        write(
+            &proc.join("self"),
+            "status",
+            "Name:\tfixture\nCpus_allowed_list:\t0\n",
+        );
+        write(&proc.join("sys/kernel"), "osrelease", "6.6.fixture");
+        write(&sys.join("devices/system/cpu"), "online", "0\n");
+        write(&proc, "stat", "cpu0 1000 0 0 1000 0 0 0 0\n");
+        let start = Instant::now();
+        let times: Vec<u64> = (0..=8u64)
+            .flat_map(|k| [k * 500, k * 500 + 1, k * 500 + 2])
+            .collect();
+        FAKE.with(|fake| *fake.borrow_mut() = (Some(start), times.into()));
+        let mut collector = KernelCollector {
+            started: start,
+            clock: fake_clock,
+            cpu_usage: CpuUsageTracker::with_clock_tick_hz(std::num::NonZeroU64::new(100).unwrap()),
+            ..KernelCollector::inspect_at(
+                KernelConfig::default(),
+                ProbeRoots {
+                    proc: proc.clone(),
+                    sys,
+                },
+            )
+        };
+        let mut last = None;
+        for k in 0..=8u64 {
+            write(
+                &proc,
+                "stat",
+                &format!("cpu0 {} 0 0 {} 0 0 0 0\n", 1000 + k / 8, 1000 + 396 * k / 8),
+            );
+            write(
+                &proc,
+                "schedstat",
+                &format!(
+                    "version 17\ntimestamp 5\ncpu0 0 0 0 0 0 0 {} 0 0\n",
+                    5_000_000 + 250_000 * k
+                ),
+            );
+            last = Some(collector.sample());
+        }
+        assert_eq!(last.unwrap().cpu.busy_window_millicores, Some(6));
+    }
 
     #[test]
     fn aligned_cpu_divisor_matches_selected_counter_intervals_and_resets() {
@@ -1390,5 +2198,28 @@ mod cpu_alignment_tests {
             1500,
         );
         assert!(tracker.max_interval_ticks.is_none());
+    }
+}
+
+#[cfg(test)]
+mod last_cpu_tests {
+    use super::*;
+
+    /// Field 39 of a stat line is the CPU the process last ran on; a command name with spaces
+    /// and parentheses does not move it.
+    #[test]
+    fn the_last_cpu_is_field_39() {
+        let rest: Vec<String> = (3..=52).map(|field| field.to_string()).collect();
+        let line = format!("4242 (a (b) c) {}", rest.join(" "));
+        assert_eq!(last_cpu_of(&line), Some(39));
+        assert_eq!(last_cpu_of("4242 (short) S 1 2"), None);
+    }
+
+    #[test]
+    fn the_start_time_is_field_22() {
+        let rest: Vec<String> = (3..=52).map(|field| field.to_string()).collect();
+        let line = format!("4242 (a (b) c) {}", rest.join(" "));
+        assert_eq!(start_time_of(&line), Some(22));
+        assert_eq!(start_time_of("4242 (short) S 1 2"), None);
     }
 }

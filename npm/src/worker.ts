@@ -1,9 +1,10 @@
 import { createConnection } from 'node:net';
-import { readFileSync, existsSync, promises as fs } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, statSync, promises as fs } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { performance } from 'node:perf_hooks';
-import { parseJson, stringifyJson, integer, I64_MAX, JsonValue } from './codec';
+import { parseJson, stringifyJson, canonicalJson, integer, I64_MAX, JsonValue } from './codec';
 import { argvField, textField, RpcReply } from './client';
 import { CedeGridError, RemoteError, ValidationError, DeadlineExceeded, PublicationUncertain, SpawnUncertain, DrainRequested } from './errors';
 export interface AttemptIdentity {
@@ -17,6 +18,8 @@ export interface WorkerDescriptor extends AttemptIdentity {
     task_id: string;
     output_dir?: string;
     drain_file?: string;
+    resource_target_file?: string;
+    capabilities?: string[];
     inputs?: JsonValue[];
     resume?: JsonValue;
 }
@@ -165,13 +168,294 @@ export async function spawnManaged(argv: string[], options: SpawnOptions): Promi
         return new ManagedChild(client, reply.child_id);
     }
     catch (cause) {
-        if (cause instanceof RemoteError)
+        // A request refused before sending was never spawned: its outcome is known.
+        if (cause instanceof RemoteError || cause instanceof ValidationError)
             throw cause;
         throw new SpawnUncertain(requestId, { cause });
     }
 }
+/** A "use less" target from the supervisor. Unset amounts carry no target. */
+export interface ResourceTargets {
+    sequence: bigint;
+    deadlineUnixMs: bigint;
+    step: string;
+    cpuMillicores?: bigint;
+    ramMib?: bigint;
+    gpuMemoryMib: Record<string, bigint>;
+}
+/** What own work may grow to now (FR-071). Unset amounts carry none. */
+export interface ResourceAllowance {
+    sequence: bigint;
+    cpuMillicores?: bigint;
+    ramMib?: bigint;
+    gpuMemoryMib: Record<string, bigint>;
+}
+const amount = (v: unknown): v is bigint => typeof v === 'bigint' && v >= 0n;
+/** The per-resource amounts of a target or allowance object, or null. A null CPU or RAM
+ * amount is unset, as in the Python SDK. */
+function amounts(value: any): { cpu?: bigint; ram?: bigint; gpu: Record<string, bigint> } | null {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+        return null;
+    const { gpu_memory_mib: gpu = {} } = value;
+    const cpu = value.cpu_millicores ?? undefined, ram = value.ram_mib ?? undefined;
+    if ((cpu !== undefined && !amount(cpu)) || (ram !== undefined && !amount(ram)) || !gpu || typeof gpu !== 'object' || Array.isArray(gpu) || !Object.values(gpu).every(amount))
+        return null;
+    return { cpu, ram, gpu: { ...gpu } };
+}
+/** How many CPUs the run may use now, and their IDs (003 FR-043). */
+export interface GrantedCores {
+    count: number;
+    cpus: number[];
+}
+type Signals = [ResourceTargets | null, ResourceAllowance | null, bigint, GrantedCores | null];
+/** What a missing, unreadable or invalid file carries: no target, allowance, request or grant. */
+const nothing = (): Signals => [null, null, 0n, null];
+/** The core grant of a target file, or null when absent or invalid: the CPU IDs are distinct
+ * and the count is at most their number, fewer where a cgroup's CPU limit allows fewer whole
+ * cores than its CPUs. */
+function granted(value: any): GrantedCores | null {
+    const { granted_cores: count, granted_cpus: cpus } = value;
+    if (!amount(count) || count < 1n || !Array.isArray(cpus) || !cpus.every(amount))
+        return null;
+    if (new Set(cpus.map(String)).size !== cpus.length || BigInt(cpus.length) < count)
+        return null;
+    return { count: Number(count), cpus: cpus.map(Number) };
+}
+const sameGrant = (a: GrantedCores | null | undefined, b: GrantedCores | null | undefined) =>
+    !!a && !!b && a.count === b.count && a.cpus.length === b.cpus.length && a.cpus.every((cpu, i) => cpu === b.cpus[i]);
+/** A target file modified this recently is parsed again: one mtime tick can hide a rewrite (R5). */
+const RECENT_NS = 50_000_000n;
+/** After a failed ack write the next attempt waits this long, so a full disk is not retried
+ * and logged on every read. */
+const ACK_RETRY_MS = 1000;
+/** Parse a target file into targets, allowance, the save-progress sequence and the core grant,
+ * or null when it could not be read, so the caller reads it again. An invalid or newer-version
+ * file is none of them; sequence 0 means no target was published yet, and an invalid
+ * allowance, save-progress sequence or grant is ignored without losing the target. */
+function readSignals(path: string): Signals | null {
+    let text: string;
+    try {
+        text = readFileSync(path, 'utf8');
+    }
+    catch {
+        return null;
+    }
+    let value: any;
+    try {
+        value = parseJson(text);
+    }
+    catch {
+        return nothing();
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value) || value.version !== 1n)
+        return nothing();
+    const { sequence, deadline_unix_ms: deadline, step } = value;
+    const targets = amounts(value.targets);
+    if (!amount(sequence) || !amount(deadline) || typeof step !== 'string' || !targets)
+        return nothing();
+    const allowance = amounts(value.allowance);
+    const allowanceSequence = value.allowance_sequence ?? 0n;
+    const saveProgress = value.save_progress_sequence ?? 0n;
+    return [
+        sequence > 0n ? { sequence, deadlineUnixMs: deadline, step, cpuMillicores: targets.cpu, ramMib: targets.ram, gpuMemoryMib: targets.gpu } : null,
+        allowance && amount(allowanceSequence) && allowanceSequence > 0n ? { sequence: allowanceSequence, cpuMillicores: allowance.cpu, ramMib: allowance.ram, gpuMemoryMib: allowance.gpu } : null,
+        amount(saveProgress) ? saveProgress : 0n,
+        granted(value),
+    ];
+}
+/** Drain and resource-target signals from CEDEGRID_DRAIN_FILE and
+ * CEDEGRID_RESOURCE_TARGET_FILE alone, so managed children can use them. */
+export class ResourceSignals {
+    private readonly hooks: Array<(targets: ResourceTargets) => void> = [];
+    private readonly allowanceHooks: Array<(allowance: ResourceAllowance) => void> = [];
+    private readonly saveHooks: Array<(sequence: bigint) => void> = [];
+    private readonly grantedHooks: Array<(count: number, cpus: number[]) => void> = [];
+    private grantedNotified?: GrantedCores;
+    private notified?: bigint;
+    private allowanceNotified?: bigint;
+    private saveNotified = 0n;
+    private acked?: bigint;
+    private ackFailedAt?: number;
+    private identity?: string | null;
+    private cached: Signals = nothing();
+    constructor(readonly drainFile?: string, readonly targetFile?: string) { }
+    static fromEnv(): ResourceSignals { return new ResourceSignals(process.env.CEDEGRID_DRAIN_FILE || undefined, process.env.CEDEGRID_RESOURCE_TARGET_FILE || undefined); }
+    /** Parse the file again when its stat identity changed or its mtime is within 50 ms of
+     * now: the supervisor replaces it by rename, but two writes within one mtime tick can keep
+     * the size and a reused inode (R5). The identity is kept only after a read that succeeded,
+     * so a failed read is tried again. */
+    private read(): Signals {
+        if (!this.targetFile)
+            return nothing();
+        let identity: string | null = null;
+        let recent = false;
+        try {
+            const stat = statSync(this.targetFile, { bigint: true, throwIfNoEntry: false });
+            identity = stat ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}` : null;
+            recent = stat ? stat.mtimeNs > BigInt(Date.now()) * 1_000_000n - RECENT_NS : false;
+        }
+        catch {
+            identity = null;
+        }
+        if (identity === null) {
+            this.identity = null;
+            this.cached = nothing();
+        }
+        else if (identity !== this.identity || recent) {
+            const read = readSignals(this.targetFile);
+            if (read) {
+                this.identity = identity;
+                this.cached = read;
+            }
+            else if (identity !== this.identity) {
+                this.identity = undefined;
+                this.cached = nothing();
+            }
+        }
+        this.acknowledge(this.cached[0] ? this.cached[0].sequence : 0n);
+        return this.cached;
+    }
+    resourceTargets(): ResourceTargets | null { return this.read()[0]; }
+    resourceAllowance(): ResourceAllowance | null { return this.read()[1]; }
+    /** How many save-progress requests the supervisor has published, 0n for none. */
+    saveProgressSequence(): bigint { return this.read()[2]; }
+    /** How many CPUs the run may use now and their IDs, or null when no grant is published. */
+    grantedCores(): GrantedCores | null {
+        const grant = this.read()[3];
+        return grant && { count: grant.count, cpus: [...grant.cpus] };
+    }
+    /** Call `callback(count, cpuIds)` now when a grant is published, then after each change.
+     * Advisory: a worker that ignores it keeps running. */
+    onGrantedCores(callback: (count: number, cpus: number[]) => void): void {
+        if (typeof callback !== 'function')
+            throw new ValidationError('granted-cores callback must be a function');
+        this.grantedHooks.push(callback);
+        const grant = this.read()[3];
+        if (!grant)
+            return;
+        if (!sameGrant(grant, this.grantedNotified))
+            this.poll();
+        else
+            ResourceSignals.call(() => callback(grant.count, [...grant.cpus]), undefined);
+    }
+    /** Call `callback` now with the current target, then once per new one. */
+    onResourceTarget(callback: (targets: ResourceTargets) => void): void {
+        if (typeof callback !== 'function')
+            throw new ValidationError('resource-target callback must be a function');
+        this.hooks.push(callback);
+        const targets = this.resourceTargets();
+        if (!targets)
+            return;
+        if (this.notified === undefined || targets.sequence > this.notified)
+            this.poll();
+        else
+            ResourceSignals.call(callback, targets);
+    }
+    /** Call `callback` now with the current allowance, then once per new one.
+     * Allowance changes never call target hooks, nor targets these. */
+    onResourceAllowance(callback: (allowance: ResourceAllowance) => void): void {
+        if (typeof callback !== 'function')
+            throw new ValidationError('resource-allowance callback must be a function');
+        this.allowanceHooks.push(callback);
+        const allowance = this.resourceAllowance();
+        if (!allowance)
+            return;
+        if (this.allowanceNotified === undefined || allowance.sequence > this.allowanceNotified)
+            this.poll();
+        else
+            ResourceSignals.call(callback, allowance);
+    }
+    /** Call `callback(sequence)` once per new save-progress request (FR-075): save
+     * progress now. It is not a drain and asks for no memory back. */
+    onSaveProgress(callback: (sequence: bigint) => void): void {
+        if (typeof callback !== 'function')
+            throw new ValidationError('save-progress callback must be a function');
+        this.saveHooks.push(callback);
+        this.poll();
+    }
+    /** Read the file and call each hook once per new sequence of its kind. */
+    poll(): ResourceTargets | null {
+        const [targets, allowance, saveProgress, grant] = this.read();
+        if (targets && (this.notified === undefined || targets.sequence > this.notified)) {
+            this.notified = targets.sequence;
+            for (const callback of [...this.hooks])
+                ResourceSignals.call(callback, targets);
+        }
+        if (allowance && (this.allowanceNotified === undefined || allowance.sequence > this.allowanceNotified)) {
+            this.allowanceNotified = allowance.sequence;
+            for (const callback of [...this.allowanceHooks])
+                ResourceSignals.call(callback, allowance);
+        }
+        if (saveProgress > this.saveNotified && this.saveHooks.length > 0) {
+            this.saveNotified = saveProgress;
+            for (const callback of [...this.saveHooks])
+                ResourceSignals.call(callback, saveProgress);
+        }
+        if (grant && !sameGrant(grant, this.grantedNotified) && this.grantedHooks.length > 0) {
+            this.grantedNotified = grant;
+            for (const callback of [...this.grantedHooks])
+                ResourceSignals.call(() => callback(grant.count, [...grant.cpus]), undefined);
+        }
+        return targets;
+    }
+    /** A failing hook is logged and never stops the poll. */
+    private static call<T>(callback: (value: T) => void, targets: T): void {
+        try {
+            callback(targets);
+        }
+        catch (error) {
+            console.warn('resource-target hook failed', error);
+        }
+    }
+    private drainUnreadable = false;
+    /** Whether the drain file exists. An error other than not-found is no drain for now: it is
+     * logged once and the path is checked again on the next call. */
+    private drainRequested(): boolean {
+        if (!this.drainFile)
+            return false;
+        try {
+            const found = statSync(this.drainFile, { throwIfNoEntry: false }) !== undefined;
+            this.drainUnreadable = false;
+            return found;
+        }
+        catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOTDIR') {
+                this.drainUnreadable = false;
+                return false;
+            }
+            if (!this.drainUnreadable)
+                console.warn('drain file could not be checked; it is checked again', error);
+            this.drainUnreadable = true;
+            return false;
+        }
+    }
+    draining(): boolean { this.poll(); return this.drainRequested(); }
+    /** Record the highest sequence seen; it shows the worker reads targets. */
+    private acknowledge(sequence: bigint): void {
+        if (!this.targetFile || (this.acked !== undefined && sequence <= this.acked))
+            return;
+        if (this.ackFailedAt !== undefined && Date.now() - this.ackFailedAt < ACK_RETRY_MS)
+            return;
+        const ack = join(dirname(this.targetFile), 'resource-target.ack');
+        const temporary = join(dirname(this.targetFile), `.resource-target.ack.${process.pid}`);
+        try {
+            writeFileSync(temporary, `${sequence}\n`);
+            renameSync(temporary, ack);
+        }
+        catch (error) {
+            // Logged once per failure; later attempts are spaced and stay quiet until one succeeds.
+            if (this.ackFailedAt === undefined)
+                console.warn('resource-target ack could not be written; hints stay unavailable', error);
+            this.ackFailedAt = Date.now();
+            return;
+        }
+        this.acked = sequence;
+        this.ackFailedAt = undefined;
+    }
+}
 export class WorkerContext {
     private readonly client: SupervisorTransport;
+    private readonly signals: ResourceSignals;
     private readonly artifacts = new Map<string, SealedArtifact>();
     private readonly drainHooks: Array<(context: WorkerContext) => void> = [];
     private drainNotified = false;
@@ -182,6 +466,9 @@ export class WorkerContext {
             textField(context[key], key, true);
         integer(context.generation, 'generation', 1n, I64_MAX);
         this.client = client ?? SupervisorClient.fromEnv(context);
+        // One precedence in both SDKs: the context's value, then the environment the supervisor
+        // set; an empty value is unset.
+        this.signals = new ResourceSignals(context.drain_file || process.env.CEDEGRID_DRAIN_FILE || undefined, context.resource_target_file || process.env.CEDEGRID_RESOURCE_TARGET_FILE || undefined);
     }
     static fromEnv(): WorkerContext { return new WorkerContext(readContext()); }
     get identity(): AttemptIdentity & {
@@ -190,10 +477,29 @@ export class WorkerContext {
     get inputs(): JsonValue[] { return [...(this.context.inputs ?? [])]; }
     get resume(): JsonValue | undefined { return this.context.resume; }
     onDrain(callback: (context: WorkerContext) => void): void { this.drainHooks.push(callback); }
-    draining(): boolean { const path = this.context.drain_file ?? process.env.CEDEGRID_DRAIN_FILE; const requested = !!path && existsSync(path); if (requested && !this.drainNotified) {
+    resourceTargets(): ResourceTargets | null { return this.signals.resourceTargets(); }
+    /** Call `callback(targets)` once per new target, during drain polls. */
+    onResourceTarget(callback: (targets: ResourceTargets) => void): void { this.signals.onResourceTarget(callback); }
+    resourceAllowance(): ResourceAllowance | null { return this.signals.resourceAllowance(); }
+    /** Call `callback(allowance)` now, then once per new allowance, during drain polls (FR-071). */
+    onResourceAllowance(callback: (allowance: ResourceAllowance) => void): void { this.signals.onResourceAllowance(callback); }
+    /** Call `callback(sequence)` once per new save-progress request, during drain polls (FR-075). */
+    onSaveProgress(callback: (sequence: bigint) => void): void { this.signals.onSaveProgress(callback); }
+    /** How many CPUs the run may use now and their IDs, or null (003 FR-043). */
+    grantedCores(): GrantedCores | null { return this.signals.grantedCores(); }
+    /** Call `callback(count, cpuIds)` now when a grant is published, then after each change, during drain polls. Advisory (003 FR-043). */
+    onGrantedCores(callback: (count: number, cpus: number[]) => void): void { this.signals.onGrantedCores(callback); }
+    draining(): boolean { const requested = this.signals.draining(); if (requested && !this.drainNotified) {
         this.drainNotified = true;
-        for (const callback of this.drainHooks)
-            callback(this);
+        // A failing hook is logged like a resource hook; the rest run and the drain stands.
+        for (const callback of [...this.drainHooks]) {
+            try {
+                callback(this);
+            }
+            catch (error) {
+                console.warn('drain hook failed', error);
+            }
+        }
     } return requested; }
     safePoint(): void { if (this.draining())
         throw new DrainRequested(); }
@@ -247,7 +553,7 @@ export class WorkerContext {
             if (stringifyJson(this.artifacts.get(artifact.artifact_id) ?? null) !== stringifyJson(artifact))
                 throw new ValidationError('artifact is not sealed by this context');
         const fields = { publication_id: publicationId, kind, metadata, artifact_ids: artifacts.map(a => a.artifact_id) };
-        const digest = createHash('sha256').update(stringifyJson(fields)).digest('hex');
+        const digest = createHash('sha256').update(canonicalJson(fields)).digest('hex');
         let knownDigest: string | undefined;
         try {
             const reply = await this.client.request('publication_commit', { request_id: publicationId, ...fields });
@@ -261,7 +567,8 @@ export class WorkerContext {
             return reply as PublicationHandle;
         }
         catch (cause) {
-            if (cause instanceof RemoteError && cause.code !== 'ERR_CEDEGRID_PUBLICATION_UNCERTAIN')
+            // A request refused before sending published nothing.
+            if (cause instanceof ValidationError || (cause instanceof RemoteError && cause.code !== 'ERR_CEDEGRID_PUBLICATION_UNCERTAIN'))
                 throw cause;
             if (cause instanceof RemoteError && 'details' in cause)
                 knownDigest = (cause.details as any)?.sha256;

@@ -19,10 +19,12 @@ fn usage() -> (f64, i64) {
 #[test]
 #[ignore = "explicit bounded history-component measurement; creates no workloads"]
 fn four_thousand_released_records_component_cost() {
-    let temporary = tempfile::Builder::new()
-        .prefix(".history-cost-")
-        .tempdir_in(std::env::current_dir().unwrap())
-        .unwrap();
+    let temporary = StateDir(
+        tempfile::Builder::new()
+            .prefix(".history-cost-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap(),
+    );
     let store = StateStore::open(temporary.path()).unwrap();
     let mut connection =
         rusqlite::Connection::open(temporary.path().join("state.sqlite3")).unwrap();
@@ -37,6 +39,7 @@ fn four_thousand_released_records_component_cost() {
             phase:ExecutionPhase::Released,resources:Resources{cpu_millicores:1000,ram_mib:2048,gpu_memory_mib:BTreeMap::new()},
             identity:None,backend:"rootless".into(),evidence:vec![],
             detail:"Synthetic released history for read/serialization cost only; no user process was launched".into(),
+            modes: Default::default(),
         };
         transaction
             .execute(
@@ -99,6 +102,9 @@ fn four_thousand_released_records_component_cost() {
                     phase: RemotePhase::Released,
                     observed: None,
                     detail: r.detail,
+                    yield_cause: None,
+                    hint_ready: None,
+                    observes_drain: None,
                 })
                 .collect();
             let report = NodeReport {
@@ -112,6 +118,9 @@ fn four_thousand_released_records_component_cost() {
                 gpu_guaranteed_allowed: false,
                 available_controls: vec![],
                 allocations,
+                features: Vec::new(),
+                contention: None,
+                sample_age_ms: None,
             };
             wire_bytes = serde_json::to_vec(&Request::Heartbeat { report })
                 .unwrap()
@@ -134,3 +143,5 @@ fn four_thousand_released_records_component_cost() {
         "whole_manager_target_status":"not_evaluated_by_component_measurement"})
     );
 }
+
+include!("support/state_dir.rs");

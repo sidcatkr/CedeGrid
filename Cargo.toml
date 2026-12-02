@@ -1,6 +1,6 @@
 [package]
 name = "cedegrid"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Portable policy-driven resource management with explicit capability and safety contracts"
@@ -14,17 +14,21 @@ include = [
     "/Cargo.toml",
     "/Cargo.lock",
     "/README.md",
+    "/CHANGELOG.md",
     "/CONTRIBUTING.md",
     "/SECURITY.md",
     "/LICENSE",
     "/NOTICE",
     "/src/**/*.rs",
     "/tests/*.rs",
+    "/tests/support/*.rs",
     "/tests/test_*.py",
     "/examples/*.toml",
     "/examples/*.c",
     "/examples/*.rs",
     "/tests/contracts/*.json",
+    "/tests/fixtures/0.2/*.json",
+    "/tests/fixtures/0.2/*.toml",
     "/npm/src/**/*.ts",
     "/npm/tests/**/*.ts",
     "/npm/scripts/*",
@@ -36,6 +40,8 @@ include = [
     "/npm/NOTICE",
     "/npm/README.md",
     "/npm/THIRD_PARTY_NOTICES.md",
+    "/packaging/deb/*",
+    "/packaging/homebrew/*",
     "/examples/cpu-job.json",
     "/examples/gpu-pressure.json",
     "/python/pyproject.toml",
@@ -47,6 +53,11 @@ include = [
     "/python/tests/*.py",
     "/python/examples/*.py",
     "/tools/*.py",
+    "/tools/install.sh",
+    "/tools/docker-validation/linux-check/Dockerfile",
+    "/tools/docker-validation/linux-check/run.sh",
+    "/tools/docker-validation/system-mode/Dockerfile",
+    "/tools/docker-validation/system-mode/run.sh",
     "/docs/architecture.md",
     "/docs/comparison.md",
     "/docs/coordinator-work.md",
@@ -59,10 +70,13 @@ include = [
     "/docs/release-0.2-spec.md",
     "/docs/release-0.2-gates.json",
     "/docs/release-0.2-evidence.md",
+    "/docs/release-0.3-gates.json",
     "/docs/migration-0.2.md",
+    "/docs/migration-registries.md",
     "/docs/worker-protocol.md",
     "/docs/sdk-adapter-work.md",
     "/docs/soak-harness.md",
+    "/docs/system-mode.md",
     "/docs/validation.md",
 ]
 
@@ -83,6 +97,8 @@ serde = { version = "1", features = ["derive"] }
 # SDK metadata must retain its IEEE-754 values through spool, RPC and state parses.
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 toml = "0.8"
+# Already in Cargo.lock via toml 0.8; comment-preserving setup writes.
+toml_edit = "0.22"
 serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
 sysinfo = "0.38"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "net", "io-util", "fs", "sync"] }
@@ -96,6 +112,17 @@ sha2 = "0.10"
 hex = "0.4"
 fs2 = "0.4"
 uuid = { version = "1", features = ["v4", "serde"] }
+# The setup interface and `top`: grouped sections, a side pane and in-place editing on every
+# terminal, Windows client paths included (003 R11). Both build on Rust 1.88.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+crossterm = "0.29"
+
+# Whole-program optimization for the agent and its per-task supervisors (SC-014). Panics
+# stay unwinding: the supervisor's log-drain join, the agent's blocking-task joins and Drop
+# cleanups rely on it.
+[profile.release]
+lto = "fat"
+codegen-units = 1
 
 [dev-dependencies]
 tempfile = "3"

@@ -3,7 +3,7 @@
 use crate::{
     execution_model::{ExecutionPhase, ExecutionRecord, ProcessIdentity},
     namespace::{Namespace, NamespaceGuard},
-    state::{DATABASE_FILENAME, SCHEMA_VERSION, StorageProfile},
+    state::{DATABASE_FILENAME, IN_PLACE_SCHEMA_VERSION, SCHEMA_VERSION, StorageProfile},
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -68,6 +68,7 @@ pub fn upgrade(
         !backup.starts_with(state_dir) && !state_dir.starts_with(backup),
         "upgrade bundle and state must be separate trees"
     );
+    private_ancestors(backup)?;
     let namespace = Namespace::new(state_dir)?;
     let maintenance = namespace.begin_maintenance(Duration::ZERO)?;
     let guard = maintenance.exclusive(Duration::ZERO)?;
@@ -114,6 +115,10 @@ pub fn upgrade(
         persisted == profile,
         "upgrade must preserve persisted storage profile"
     );
+    ensure!(
+        version != IN_PLACE_SCHEMA_VERSION,
+        "schema {version} migrates in place when the state is opened; offline upgrade is not needed and the original state is unchanged"
+    );
     let supported = match profile {
         StorageProfile::WalFull => version == 2,
         StorageProfile::DeleteExtra => version == 3,
@@ -135,7 +140,7 @@ pub fn upgrade(
         None
     };
     ensure!(
-        distributed.is_none_or(|v| matches!(v, 1..=3)),
+        distributed.is_none_or(|v| (1..=crate::coordinator::DISTRIBUTED_SCHEMA).contains(&v)),
         "unsupported distributed schema; original state is unchanged"
     );
     let integrity: String = inspected.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
@@ -162,8 +167,7 @@ pub fn upgrade(
     let mut report = if let Some(report) = resumed {
         report
     } else {
-        fs::create_dir(backup)?;
-        private_permissions(backup, true)?;
+        create_private_dir(backup)?;
         let files = copy_tree(state_dir, backup)?;
         let report = UpgradeReport {
             format_version: 2,
@@ -179,7 +183,7 @@ pub fn upgrade(
         };
         write_new_json(&backup.join("upgrade-bundle-manifest.json"), &report)?;
         File::open(backup)?.sync_all()?;
-        File::open(backup.parent().unwrap())?.sync_all()?;
+        File::open(backup.parent().context("upgrade backup has no parent")?)?.sync_all()?;
         write_new_json(&operation_path, &report)?;
         report
     };
@@ -223,14 +227,15 @@ pub(crate) fn require_replay_upgrade(namespace: &Namespace, guard: &NamespaceGua
         Ok::<_, anyhow::Error>(bytes)
     })?;
     let schema = (header.len() >= 100 && &header[..16] == b"SQLite format 3\0")
-        .then(|| u32::from_be_bytes(header[60..64].try_into().unwrap()));
+        .then(|| u32::from_be_bytes(header[60..64].try_into().expect("four-byte schema field")));
     ensure!(
         schema.is_none_or(|v| v <= SCHEMA_VERSION as u32),
         "replay state has unsupported future schema"
     );
     let legacy = matches!(schema, Some(1..=4));
-    let unknown_previous_version =
-        namespace.state()?.is_none() && schema != Some(SCHEMA_VERSION as u32);
+    let unknown_previous_version = namespace.state()?.is_none()
+        && schema != Some(SCHEMA_VERSION as u32)
+        && schema != Some(IN_PLACE_SCHEMA_VERSION as u32);
     ensure!(
         !(legacy || unknown_previous_version)
             || namespace
@@ -258,7 +263,9 @@ pub(crate) fn migrate_database(
         "state profile changed since inspection"
     );
     connection.pragma_update(None, "synchronous", profile.synchronous())?;
-    connection.pragma_update(None, "foreign_keys", "ON")?;
+    // The task table rebuild needs foreign keys off outside the transaction;
+    // migrate_task_statuses checks them before the transaction commits.
+    connection.pragma_update(None, "foreign_keys", "OFF")?;
     #[cfg(target_os = "macos")]
     {
         connection.pragma_update(None, "fullfsync", "ON")?;
@@ -272,16 +279,24 @@ pub(crate) fn migrate_database(
         "INSERT OR IGNORE INTO state_storage_profile VALUES(1,?1)",
         [profile.name()],
     )?;
-    tx.execute("INSERT OR IGNORE INTO upgrade_task_holds SELECT task_id FROM tasks WHERE status!='completed'", [])?;
+    crate::state::migrate_task_statuses(&tx)?;
+    tx.execute("INSERT OR IGNORE INTO upgrade_task_holds SELECT task_id FROM tasks WHERE status NOT IN ('completed','cancelled')", [])?;
     tx.execute(
         "INSERT OR IGNORE INTO upgrade_attempt_holds SELECT assignment_id FROM assignments",
         [],
     )?;
     tx.execute("UPDATE tasks SET status='needs_reconciliation' WHERE task_id IN (SELECT task_id FROM upgrade_task_holds)", [])?;
     if has_table(&tx, "distributed_meta")? {
-        crate::pagination::initialize(&tx)?;
-        tx.execute("UPDATE distributed_meta SET value=3 WHERE key='schema'", [])?;
+        crate::coordinator::migrate_distributed_schema(&tx)?;
     }
+    let violations: i64 =
+        tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })?;
+    ensure!(
+        violations == 0,
+        "upgrade left {violations} foreign key violations"
+    );
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     let held: i64 = tx.query_row("SELECT count(*) FROM upgrade_task_holds", [], |r| r.get(0))?;
     tx.commit()?;
@@ -587,6 +602,46 @@ fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>> {
     ensure!(b.len() as u64 <= limit, "metadata exceeds bound");
     Ok(b)
 }
+/// The bundle holds the state's secrets, and it is filled by path. Every directory above it
+/// must be one only this account or root can change, or a sticky one: in any other, another
+/// user could swap the new directory for a link while it is filled.
+fn private_ancestors(backup: &Path) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = backup;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let parent = backup
+            .parent()
+            .context("upgrade bundle has no parent directory")?
+            .canonicalize()
+            .context("upgrade bundle's parent directory cannot be resolved")?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let own = unsafe { libc::geteuid() };
+        for directory in parent.ancestors() {
+            let metadata = fs::metadata(directory)?;
+            ensure!(
+                (metadata.uid() == own || metadata.uid() == 0)
+                    && (metadata.mode() & 0o022 == 0 || metadata.mode() & 0o1000 != 0),
+                "upgrade bundle must be under directories only this account or root can change; {} is not",
+                directory.display()
+            );
+        }
+    }
+    Ok(())
+}
+/// Creates the bundle's directory with its mode set at creation, never through a link.
+fn create_private_dir(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    // The mode again, for a process umask that took owner bits away.
+    private_permissions(path, true)
+}
 fn private_permissions(path: &Path, _directory: bool) -> Result<()> {
     #[cfg(not(unix))]
     let _ = path;
@@ -610,6 +665,6 @@ fn write_new_json(path: &Path, value: &impl Serialize) -> Result<()> {
     serde_json::to_writer(&mut f, value)?;
     f.write_all(b"\n")?;
     f.sync_all()?;
-    File::open(path.parent().unwrap())?.sync_all()?;
+    File::open(path.parent().context("path has no parent directory")?)?.sync_all()?;
     Ok(())
 }

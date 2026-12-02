@@ -1,6 +1,6 @@
 use cedegrid::kernel::{
-    CpuUsageStatus, CpuUsageTracker, KernelCollector, KernelConfig, PressureResource,
-    PressureScope, PressureStatus, PressureTracker, ProbeRoots, inspect_control,
+    CpuPressureStatus, CpuUsageStatus, CpuUsageTracker, KernelCollector, KernelConfig,
+    PressureResource, PressureScope, PressureStatus, PressureTracker, ProbeRoots, inspect_control,
     parse_cgroup_mounts, parse_cpu_list, parse_cpu_max, parse_cpu_stat, parse_psi,
     parse_self_cgroup,
 };
@@ -30,17 +30,47 @@ fn cpu_monotonic_idle_complement_covers_observed_missing_busy_ticks() {
 }
 
 #[test]
-fn cpu_idle_complement_preserves_busy_tick_and_iowait_protection() {
+fn cpu_idle_complement_preserves_busy_ticks_and_needs_an_interval() {
     let mut tracker = CpuUsageTracker::with_clock_tick_hz(std::num::NonZeroU64::new(100).unwrap());
     tracker.observe(Ok("cpu0 100 0 0 100 0 0 0 0\n"), Some(&[0]), 0, 1500);
+    // Iowait is idle: 25 busy ticks of 50 with one tick of rounding.
     let observed = tracker.observe(Ok("cpu0 125 0 0 100 25 0 0 0\n"), Some(&[0]), 500, 1500);
-    assert_eq!(observed.busy_millicores, Some(1000));
+    assert_eq!(observed.busy_millicores, Some(520));
     assert_eq!(
         tracker
             .observe(Ok("cpu0 125 0 0 100 25 0 0 0\n"), Some(&[0]), 600, 1500)
             .status,
         CpuUsageStatus::NoInterval
     );
+}
+
+#[test]
+fn cpu_busy_bounds_round_by_one_tick_and_count_iowait_as_idle() {
+    let mut tracker = CpuUsageTracker::with_clock_tick_hz(std::num::NonZeroU64::new(100).unwrap());
+    tracker.observe(Ok("cpu0 100 0 0 100 0 0 0 0\n"), Some(&[0]), 0, 1500);
+    // 25 busy and 25 idle ticks in 500 ms: one tick of rounding either way.
+    let plain = tracker.observe(Ok("cpu0 125 0 0 125 0 0 0 0\n"), Some(&[0]), 500, 1500);
+    assert_eq!(plain.busy_millicores, Some(520));
+    assert_eq!(plain.busy_lower_millicores, Some(480));
+    // 25 user and 25 iowait ticks: iowait is idle in both bounds.
+    let iowait = tracker.observe(Ok("cpu0 150 0 0 125 25 0 0 0\n"), Some(&[0]), 1000, 1500);
+    assert_eq!(iowait.busy_millicores, Some(520));
+    assert_eq!(iowait.busy_lower_millicores, Some(480));
+    // Unknown usage has no bounds either.
+    let repeated = tracker.observe(Ok("cpu0 150 0 0 125 25 0 0 0\n"), Some(&[0]), 1000, 1500);
+    assert_eq!(repeated.busy_lower_millicores, None);
+}
+
+/// Iowait on a CPU is idle time another task may run in: the busy upper bound does not count
+/// it, so own threads blocked on disk are not booked as external CPU (FR-073).
+#[test]
+fn iowait_is_idle_in_both_busy_bounds() {
+    let mut tracker = CpuUsageTracker::with_clock_tick_hz(std::num::NonZeroU64::new(100).unwrap());
+    tracker.observe(Ok("cpu0 100 0 0 100 0 0 0 0\n"), Some(&[0]), 0, 1500);
+    // 25 user and 25 iowait ticks in 500 ms read as the plain 25 busy and 25 idle ticks do.
+    let iowait = tracker.observe(Ok("cpu0 125 0 0 100 25 0 0 0\n"), Some(&[0]), 500, 1500);
+    assert_eq!(iowait.busy_millicores, Some(520));
+    assert_eq!(iowait.busy_lower_millicores, Some(480));
 }
 
 fn psi(some: u64, full: u64) -> String {
@@ -397,6 +427,38 @@ fn fixture_probe_records_ancestor_limits_effective_sets_and_hierarchy_without_wr
     assert_eq!(fs::read_to_string(leaf.join("cgroup.procs")).unwrap(), "");
 }
 
+/// A CPU the task may run on but that is offline has no `/proc/stat` counter: it is left out
+/// of the CPU set, so CPU telemetry stays known.
+#[test]
+fn an_allowed_but_offline_cpu_is_left_out_of_the_cpu_set() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let (proc, sys) = (base.join("proc"), base.join("sys"));
+    write(
+        &proc.join("self"),
+        "status",
+        "Name:\tfixture\nCpus_allowed_list:\t0-3\n",
+    );
+    write(&proc.join("sys/kernel"), "osrelease", "6.6.fixture");
+    write(&sys.join("devices/system/cpu"), "online", "0-2\n");
+    let mut collector = KernelCollector::inspect_at(
+        KernelConfig::default(),
+        ProbeRoots {
+            proc: proc.clone(),
+            sys: sys.clone(),
+        },
+    );
+    let snapshot = collector.sample();
+    assert_eq!(snapshot.cpu.allowed_cpu_ids, Some(vec![0, 1, 2, 3]));
+    assert_eq!(snapshot.cpu.effective_cpu_ids, Some(vec![0, 1, 2]));
+    assert_eq!(snapshot.cpu.effective_cpu_capacity_millicores, Some(3000));
+    // Without the online list every allowed CPU stays.
+    fs::remove_file(sys.join("devices/system/cpu/online")).unwrap();
+    let snapshot =
+        KernelCollector::inspect_at(KernelConfig::default(), ProbeRoots { proc, sys }).sample();
+    assert_eq!(snapshot.cpu.effective_cpu_ids, Some(vec![0, 1, 2, 3]));
+}
+
 #[test]
 fn control_metadata_does_not_claim_write_permission_or_enforcement() {
     let temp = tempfile::tempdir().unwrap();
@@ -445,4 +507,164 @@ fn non_linux_reports_unverified_behavior_without_emulation() {
             .iter()
             .any(|detail| detail.contains("unverified"))
     );
+}
+
+fn pressure(avg10: f64) -> String {
+    format!(
+        "some avg10={avg10:.2} avg60=0.00 avg300=0.00 total=100\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+    )
+}
+
+/// Own work runs in user 1000's slice. The root's other children and other users'
+/// slices are external; user 1000's own sessions and the agent's cgroup are not.
+fn psi_host(base: &Path) -> (ProbeRoots, PathBuf) {
+    let proc = base.join("proc");
+    let mount = base.join("cgroups");
+    write(
+        &proc.join("self"),
+        "mountinfo",
+        &format!(
+            "22 11 0:20 / {} rw,nosuid - cgroup2 cgroup rw\n",
+            mount.display()
+        ),
+    );
+    let own = "user.slice/user-1000.slice/user@1000.service/app.slice/agent.scope";
+    write(&proc.join("self"), "cgroup", &format!("0::/{own}\n"));
+    write(&proc.join("pressure"), "cpu", &pressure(70.0));
+    for (path, avg10) in [
+        ("system.slice", 35.0),
+        ("init.scope", 5.0),
+        ("user.slice/user-1001.slice", 12.0),
+        ("user.slice", 90.0),
+        ("user.slice/user-1000.slice", 88.0),
+        ("user.slice/user-1000.slice/session-2.scope", 80.0),
+        ("user.slice/user-1000.slice/user@1000.service", 92.0),
+        (own, 95.0),
+    ] {
+        write(&mount.join(path), "cpu.pressure", &pressure(avg10));
+    }
+    (
+        ProbeRoots {
+            proc,
+            sys: base.join("sys"),
+        },
+        mount,
+    )
+}
+
+/// FR-072: external PSI is the highest `some` avg10 of the cgroups outside own
+/// work's user slice; own and system-wide pressure are shown, never external.
+#[test]
+fn external_cpu_pressure_reads_only_cgroups_outside_own_user_slice() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let (roots, mount) = psi_host(&base);
+    let before = fs::read_to_string(mount.join("system.slice/cpu.pressure")).unwrap();
+    let pressure = cedegrid::kernel::cpu_pressure(&roots, None);
+    assert_eq!(
+        pressure.status,
+        CpuPressureStatus::Available,
+        "{}",
+        pressure.detail
+    );
+    assert_eq!(pressure.external_some_avg10, Some(35.0));
+    assert_eq!(pressure.external_cgroups, 3);
+    assert_eq!(pressure.own_some_avg10, Some(95.0));
+    assert_eq!(pressure.system_some_avg10, Some(70.0));
+    assert_eq!(
+        fs::read_to_string(mount.join("system.slice/cpu.pressure")).unwrap(),
+        before
+    );
+    // The collector carries it in the kernel snapshot.
+    let mut collector = KernelCollector::inspect_at(KernelConfig::default(), roots);
+    let snapshot = collector.sample();
+    assert_eq!(
+        snapshot.cpu_pressure.map(|p| p.external_some_avg10),
+        Some(Some(35.0))
+    );
+}
+
+/// Without per-cgroup PSI, system-wide pressure cannot tell own from external
+/// waiting, so it is no external evidence.
+#[test]
+fn only_system_wide_pressure_is_no_external_evidence() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let (roots, mount) = psi_host(&base);
+    for path in ["system.slice", "init.scope", "user.slice/user-1001.slice"] {
+        fs::remove_file(mount.join(path).join("cpu.pressure")).unwrap();
+    }
+    let pressure = cedegrid::kernel::cpu_pressure(&roots, None);
+    assert_eq!(pressure.status, CpuPressureStatus::SystemOnly);
+    assert_eq!(pressure.external_some_avg10, None);
+    assert_eq!(pressure.system_some_avg10, Some(70.0));
+}
+
+/// Unreadable or malformed pressure, and a host without PSI, add no evidence.
+#[test]
+fn unreadable_or_malformed_pressure_is_unknown() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let (roots, mount) = psi_host(&base);
+    for path in ["system.slice", "init.scope", "user.slice/user-1001.slice"] {
+        write(&mount.join(path), "cpu.pressure", "some avg10=oops\n");
+    }
+    let pressure = cedegrid::kernel::cpu_pressure(&roots, None);
+    assert_eq!(pressure.status, CpuPressureStatus::Unknown);
+    assert_eq!(pressure.external_some_avg10, None);
+    let bare = base.join("bare");
+    write(&bare.join("proc/self"), "mountinfo", "");
+    write(&bare.join("proc/self"), "cgroup", "0::/\n");
+    let pressure = cedegrid::kernel::cpu_pressure(
+        &ProbeRoots {
+            proc: bare.join("proc"),
+            sys: bare.join("sys"),
+        },
+        None,
+    );
+    assert_eq!(pressure.status, CpuPressureStatus::Unknown);
+    assert_eq!(pressure.external_some_avg10, None);
+    assert_eq!(pressure.system_some_avg10, None);
+}
+
+/// T141 native gate: on an authorized Linux host, external and own CPU pressure
+/// are read without writing anything.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "not tested: requires an authorized Linux host with PSI (CEDEGRID_TEST_PSI=1)"]
+fn native_external_cpu_pressure_is_read() {
+    assert!(
+        std::env::var_os("CEDEGRID_TEST_PSI").is_some(),
+        "explicit CEDEGRID_TEST_PSI=1 is required"
+    );
+    let pressure = cedegrid::kernel::cpu_pressure(&ProbeRoots::default(), None);
+    println!(
+        "status {:?}, external cgroups {}, external {:?}, own {:?}, system {:?}: {}",
+        pressure.status,
+        pressure.external_cgroups,
+        pressure.external_some_avg10,
+        pressure.own_some_avg10,
+        pressure.system_some_avg10,
+        pressure.detail
+    );
+    assert_ne!(
+        pressure.status,
+        CpuPressureStatus::Unknown,
+        "{}",
+        pressure.detail
+    );
+}
+
+/// `oom_kill` counts from `/proc/vmstat` and a leaf's `memory.events` (FR-076); a
+/// missing or malformed count is unknown, never zero.
+#[test]
+fn oom_kill_counts_read_from_vmstat_and_memory_events() {
+    use cedegrid::kernel::event_count;
+    let vmstat = "pgfault 1000\noom_kill 3\npgmajfault 7\n";
+    assert_eq!(event_count(vmstat, "oom_kill"), Some(3));
+    let events = "low 0\nhigh 12\nmax 1\noom 1\noom_kill 1\noom_group_kill 0\n";
+    assert_eq!(event_count(events, "oom_kill"), Some(1));
+    assert_eq!(event_count(events, "oom"), Some(1));
+    assert_eq!(event_count("pgfault 1000\n", "oom_kill"), None);
+    assert_eq!(event_count("oom_kill x\n", "oom_kill"), None);
 }

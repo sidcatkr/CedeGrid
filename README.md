@@ -4,62 +4,110 @@ CedeGrid source distribution. See [LICENSE](LICENSE), [release scope](docs/relea
 
 
 CedeGrid runs explicitly selected compute jobs on spare CPU, RAM, and NVIDIA GPU
-capacity. A standalone Rust coordinator and native node agents own scheduling,
+capacity, most usefully on a shared server where other people's processes already run, so
+that no capacity sits idle. Own work runs as fast as it can, and the contention mode says how
+much it gives back when others need capacity: Performance, the default, starts work as plain
+Linux would beside other users' work and is built to finish it sooner than plain Linux does;
+Neutral and Yield First give back more. A standalone Rust coordinator and native node agents own scheduling,
 leases, process supervision, checkpoints, artifacts, and result receipts. Python
 and TypeScript SDKs submit work and provide cooperative worker hooks. Any executable
 that meets the process contract can run; no application framework is required.
 
-Version **0.2.0** introduces the clean `cedegrid` name and TOML configuration.
-Packages are available on [npm](https://www.npmjs.com/package/cedegrid)
-and [PyPI](https://pypi.org/project/cedegrid/), with standalone files in the
-[GitHub release](https://github.com/sidcatkr/CedeGrid/releases/tag/v0.2.0).
-Publication preceded completion of the [qualification checks](docs/release-0.2-gates.json);
-the release notes record known limitations and follow-up fixes.
+Version **0.2.0** introduced the clean `cedegrid` name and TOML configuration, and is the last
+version on npm and PyPI. Later versions ship only as files on
+[GitHub Releases](https://github.com/sidcatkr/CedeGrid/releases), each with its sha256 in
+`SHA256SUMS`; see [moving off npm and PyPI](docs/migration-registries.md).
 Historical measurements in [validation](docs/validation.md) are scoped to their
-recorded versions and do not qualify these new binaries.
+recorded versions and do not qualify newer binaries.
 
 ## Install
 
-Install the CLI and TypeScript SDK with:
+On Linux x86_64 or aarch64, install the command-line tool for your user, with no root, from the
+release you want:
 
 ```sh
-npm install --global cedegrid@0.2.0
-# Or add the SDK and CLI to a project:
-npm install cedegrid@0.2.0
+curl -fsSL https://github.com/sidcatkr/CedeGrid/releases/download/v<version>/install.sh | sh
 ```
 
-Installation works with `--ignore-scripts`. Native binaries are supplied by exact
-version platform packages, without an install-time download or compiler. The SDK
-can also be imported when optional native packages are omitted. Node 22.14+ is
-required by the npm package.
-
-The same SDK and native payloads are also available in [GitHub Packages](https://github.com/users/sidcatkr/packages?repo_name=CedeGrid) under `@sidcatkr`. Configure the scope and authenticate to GitHub Packages before installing:
+Replace `<version>` with the release's version, as the release page shows it. The script
+installs that version into `~/.local/bin/cedegrid`, checks the download against the release's
+`SHA256SUMS` before installing it, and stops with nothing installed when the check fails. It
+refuses to run as root and says when `~/.local/bin` is not on `PATH`. Then:
 
 ```sh
-npm config set @sidcatkr:registry https://npm.pkg.github.com
-npm install @sidcatkr/cedegrid@0.2.0
+cedegrid run python3 train.py
 ```
 
-GitHub Packages requires authentication even for public npm packages; see the
-[GitHub authentication instructions](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-npm-registry#authenticating-to-github-packages).
+No configuration file is needed for that; see [First run](#first-run).
 
-The Python distribution contains the SDK only:
+Other ways to install the same version:
+
+- **Homebrew**, on macOS or Linux: `brew install sidcatkr/cedegrid/cedegrid`. The formula
+  installs the release tarball by its sha256; each release also carries it as `cedegrid.rb`.
+- **Cargo:** `cargo install --locked cedegrid` builds it from source with Rust 1.88 or later and
+  a C compiler.
+- **Release files:** each release has a tarball per platform; check it against `SHA256SUMS`
+  (`sha256sum --check --ignore-missing SHA256SUMS`) and put `cedegrid` on your `PATH`.
+
+The Python and TypeScript SDKs are attached to each release as a wheel and an npm tarball, also
+listed in `SHA256SUMS`. Install them from the downloaded files:
 
 ```sh
-python -m pip install cedegrid==0.2.0
+sha256sum --check --ignore-missing SHA256SUMS
+python -m pip install ./cedegrid-<version>-py3-none-any.whl   # Python 3.10+; 3.10 uses tomli
+npm install ./cedegrid-<version>.tgz                           # Node 22.14+
 ```
 
-Python 3.10+ is supported; Python 3.10 uses `tomli`. Standalone release binaries
-require neither Python nor Node. Source builds need Rust 1.88+ and a C compiler:
+The SDKs need no CLI to be installed beside them, and the CLI needs neither Python nor Node.
+A CLI or SDK already installed from npm or PyPI at 0.2.0 keeps working; see
+[moving off npm and PyPI](docs/migration-registries.md). Source builds need Rust 1.88+ and a C
+compiler:
 
 ```sh
 cargo build --release --locked
 ./target/release/cedegrid --version
 ```
 
-Unpublished candidate files can be installed directly from their wheel/tarball.
-See [release preparation](docs/release.md) for checksums and the isolated npm
-registry check, which uses the original tarball bytes.
+## First run
+
+`cedegrid run` starts work under CedeGrid through your own local agent, and starts that agent
+first when none runs:
+
+```sh
+cedegrid run python3 train.py
+cedegrid run --mode yield_first -- make -j8
+```
+
+It prints whether the run went to your System mode agent or a local one and, when the run is
+tracked rather than contained, one line saying why. Then it shows the output. Ctrl-C once stops
+the run and shows it drain, a second time ends it at once, and a third time leaves the viewer
+while the agent finishes the stop. With `-d` the run continues in the background:
+
+```sh
+cedegrid run -d python3 train.py
+cedegrid ps              # your runs: state, control level, modes, CPU, RAM, GPU, step and reason
+cedegrid logs RUN -f     # the run's output; leaving the viewer does not affect the run
+cedegrid top             # host resources, your runs and the reason for each step, live
+cedegrid stop RUN        # drain, then end; --force ends it at once
+```
+
+Every command takes `--json`. CedeGrid refuses to run as root: run each command as your own
+user, without `sudo`.
+
+Settings for one script go in `./cedegrid.toml`, written by `cedegrid setup train.py` or by
+`--save` on a run. A flag on the command line wins over that entry, the entry over the host's
+setup, and the setup over the built-in default. `cedegrid run --explain python3 train.py`
+prints each value the run uses and where it comes from before starting it; `--explain` with no
+command prints them and starts nothing. `cedegrid doctor` checks the host and gives a fix for
+each failed check, including the control level runs get here; with no configuration file it
+checks the settings `run` uses.
+
+When `ps` or `top` says a run is bottlenecked on one thread, the run keeps one core busy and
+leaves most of its other granted cores idle. `--threads auto` sets `OMP_NUM_THREADS`,
+`MKL_NUM_THREADS` and `OPENBLAS_NUM_THREADS` to the granted core count when the cause is one of
+those variables set to 1. When the work is many independent pieces, such as one input file or
+one parameter set each, submit them as separate tasks, with the SDKs or one `cedegrid run` each,
+instead of one run that loops over them.
 
 ## Build and use
 
@@ -81,6 +129,42 @@ Node, coordinator, agent, and client configuration are TOML 1.0 with
 Relative paths resolve against the canonical configuration file directory.
 Configuration performs no environment interpolation or shell expansion. Jobs,
 RPC messages, worker context, checkpoint metadata, and results remain JSON.
+
+## Set up a node
+
+On a terminal, `setup` opens a keyboard interface:
+
+```sh
+cedegrid --config cedegrid.toml setup
+```
+
+Up and Down move, Space selects, Enter confirms, and Esc, `q` or Ctrl-C cancel without
+writing. Each option shows its consequence on this host. Setup starts from the current file
+and edits only the settings it manages, keeping comments and other settings byte for byte.
+It covers the role, the default mode and each resource's mode, the node cap, the RAM and GPU
+memory floors, the margins of each mode, the Guaranteed hint deadline and two tolerances.
+Without a terminal it never prompts, and the same choices come from flags:
+
+```sh
+cedegrid --config cedegrid.toml setup --non-interactive --json --role node \
+  --default-mode neutral --mode gpu_memory=yield_first --ram-floor-mib 16384 \
+  --margin cpu.neutral=7 --set gpu_memory.noise_tolerance_mib=128
+```
+
+The flags are `--role`, `--default-mode`, `--mode RESOURCE=MODE`, `--max-mode`,
+`--ram-floor-mib`, `--gpu-floor-mib`, `--margin RESOURCE.MODE=PERCENT`,
+`--guaranteed-hint-deadline-s`, `--set RESOURCE.KEY=VALUE` and `--acknowledge-caution`.
+Client and coordinator files take `--endpoint`, `--listen`, `--state-dir`,
+`--operator-fingerprint` and the TLS paths instead. The exit status is 0 when the file is
+written or unchanged, 2 for a missing or invalid choice, 3 for an unacknowledged caution
+option, 4 when the result does not load, and 130 when cancelled.
+
+`[caution]` marks an option that lets own work hold more capacity within the floors: a floor
+below twice its minimum, a margin below its default, and a detection setting beyond its
+default. Performance is the default mode and no caution option. In the interface it needs a separate confirmation, and with flags
+`--acknowledge-caution` naming the option. The choice is recorded in
+`contention.acknowledge_caution`. See [guarantees](docs/guarantees.md) for what each mode,
+floor and caution option does, and `cedegrid setup --help` for every flag.
 
 ## Select which work is managed
 
@@ -148,25 +232,26 @@ help deploy or tunnel the service, but is not part of job semantics.
 |---|---|---|
 | Linux GNU x86_64 / ARM64 | Coordinator, execution, CLI, SDKs | glibc 2.35, kernel 5.15 |
 | macOS Intel / Apple Silicon | Coordinator, native execution, CLI, SDKs | macOS 14 |
-| Windows x86_64 | Client CLI and SDKs | Windows 11 24H2 |
 | NVIDIA GPU | Optional NVML observation and controlled execution | Compatible NVIDIA driver/NVML, fresh activity and memory evidence, and verified release of owned contexts |
 
 This is the target matrix; consult the gate manifest for actual qualification.
 GPU admission depends on detected capabilities and current activity. Specific
 GPU models used in validation are recorded in the evidence rather than defining
-minimum hardware requirements. The Windows native npm package is currently
-unavailable because npm rejected its name through spam detection; the SDK and
-standalone release files remain separate distribution options.
-Windows execution, agents, recovery, and storage mutation are refused before
-initialization. macOS uses a verified direct-child fallback. Linux pidfd, delegated
+minimum hardware requirements. Release 0.3.0 has no Windows build.
+macOS uses a verified direct-child fallback. Linux pidfd, delegated
 cgroup v2 controls, CPU affinity, and PSI require runtime capability evidence.
 
 Durable coordinator storage requires a qualified local filesystem. An explicitly
 selected replayable burst-agent profile can use weaker storage with authenticated
 recovery and retained uncertain reservations. `doctor` never treats that as strict
 durability. GPU sharing is best effort and does not guarantee an external allocation
-or performance. Hostile-code isolation, arbitrary descendants, hard VRAM partitioning,
-and unqualified optional controls are outside the support claim. See
+or performance. On a time-sliced GPU, CedeGrid relies on the driver's time-slicing. In Yield
+First and Neutral, while own jobs hold more processes than their share of the busy ones and
+another user wants its slices, whole own tasks are paused down to that share; a single job is
+never paused for it, and no duty cycle runs. Own work that was on the device before another user
+keeps at least half of it. This rests on the driver giving busy contexts equal slices, and MPS
+and MIG devices keep the measured path. Hostile-code isolation, arbitrary descendants, hard VRAM
+partitioning, and unqualified optional controls are outside the support claim. See
 [guarantees](docs/guarantees.md).
 
 ## Local execution boundary
@@ -181,13 +266,33 @@ cedegrid --config /path/to/test-node.toml supervise /path/to/job.json
 cedegrid --config /path/to/test-node.toml executions
 ```
 
-Rootless v1 supports a single-process command with `single_process: true` and
-`no_escape: true`, or explicitly mediated children created through the Python or TypeScript SDK's
-`spawn_managed` with a configured `managed_child_limit`. Arbitrary forks, background
-children and daemonization are outside the contract. Every mediated child has its
-own verified handle and durable launch barrier; a leader handle is not containment.
-Agent-managed stdout/stderr retain bounded 4 MiB prefixes per stream while excess
-output is drained. Standalone `supervise` retains its original stream behavior.
+On Linux a rootless run is its command and every process it forks that stays in its family.
+The supervisor is the run's child subreaper, and a forked descendant whose parent chain,
+liveness and user and group IDs check out joins the run's verified family. The family is
+measured as own work (CPU summed over its members, memory by their summed proportional set
+size, GPU per process) and stepped together: a stop reaches every member, those forked during
+it included. PyTorch's `DataLoader` with `num_workers` above 0 and Python `multiprocessing`
+work this way. A descendant that fails a check, for example after running a setuid program,
+or that is past the bound of 256 members, is reported as `single_process_violated` with its
+count and reason and is never acted on. Elsewhere a run is a single process
+(`single_process: true`) or has children created through the Python or TypeScript SDK's
+`spawn_managed` with a configured `managed_child_limit`; forks there are outside the
+contract and reported the same way. Every mediated child has its own verified handle and
+durable launch barrier; a leader handle is not containment.
+
+A run ends when its leader exits. Members still alive then get SIGTERM, then SIGKILL after
+`term_grace_ms`, in both classes, and the outcome counts them as `members_ended`. So a job
+script that starts a server in the background (`server & ...`) ends it with the script, and
+a script that starts work in the background must end with `wait`, or it exits at once and
+its work is ended with it. A process meant to outlive its run is started as its own run. A
+drain signals the leader first, so the workload can stop its own workers; members still
+alive after the grace get SIGKILL. Processes outside the family outlive the run, and in Full
+they keep its cgroup leaf nonempty. In Tracked, a helper that starts and exits between two
+discoveries is not counted as own CPU. Under the subreaper an orphan's `getppid()` is the
+supervisor, not 1.
+Agent-managed stdout/stderr keep their latest output per stream in log files that rotate
+at `logs.max_bytes` (64 MiB), `logs.keep` (3) of them, and the pipes are always drained.
+Standalone `supervise` retains its original stream behavior.
 GPU execution requires fresh NVML attribution and post-exit release confirmation;
 missing or ambiguous telemetry refuses release. Hardware behavior remains a native
 validation gate.
@@ -197,7 +302,16 @@ expiry. Agent-managed supervisors receive fenced authority updates and independe
 enforce authorized deadlines. Guaranteed commands retain their configured continuity
 contract on coordinator disconnection. A dead supervisor cannot enforce its own
 deadlines: surviving or uncertain reservations remain charged until verified
-reconciliation, without adopting or signaling a persisted numeric PID.
+reconciliation, without adopting or signaling a persisted numeric PID. Its parent-death
+signal (SIGKILL for Opportunistic work, SIGCONT for Guaranteed work) reaches only the leader
+and SDK children. In Full the run's other members stay in its leaf, kept for
+reconciliation. In Tracked the agent recovers them from the family it recorded: as soon as
+it sees the supervisor gone, or when it next starts, it re-opens each recorded process by
+its identity and continues Guaranteed members or ends Opportunistic ones. A process whose
+start time or IDs no longer match the record is never signalled. A member the supervisor
+found and stopped in the instant it died can be missed and stays stopped until an agent
+runs. The workload runs in a session of its own, so a supervisor's death never hangs it up,
+and `supervise` at a terminal drains its run on Ctrl-C.
 
 Cgroup settings require an existing explicitly delegated subtree and authorized
 control names. Missing required controls fail before user execution. Nonempty cgroups

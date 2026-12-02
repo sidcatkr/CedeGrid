@@ -36,6 +36,12 @@ impl Drop for FailureEvidence {
                 "retained_failed_service_evidence={}",
                 directory.keep().display()
             );
+        } else if let Some(directory) = &self.0
+            && let Ok(control) = cedegrid::namespace::control_dir_for(directory.path())
+            && control.exists()
+        {
+            // The namespace control directory beside the state root goes with it.
+            let _ = std::fs::remove_dir_all(control);
         }
     }
 }
@@ -344,7 +350,9 @@ fn node_config(
     config.cpu.reserve_physical_cores = 0;
     config.ram.reserve_mib = 0;
     config.ram.reserve_percent = 0;
-    config.gpu.scale_up_cooldown_ms = 0;
+    config.gpu.scale_up_cooldown_ms = Some(0);
+    config.contention.cpu.scale_up_cooldown_ms = Some(0);
+    config.contention.ram.scale_up_cooldown_ms = Some(0);
     // Constrained Linux validation can use the normal 500ms observation cadence.
     // The 50ms fixture default leaves only 150ms before a sample is stale; an
     // ARM VM's synchronous launch preparation can exceed that interval. Keep

@@ -29,7 +29,7 @@ from cedegrid import Client,sha256_file,command_task
 from make_test_pki import generate as generate_pki
 from soak import AllocationLedger
 from validation_runtime import OwnedProcess,atomic_json,inside_home,home_executable,local_guard
-from runtime_config import atomic_runtime_config
+from runtime_config import atomic_runtime_config, scale_up_cooldowns
 
 
 def stress_cpu_scope():
@@ -281,6 +281,7 @@ def run(args):
             'execution':{'enabled':True,'prepare_timeout_ms':10000,'admission_timeout_ms':30000},
             'monitor':{'interval_ms':500},'cpu':{'reserve_physical_cores':0 if profile['name']=='docker-cpu' else 1,'nice':10},
             'ram':{'reserve_mib':16384 if stress else 1024,'reserve_percent':10},'gpu':{'scale_up_cooldown_ms':3000 if stress else 0},
+            'contention':scale_up_cooldowns(3000 if stress else 0),
             'lifecycle':{'drain_timeout_ms':3000,'term_grace_ms':2000,'heartbeat_interval_ms':2000,'allocation_lease_ms':10000},
             'cgroup':{'enabled':False}}, 'node')
         doctor=subprocess.run([str(binary),'--config',str(output/'node.toml'),'doctor'],capture_output=True,text=True,check=True,timeout=30,env=env)
@@ -319,7 +320,7 @@ def run(args):
                 tick();record=next(value for value in last_status['tasks'] if value['task_id']==command_id)
                 allocation=ledger.allocations.get(record.get('assignment_id'))
                 if record['status']=='completed' and allocation and allocation['phase']=='released':break
-                if record['status']=='needs_reconciliation' or time.monotonic()>deadline:
+                if record['status'] in ('needs_reconciliation','cancelled') or time.monotonic()>deadline:
                     raise RuntimeError('ordinary real command failed or exceeded120s; retain its allocation for reconciliation')
             receipt=client.result(command_id)
             if receipt is None:raise RuntimeError('ordinary real command lacks accepted result receipt')

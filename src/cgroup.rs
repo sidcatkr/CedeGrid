@@ -5,19 +5,22 @@
 //! never enables controllers, changes ancestors, moves existing processes, or
 //! treats RAM controls as GPU memory enforcement. Linux runtime behavior must be
 //! verified on an authorized Linux host; fixture tests are not runtime evidence.
+use crate::contention::{ResourceKey, ResourceKind, StepRequest, YieldStep};
 use crate::execution_model::{
-    ControlEvidence, GateSetup, LaunchBackend, LaunchRequest, ProcessIdentity,
+    Actuator, ActuatorSettings, AllocationClass, ControlEvidence, Family, GateSetup, LaunchBackend,
+    LaunchRequest, ProcessIdentity,
 };
-#[cfg(any(target_os = "linux", test))]
-use anyhow::Context;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 const MIB: u64 = 1024 * 1024;
+/// How often a held RAM cap is checked for throttling without freeing memory.
+const RAM_CAP_CHECK: Duration = Duration::from_millis(100);
 const WRITABLE_CONTROLS: &[&str] = &[
     "cgroup.procs",
     "cpu.weight",
@@ -25,7 +28,14 @@ const WRITABLE_CONTROLS: &[&str] = &[
     "memory.high",
     "memory.max",
     "cgroup.kill",
+    "cgroup.freeze",
 ];
+/// Controls that runtime yield steps write, when the operator authorizes them. A
+/// RAM cap is `memory.high` only; `memory.max`, `memory.low` and `memory.min` are
+/// never runtime steps, and `cpu.max` is a launch setting only: CPU takes no rate cap (FR-089).
+const RUNTIME_CONTROLS: &[&str] = &["cpu.weight", "cgroup.freeze", "memory.high"];
+/// How often a frozen leaf's members are read, so a process that joins is thawed within this.
+const FROZEN_MEMBER_CHECK: Duration = Duration::from_millis(50);
 
 /// CPU bandwidth is a quota per period, unlike the relative `cpu.weight`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +142,23 @@ impl CgroupConfig {
         Ok(())
     }
 
+    /// Controls a successfully prepared backend applies: launch settings and the
+    /// authorized runtime-step controls. Observations such as PSI are never controls.
+    pub fn advertised_controls(&self) -> Vec<String> {
+        let mut controls: BTreeSet<String> = self
+            .settings()
+            .into_iter()
+            .map(|(control, _)| control.to_owned())
+            .collect();
+        controls.extend(
+            RUNTIME_CONTROLS
+                .iter()
+                .filter(|control| self.authorized_controls.iter().any(|c| c == *control))
+                .map(|control| (*control).to_owned()),
+        );
+        controls.into_iter().collect()
+    }
+
     fn require_authorized(&self, control: &str) -> Result<()> {
         ensure!(
             self.authorized_controls.iter().any(|c| c == control),
@@ -158,6 +185,59 @@ impl CgroupConfig {
     }
 }
 
+/// `<mode>-<job>` for a job's leaf name, from the job's RAM mode and its task ID, when both can
+/// be named: System mode's broker reads them back to mark and move the job. `None` keeps the
+/// plain random name.
+pub fn leaf_label(request: &LaunchRequest) -> Option<String> {
+    let mode = request
+        .contention
+        .as_ref()?
+        .modes
+        .get(&ResourceKind::Ram)?
+        .name();
+    let job = &request.task_id;
+    let plain = !job.is_empty()
+        && job.len() <= 128
+        && job
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    plain.then(|| format!("{mode}-{job}"))
+}
+
+/// The jobs' delegated root inside System mode's ordinary unit (005 T023), when the agent runs
+/// there: its own cgroup is `cedegrid-u<uid>.service` (or that unit's `agent` leaf) in
+/// `user-<uid>.slice` or `cedegrid.slice`, the broker's marker is in its environment, and the
+/// unit's directory belongs to the user. Anything else is refused.
+pub fn system_unit_jobs_root(
+    self_cgroup: &str,
+    uid: u32,
+    marker: Option<&str>,
+    mount: &Path,
+    owner_of: impl Fn(&Path) -> Option<u32>,
+) -> Result<PathBuf> {
+    ensure!(
+        marker == Some(format!("ordinary:{uid}").as_str()),
+        "not started by the System mode broker for this user"
+    );
+    let unit = format!("cedegrid-u{uid}.service");
+    let unit_path = self_cgroup.strip_suffix("/agent").unwrap_or(self_cgroup);
+    let placements = [
+        format!("/user.slice/user-{uid}.slice/{unit}"),
+        format!("/cedegrid.slice/{unit}"),
+    ];
+    ensure!(
+        placements.iter().any(|placement| placement == unit_path),
+        "cgroup {self_cgroup} is not this user's System mode unit"
+    );
+    let unit_dir = mount.join(unit_path.trim_start_matches('/'));
+    ensure!(
+        owner_of(&unit_dir) == Some(uid),
+        "{} is not delegated to user ID {uid}",
+        unit_dir.display()
+    );
+    Ok(unit_dir.join("jobs"))
+}
+
 fn validate_absolute_path(path: &Path) -> Result<()> {
     ensure!(
         path.is_absolute() && path != Path::new("/"),
@@ -180,10 +260,16 @@ fn validate_absolute_path(path: &Path) -> Result<()> {
 }
 
 /// Readback uses the canonical kernel representation, not string substrings.
-#[cfg(any(target_os = "linux", test))]
 fn canonical_control(name: &str, value: &str) -> Result<String> {
     let fields: Vec<&str> = value.split_whitespace().collect();
     match name {
+        "cgroup.freeze" => {
+            ensure!(
+                fields.len() == 1 && matches!(fields[0], "0" | "1"),
+                "invalid cgroup.freeze readback"
+            );
+            Ok(fields[0].into())
+        }
         "cpu.weight" => {
             ensure!(fields.len() == 1, "invalid cpu.weight readback");
             Ok(fields[0].parse::<u16>()?.to_string())
@@ -209,6 +295,815 @@ fn canonical_control(name: &str, value: &str) -> Result<String> {
     }
 }
 
+/// A cgroup limit: `max` or a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    Max,
+    Value(u64),
+}
+
+impl std::str::FromStr for Limit {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        match value.trim() {
+            "max" => Ok(Limit::Max),
+            number => Ok(Limit::Value(number.parse()?)),
+        }
+    }
+}
+
+impl std::fmt::Display for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Limit::Max => f.write_str("max"),
+            Limit::Value(value) => write!(f, "{value}"),
+        }
+    }
+}
+
+/// The files of one workload leaf, for runtime step writes.
+pub trait LeafIo {
+    /// Whether this is still the leaf created for the allocation.
+    fn same_leaf(&self) -> Result<bool>;
+    fn read(&self, control: &str) -> Result<String>;
+    fn write(&self, control: &str, value: &str) -> Result<()>;
+    /// The host's swap, in bytes.
+    fn host_swap_bytes(&self) -> Result<u64> {
+        let meminfo = std::fs::read_to_string("/proc/meminfo")?;
+        meminfo
+            .lines()
+            .find_map(|line| line.strip_prefix("SwapTotal:"))
+            .and_then(|rest| rest.split_whitespace().next())
+            .context("no SwapTotal in /proc/meminfo")?
+            .parse::<u64>()
+            .map(|kib| kib.saturating_mul(1024))
+            .map_err(Into::into)
+    }
+}
+
+/// The lowest `memory.high` a RAM cap sets: what the leaf cannot reclaim, its
+/// unevictable memory and, without swap, its anonymous memory, plus the noise
+/// tolerance. A lower limit would only stall the job and free nothing.
+pub fn ram_cap_floor_bytes(stat: &str, swap: bool, noise_bytes: u64) -> Result<u64> {
+    let field = |name: &str| -> Result<u64> {
+        stat.lines()
+            .find_map(|line| {
+                let mut parts = line.split_whitespace();
+                (parts.next() == Some(name)).then(|| parts.next()).flatten()
+            })
+            .with_context(|| format!("memory.stat has no {name}"))?
+            .parse::<u64>()
+            .map_err(Into::into)
+    };
+    let anon = if swap { 0 } else { field("anon")? };
+    Ok(field("unevictable")?
+        .saturating_add(anon)
+        .saturating_add(noise_bytes))
+}
+
+/// The `high` count of `memory.events`.
+fn memory_high_events(io: &dyn LeafIo) -> Result<u64> {
+    io.read("memory.events")?
+        .lines()
+        .find_map(|line| line.strip_prefix("high "))
+        .context("memory.events has no high count")?
+        .trim()
+        .parse::<u64>()
+        .map_err(Into::into)
+}
+
+fn memory_current(io: &dyn LeafIo) -> Result<u64> {
+    Ok(io.read("memory.current")?.trim().parse::<u64>()?)
+}
+
+/// Write a runtime-step control only while the leaf is unchanged and holds
+/// exactly the verified processes, and only with a matching readback. Unlike
+/// launch settings, the leaf is populated here, so membership replaces emptiness.
+pub fn runtime_write(
+    io: &dyn LeafIo,
+    verified: &BTreeSet<u32>,
+    control: &str,
+    value: &str,
+) -> Result<String> {
+    verify_runtime_target(io, verified, control)?;
+    write_checked(io, control, value)
+}
+
+/// A managed child about to run is in a leaf that holds nothing beyond the leader, the
+/// children verified before it, and itself.
+pub fn check_child_membership(
+    members: &BTreeSet<u32>,
+    family: &BTreeSet<u32>,
+    child: u32,
+) -> Result<()> {
+    ensure!(
+        members.contains(&child),
+        "managed child is not in the workload leaf"
+    );
+    ensure!(
+        members
+            .iter()
+            .all(|pid| *pid == child || family.contains(pid)),
+        "unfamiliar members in the workload leaf; refuse child launch"
+    );
+    Ok(())
+}
+
+fn verify_runtime_target(io: &dyn LeafIo, verified: &BTreeSet<u32>, control: &str) -> Result<()> {
+    ensure!(
+        RUNTIME_CONTROLS.contains(&control),
+        "{control} is not a runtime step control"
+    );
+    ensure!(
+        io.same_leaf()?,
+        "workload leaf was replaced; refuse runtime write"
+    );
+    let members = leaf_members(io)?;
+    ensure!(
+        !verified.is_empty() && members == *verified,
+        "leaf membership differs from the verified processes; refuse runtime write"
+    );
+    Ok(())
+}
+
+fn leaf_members(io: &dyn LeafIo) -> Result<BTreeSet<u32>> {
+    Ok(io
+        .read("cgroup.procs")?
+        .split_whitespace()
+        .map(str::parse::<u32>)
+        .collect::<std::result::Result<BTreeSet<_>, _>>()?)
+}
+
+fn write_checked(io: &dyn LeafIo, control: &str, value: &str) -> Result<String> {
+    io.write(control, value)?;
+    let actual = canonical_control(control, &io.read(control)?)?;
+    ensure!(
+        actual == canonical_control(control, value)?,
+        "{control} readback differs from the requested value"
+    );
+    Ok(actual)
+}
+
+/// Whether `a` restricts more than `b` on a control: a freeze over none, a smaller CPU quota
+/// per period or weight, a lower memory limit; `max` is the loosest (FR-078).
+fn tighter(control: &str, a: &str, b: &str) -> Result<bool> {
+    let (a, b) = (
+        canonical_control(control, a)?,
+        canonical_control(control, b)?,
+    );
+    let limit = |value: &str| -> Result<Option<u128>> {
+        Ok(match value {
+            "max" => None,
+            bytes => Some(bytes.parse()?),
+        })
+    };
+    Ok(match control {
+        "cgroup.freeze" => a == "1" && b == "0",
+        "cpu.weight" => a.parse::<u16>()? < b.parse::<u16>()?,
+        "memory.high" | "memory.max" => match (limit(&a)?, limit(&b)?) {
+            (Some(a), Some(b)) => a < b,
+            (Some(_), None) => true,
+            _ => false,
+        },
+        "cpu.max" => {
+            let share = |value: &str| -> Result<Option<(u128, u128)>> {
+                let (quota, period) = value.split_once(' ').context("invalid cpu.max")?;
+                Ok(limit(quota)?.map(|quota| (quota, period.parse().unwrap_or(1))))
+            };
+            match (share(&a)?, share(&b)?) {
+                (Some((qa, pa)), Some((qb, pb))) => qa * pb < qb * pa,
+                (Some(_), None) => true,
+                _ => false,
+            }
+        }
+        _ => bail!("{control} is not a runtime step control"),
+    })
+}
+
+/// A plain directory standing in for a leaf in non-native tests. It performs
+/// no cgroup v2 checks and is never used for a real allocation.
+#[cfg(unix)]
+pub struct DirectoryLeaf {
+    path: PathBuf,
+    identity: (u64, u64),
+    host_swap: u64,
+}
+
+#[cfg(unix)]
+impl DirectoryLeaf {
+    pub fn open(path: &Path) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(path)?;
+        ensure!(metadata.is_dir(), "leaf fixture must be a directory");
+        Ok(Self {
+            path: path.to_owned(),
+            identity: (metadata.dev(), metadata.ino()),
+            host_swap: 0,
+        })
+    }
+
+    /// The host swap this fixture reports; none unless set.
+    pub fn with_host_swap(mut self, bytes: u64) -> Self {
+        self.host_swap = bytes;
+        self
+    }
+
+    fn file(&self, control: &str) -> Result<PathBuf> {
+        ensure!(
+            !control.contains('/') && control != "." && control != "..",
+            "invalid control file name"
+        );
+        Ok(self.path.join(control))
+    }
+}
+
+#[cfg(unix)]
+impl LeafIo for DirectoryLeaf {
+    fn same_leaf(&self) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == self.identity))
+    }
+    fn read(&self, control: &str) -> Result<String> {
+        Ok(std::fs::read_to_string(self.file(control)?)?)
+    }
+    fn write(&self, control: &str, value: &str) -> Result<()> {
+        Ok(std::fs::write(self.file(control)?, value)?)
+    }
+    fn host_swap_bytes(&self) -> Result<u64> {
+        Ok(self.host_swap)
+    }
+}
+
+/// A RAM cap in effect, and what the ineffective-cap check compares against.
+struct RamCap {
+    mib: u64,
+    /// The cap sits above its target, so it only stops growth.
+    growth_stop: bool,
+    high_events: u64,
+    current: u64,
+    throttled_since: Option<Instant>,
+}
+
+/// Runtime steps through authorized delegated controls (research R4), with the
+/// rootless mechanisms as fallback for steps whose control is not authorized
+/// or whose write is refused.
+pub struct CgroupActuator<L: LeafIo> {
+    leaf: L,
+    authorized: BTreeSet<String>,
+    class: AllocationClass,
+    /// Launch values restored when a step reverses.
+    weight: String,
+    fallback: crate::actuation::RootlessActuator,
+    written: std::collections::BTreeMap<ResourceKind, BTreeSet<&'static str>>,
+    detail: Option<String>,
+    /// The launch `memory.high`, which a RAM cap never exceeds and reversal restores.
+    memory_high: String,
+    requested_ram_mib: u64,
+    ram_noise_bytes: u64,
+    ram_calm_window: Duration,
+    ram_cap: Option<RamCap>,
+    /// Why the RAM cap step is unavailable for this allocation, as a catalog code.
+    ram_refused: Option<&'static str>,
+    /// Resources a release could not restore, retried in every phase (FR-078).
+    retry_restore: BTreeSet<ResourceKind>,
+    /// Consecutive unreadable member lists while a recorded freeze holds (FR-078).
+    members_unreadable: u8,
+}
+
+impl<L: LeafIo> CgroupActuator<L> {
+    pub fn new(leaf: L, config: &CgroupConfig, settings: &ActuatorSettings) -> Self {
+        Self {
+            leaf,
+            authorized: config.authorized_controls.iter().cloned().collect(),
+            class: settings.class,
+            // Without a launch setting the leaf keeps the kernel default weight.
+            weight: config
+                .cpu_weight
+                .map_or_else(|| "100".into(), |weight| weight.to_string()),
+            fallback: crate::actuation::RootlessActuator::new(settings),
+            written: Default::default(),
+            detail: None,
+            memory_high: config
+                .memory_high_mib
+                .map_or_else(|| "max".into(), |mib| mib.saturating_mul(MIB).to_string()),
+            requested_ram_mib: settings.requested.ram_mib,
+            ram_noise_bytes: settings.ram_noise_tolerance_mib.saturating_mul(MIB),
+            ram_calm_window: settings.ram_calm_window,
+            ram_cap: None,
+            ram_refused: None,
+            retry_restore: BTreeSet::new(),
+            members_unreadable: 0,
+        }
+    }
+
+    fn authorized(&self, control: &str) -> bool {
+        self.authorized.contains(control)
+    }
+
+    fn write(
+        &mut self,
+        family: &dyn Family,
+        kind: ResourceKind,
+        control: &'static str,
+        value: &str,
+    ) -> Result<()> {
+        let verified = family.identities().iter().map(|id| id.pid).collect();
+        verify_runtime_target(&self.leaf, &verified, control)?;
+        // Recorded before the write: a failed readback may still have changed it.
+        self.written.entry(kind).or_default().insert(control);
+        write_checked(&self.leaf, control, value)?;
+        Ok(())
+    }
+
+    /// Return this resource's controls to their launch values. A freeze another
+    /// resource still holds stays; a refused restore stays recorded for a retry.
+    fn restore(&mut self, family: &dyn Family, kind: ResourceKind) -> Result<()> {
+        let verified: BTreeSet<u32> = family.identities().iter().map(|id| id.pid).collect();
+        let mut kept = BTreeSet::new();
+        let mut result = Ok(());
+        for control in self.written.remove(&kind).unwrap_or_default() {
+            if self.written.values().any(|held| held.contains(control)) {
+                continue;
+            }
+            let value = match control {
+                "cpu.weight" => self.weight.clone(),
+                "memory.high" => self.memory_high.clone(),
+                _ => "0".into(),
+            };
+            if let Err(error) = self.restore_control(&verified, control, &value) {
+                kept.insert(control);
+                result = Err(error);
+            }
+        }
+        if !kept.is_empty() {
+            self.written.insert(kind, kept);
+        } else if kind == ResourceKind::Ram {
+            self.ram_cap = None;
+        }
+        result
+    }
+
+    /// Return one control this actuator wrote to its launch value. Lifting what it restricted
+    /// itself acts on nothing it did not restrict, so it needs only the same leaf, whatever its
+    /// members; a launch value tighter than the one in place is a new restriction, which the
+    /// members must be verified for (FR-078, Principle I).
+    fn restore_control(
+        &self,
+        verified: &BTreeSet<u32>,
+        control: &'static str,
+        launch: &str,
+    ) -> Result<()> {
+        ensure!(
+            self.leaf.same_leaf()?,
+            "workload leaf was replaced; refuse restore"
+        );
+        let current = canonical_control(control, &self.leaf.read(control)?)?;
+        if current == canonical_control(control, launch)? {
+            return Ok(());
+        }
+        if tighter(control, launch, &current)? {
+            runtime_write(&self.leaf, verified, control, launch)?;
+        } else {
+            write_checked(&self.leaf, control, launch)?;
+        }
+        Ok(())
+    }
+
+    /// Cap RAM through `memory.high`, never below what the leaf can reclaim, below
+    /// a Guaranteed request, or above the launch limit. A refused write or readback
+    /// makes the cap unavailable for this allocation.
+    fn cap_ram(&mut self, family: &dyn Family, target: Option<u64>) -> Result<()> {
+        let target_bytes = target.unwrap_or(0).saturating_mul(MIB);
+        let planned = (|| -> Result<(u64, u64)> {
+            let swap = self
+                .leaf
+                .read("memory.swap.max")
+                .map_or(true, |value| value.trim() != "0")
+                && self.leaf.host_swap_bytes().unwrap_or(0) > 0;
+            let floor =
+                ram_cap_floor_bytes(&self.leaf.read("memory.stat")?, swap, self.ram_noise_bytes)?;
+            let guaranteed = if self.class == AllocationClass::Guaranteed {
+                self.requested_ram_mib.saturating_mul(MIB)
+            } else {
+                0
+            };
+            let mut bytes = target_bytes.max(floor).max(guaranteed);
+            if let Ok(Limit::Value(launch)) = self.memory_high.parse::<Limit>() {
+                bytes = bytes.min(launch);
+            }
+            Ok((bytes.div_ceil(MIB).saturating_mul(MIB), floor))
+        })();
+        let result = planned.and_then(|(bytes, floor)| {
+            self.write(family, ResourceKind::Ram, "memory.high", &bytes.to_string())?;
+            self.ram_cap = Some(RamCap {
+                mib: bytes / MIB,
+                growth_stop: floor > target_bytes && bytes > target_bytes,
+                high_events: memory_high_events(&self.leaf)?,
+                current: memory_current(&self.leaf)?,
+                throttled_since: None,
+            });
+            Ok(())
+        });
+        if let Err(error) = result {
+            self.ram_refused = Some("ram_cap_refused");
+            // A write that took effect before its readback failed must not stay: a restore
+            // that fails too is reported and goes again on each tick.
+            if let Err(restore) = self.restore(family, ResourceKind::Ram) {
+                self.retry_restore.insert(ResourceKind::Ram);
+                return Err(error.context(format!(
+                    "memory.high could not be restored and is retried: {restore:#}"
+                )));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// A cap that keeps throttling for a calm window while usage does not fall by
+    /// the noise tolerance frees nothing: raise it to current usage, so it only
+    /// stops growth, and leave the rest to the hint.
+    fn check_ram_cap(&mut self, family: &dyn Family) -> Result<()> {
+        if self.ram_refused.is_some() {
+            return Ok(());
+        }
+        let Some(cap) = self.ram_cap.as_mut() else {
+            return Ok(());
+        };
+        let high = memory_high_events(&self.leaf)?;
+        let current = memory_current(&self.leaf)?;
+        let throttled = high > cap.high_events;
+        cap.high_events = high;
+        if current.saturating_add(self.ram_noise_bytes) <= cap.current || !throttled {
+            if current.saturating_add(self.ram_noise_bytes) <= cap.current {
+                cap.current = current;
+            }
+            cap.throttled_since = None;
+            return Ok(());
+        }
+        let since = *cap.throttled_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < self.ram_calm_window {
+            return Ok(());
+        }
+        let raised = current.div_ceil(MIB).max(cap.mib);
+        self.write(
+            family,
+            ResourceKind::Ram,
+            "memory.high",
+            &raised.saturating_mul(MIB).to_string(),
+        )?;
+        if let Some(cap) = self.ram_cap.as_mut() {
+            cap.mib = raised;
+            cap.growth_stop = true;
+        }
+        self.ram_refused = Some("ram_cap_ineffective");
+        self.detail = Some(format!(
+            "ram_cap_ineffective: memory.high throttled for {} ms without freeing {} MiB; raised to current usage, {raised} MiB",
+            self.ram_calm_window.as_millis(),
+            self.ram_noise_bytes / MIB
+        ));
+        Ok(())
+    }
+
+    /// Freeze and confirm through `cgroup.events` within `bound`. A process that joined between
+    /// the membership check and the write is not left frozen: the members are read again.
+    fn freeze(
+        &mut self,
+        family: &mut dyn Family,
+        kind: ResourceKind,
+        bound: Duration,
+    ) -> Result<()> {
+        self.write(family, kind, "cgroup.freeze", "1")?;
+        self.members_unreadable = 0;
+        if let Some(refusal) = self.changed_members(family) {
+            self.thaw_for_members(family, Some(kind), anyhow::anyhow!("{refusal}"))?;
+            return Err(refusal);
+        }
+        let deadline = std::time::Instant::now() + bound;
+        loop {
+            let events = self.leaf.read("cgroup.events")?;
+            if events
+                .lines()
+                .any(|line| line.split_whitespace().collect::<Vec<_>>() == ["frozen", "1"])
+            {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                self.restore(family, kind)?;
+                bail!(
+                    "cgroup did not report frozen within {} ms",
+                    bound.as_millis()
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Why the leaf's members are no longer the verified family. One unreadable list says
+    /// nothing and the next read decides; a second in a row counts as changed, since unknown
+    /// members are not a verified family (FR-078, Principle III).
+    fn changed_members(&mut self, family: &dyn Family) -> Option<anyhow::Error> {
+        let verified: BTreeSet<u32> = family.identities().iter().map(|id| id.pid).collect();
+        let Ok(members) = leaf_members(&self.leaf) else {
+            self.members_unreadable = self.members_unreadable.saturating_add(1);
+            return (self.members_unreadable >= 2).then(|| {
+                anyhow::anyhow!("the frozen leaf's members could not be read twice; thawed at once")
+            });
+        };
+        self.members_unreadable = 0;
+        (members != verified)
+            .then(|| anyhow::anyhow!("a process joined the frozen leaf; thawed at once"))
+    }
+
+    /// Thaw a leaf whose members changed: the freeze must not hold a process CedeGrid never
+    /// verified, and lifting it acts on nothing it did not freeze. Each resource's step moves
+    /// to the rootless mechanism, which reaches only the verified family (Principle I).
+    fn thaw_for_members(
+        &mut self,
+        family: &mut dyn Family,
+        except: Option<ResourceKind>,
+        refusal: anyhow::Error,
+    ) -> Result<()> {
+        ensure!(
+            self.leaf.same_leaf()?,
+            "workload leaf was replaced; refuse thaw"
+        );
+        write_checked(&self.leaf, "cgroup.freeze", "0")?;
+        let held: Vec<ResourceKind> = self
+            .written
+            .iter()
+            .filter(|(_, controls)| controls.contains("cgroup.freeze"))
+            .map(|(kind, _)| *kind)
+            .collect();
+        for kind in held {
+            if let Some(controls) = self.written.get_mut(&kind) {
+                controls.remove("cgroup.freeze");
+            }
+            if except == Some(kind) {
+                continue;
+            }
+            self.fall_back(
+                family,
+                kind,
+                YieldStep::Pause,
+                None,
+                anyhow::anyhow!("{refusal}"),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A resource holds the leaf frozen.
+    fn frozen_here(&self) -> bool {
+        self.written
+            .values()
+            .any(|controls| controls.contains("cgroup.freeze"))
+    }
+
+    /// Apply a refused step through the rootless mechanism, which reaches only
+    /// the verified family, and keep the refusal for the adjust report.
+    fn fall_back(
+        &mut self,
+        family: &mut dyn Family,
+        kind: ResourceKind,
+        step: YieldStep,
+        target: Option<u64>,
+        refusal: anyhow::Error,
+    ) -> Result<()> {
+        if self.fallback.unavailable(kind).contains(&step) {
+            return Err(refusal);
+        }
+        self.fallback
+            .apply(family, kind, step, target)
+            .with_context(|| format!("{refusal:#}"))?;
+        self.detail = Some(format!(
+            "cgroup write refused, rootless {step:?} applied: {refusal:#}"
+        ));
+        Ok(())
+    }
+}
+
+impl<L: LeafIo> Actuator for CgroupActuator<L> {
+    fn unavailable(&self, kind: ResourceKind) -> BTreeSet<YieldStep> {
+        let fallback = self.fallback.unavailable(kind);
+        let mut steps = BTreeSet::from([YieldStep::Hint]);
+        match kind {
+            // CPU takes no rate cap at either level, only whole-task pauses (FR-089).
+            ResourceKind::Cpu => {
+                steps.insert(YieldStep::Cap);
+                if !self.authorized("cpu.weight") {
+                    steps.insert(YieldStep::LowerShare);
+                }
+                if !self.authorized("cgroup.freeze") && fallback.contains(&YieldStep::Pause) {
+                    steps.insert(YieldStep::Pause);
+                }
+            }
+            // GPU compute takes no rate cap at either level, only whole-task pauses (FR-089).
+            ResourceKind::GpuCompute => {
+                steps.extend([YieldStep::LowerShare, YieldStep::Cap]);
+                if !self.authorized("cgroup.freeze") && fallback.contains(&YieldStep::Pause) {
+                    steps.insert(YieldStep::Pause);
+                }
+            }
+            ResourceKind::Ram => {
+                steps.extend([YieldStep::LowerShare, YieldStep::Pause]);
+                if !self.authorized("memory.high") || self.ram_refused.is_some() {
+                    steps.insert(YieldStep::Cap);
+                }
+            }
+            ResourceKind::GpuMemory => {
+                steps.extend([YieldStep::LowerShare, YieldStep::Cap, YieldStep::Pause]);
+            }
+        }
+        // Guaranteed work is never paused (FR-024).
+        if self.class == AllocationClass::Guaranteed {
+            steps.insert(YieldStep::Pause);
+        }
+        steps
+    }
+
+    fn apply(
+        &mut self,
+        family: &mut dyn Family,
+        kind: ResourceKind,
+        step: YieldStep,
+        target: Option<u64>,
+    ) -> Result<YieldStep> {
+        ensure!(
+            step < YieldStep::Drain
+                && (step == YieldStep::None || !self.unavailable(kind).contains(&step)),
+            "step {step:?} is not a runtime step for {kind:?} here"
+        );
+        // One step per resource: undo the previous one before applying the next.
+        self.retry_restore.remove(&kind);
+        self.restore(family, kind)?;
+        self.fallback.apply(family, kind, YieldStep::None, None)?;
+        match (kind, step) {
+            (_, YieldStep::None) => {}
+            (ResourceKind::Cpu, YieldStep::LowerShare) => {
+                self.write(family, kind, "cpu.weight", "1")?;
+            }
+            (_, YieldStep::Pause) if self.authorized("cgroup.freeze") => {
+                if let Err(refusal) = self.freeze(family, kind, Duration::from_secs(1)) {
+                    self.fall_back(family, kind, step, target, refusal)?;
+                }
+            }
+            (ResourceKind::Ram, YieldStep::Cap) => {
+                self.cap_ram(family, target)?;
+            }
+            (_, step) => {
+                self.fallback.apply(family, kind, step, target)?;
+            }
+        }
+        Ok(step)
+    }
+
+    fn tick(&mut self, family: &mut dyn Family) -> Result<()> {
+        self.watch(family)?;
+        self.fallback.tick(family)?;
+        self.check_ram_cap(family)
+    }
+
+    /// A refused restore goes again until it lands; the release already reported it. Then, while
+    /// a step holds the freeze, a leaf that no longer holds only the verified family thaws. Both
+    /// run in every phase (FR-078).
+    fn watch(&mut self, family: &mut dyn Family) -> Result<()> {
+        for kind in std::mem::take(&mut self.retry_restore) {
+            if self.restore(family, kind).is_err() {
+                self.retry_restore.insert(kind);
+            }
+        }
+        if self.frozen_here()
+            && let Some(refusal) = self.changed_members(family)
+        {
+            self.thaw_for_members(family, None, refusal)?;
+        }
+        Ok(())
+    }
+
+    /// While a RAM cap holds, its next check. While the leaf is frozen, or a restore waits for a
+    /// retry, it is due every `FROZEN_MEMBER_CHECK`.
+    fn next_deadline(&self) -> Option<Instant> {
+        let ram = (self.ram_cap.is_some() && self.ram_refused.is_none())
+            .then(|| Instant::now() + RAM_CAP_CHECK);
+        let frozen = (self.frozen_here() || !self.retry_restore.is_empty())
+            .then(|| Instant::now() + FROZEN_MEMBER_CHECK);
+        [self.fallback.next_deadline(), ram, frozen]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    fn take_detail(&mut self) -> Option<String> {
+        self.detail.take()
+    }
+
+    fn applied_target(&self, kind: ResourceKind) -> Option<u64> {
+        match kind {
+            ResourceKind::Ram => self.ram_cap.as_ref().map(|cap| cap.mib),
+            _ => None,
+        }
+    }
+
+    fn members(&self) -> Option<BTreeSet<u32>> {
+        self.leaf
+            .read("cgroup.procs")
+            .ok()?
+            .split_whitespace()
+            .map(|pid| pid.parse().ok())
+            .collect()
+    }
+
+    fn step_code(&self, kind: ResourceKind) -> Option<&'static str> {
+        match kind {
+            ResourceKind::Ram => self.ram_refused.or_else(|| {
+                self.ram_cap
+                    .as_ref()
+                    .filter(|cap| cap.growth_stop)
+                    .map(|_| "ram_cap_growth_stop")
+            }),
+            _ => self.fallback.step_code(kind),
+        }
+    }
+
+    fn reconcile(
+        &mut self,
+        family: &mut dyn Family,
+        applied: &BTreeMap<ResourceKey, StepRequest>,
+    ) -> Result<()> {
+        self.watch(family)?;
+        // A freeze this actuator recorded is its own to lift, on the same leaf only; one with no
+        // record is lifted only with the members verified (FR-078).
+        let paused = applied.values().any(|step| step.step == YieldStep::Pause);
+        if !paused {
+            let held: Vec<ResourceKind> = self
+                .written
+                .iter()
+                .filter(|(_, controls)| controls.contains("cgroup.freeze"))
+                .map(|(kind, _)| *kind)
+                .collect();
+            for kind in held {
+                self.restore(family, kind)?;
+            }
+        }
+        // A leaf left frozen without a recorded pause, as by an interrupted older duty, thaws; a
+        // recorded Pause keeps it frozen (FR-078).
+        if self.authorized("cgroup.freeze")
+            && !self.frozen_here()
+            && self.leaf.read("cgroup.freeze")?.trim() == "1"
+            && !applied.values().any(|step| step.step == YieldStep::Pause)
+        {
+            let verified = family.identities().iter().map(|id| id.pid).collect();
+            verify_runtime_target(&self.leaf, &verified, "cgroup.freeze")?;
+            write_checked(&self.leaf, "cgroup.freeze", "0")?;
+        }
+        if !self.authorized("memory.high") || self.ram_cap.is_some() {
+            return Ok(());
+        }
+        let current = canonical_control("memory.high", &self.leaf.read("memory.high")?)?;
+        if current == canonical_control("memory.high", &self.memory_high)? {
+            return Ok(());
+        }
+        let verified = family.identities().iter().map(|id| id.pid).collect();
+        verify_runtime_target(&self.leaf, &verified, "memory.high")?;
+        let recorded = applied
+            .get(&ResourceKey::Ram)
+            .is_some_and(|step| step.step == YieldStep::Cap);
+        match current.parse::<Limit>()? {
+            Limit::Value(bytes) if recorded => {
+                self.written
+                    .entry(ResourceKind::Ram)
+                    .or_default()
+                    .insert("memory.high");
+                self.ram_cap = Some(RamCap {
+                    mib: bytes.div_ceil(MIB),
+                    growth_stop: false,
+                    high_events: memory_high_events(&self.leaf)?,
+                    current: memory_current(&self.leaf)?,
+                    throttled_since: None,
+                });
+            }
+            _ => {
+                write_checked(&self.leaf, "memory.high", &self.memory_high)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, family: &mut dyn Family) -> Result<()> {
+        let kinds: Vec<_> = self.written.keys().copied().collect();
+        let mut result = Ok(());
+        for kind in kinds {
+            if let Err(error) = self.restore(family, kind) {
+                self.retry_restore.insert(kind);
+                result = Err(error);
+            }
+        }
+        self.fallback.release(family)?;
+        result
+    }
+}
+
 /// A value with explicit scope and availability. Missing files never mean zero.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CgroupReading {
@@ -225,6 +1120,8 @@ pub struct CgroupBackend {
     evidence: Vec<ControlEvidence>,
     assignment: Option<String>,
     identity: Option<ProcessIdentity>,
+    /// Managed children verified in the leaf, beside the leader.
+    children: BTreeSet<u32>,
     #[cfg(target_os = "linux")]
     runtime: linux::Runtime,
 }
@@ -247,6 +1144,7 @@ impl CgroupBackend {
                 evidence: vec![],
                 assignment: None,
                 identity: None,
+                children: BTreeSet::new(),
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -300,6 +1198,17 @@ impl LaunchBackend for CgroupBackend {
         "cgroup_v2"
     }
 
+    /// Runtime steps write the pinned leaf; without one, the rootless mechanisms apply.
+    fn actuator(&self, settings: &ActuatorSettings) -> Box<dyn Actuator> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(leaf) = self.runtime.leaf_handle() {
+                return Box::new(CgroupActuator::new(leaf, &self.config, settings));
+            }
+        }
+        Box::new(crate::actuation::RootlessActuator::new(settings))
+    }
+
     fn preparation_evidence(&self) -> Vec<ControlEvidence> {
         self.evidence.clone()
     }
@@ -312,7 +1221,7 @@ impl LaunchBackend for CgroupBackend {
         );
         #[cfg(target_os = "linux")]
         {
-            self.runtime.create_leaf()?;
+            self.runtime.create_leaf(leaf_label(request).as_deref())?;
             self.assignment = Some(request.assignment_id.clone());
             let path = self.runtime.leaf_path()?.to_owned();
             self.evidence.clear();
@@ -326,6 +1235,12 @@ impl LaunchBackend for CgroupBackend {
             Ok(GateSetup {
                 cgroup_path: Some(path),
                 nice: None,
+                oom_score_adj: None,
+                nofile_soft: None,
+                parent_death_signal: None,
+                cpu_placement: None,
+                sched_idle: false,
+                tty: false,
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -364,6 +1279,73 @@ impl LaunchBackend for CgroupBackend {
         #[cfg(not(target_os = "linux"))]
         {
             bail!("cgroup v2 execution requires Linux")
+        }
+    }
+
+    fn verify_child(&mut self, identity: &ProcessIdentity) -> Result<Vec<ControlEvidence>> {
+        ensure!(
+            self.assignment.as_deref() == Some(&identity.assignment_id),
+            "cgroup assignment identity mismatch"
+        );
+        let leader = self
+            .identity
+            .as_ref()
+            .context("a managed child before the leader was verified")?;
+        let mut family = self.children.clone();
+        family.insert(leader.pid);
+        #[cfg(target_os = "linux")]
+        {
+            self.runtime.verify_child_membership(identity, &family)?;
+            self.children.insert(identity.pid);
+            let scope = self.runtime.leaf_path()?.display().to_string();
+            Ok(vec![ControlEvidence {
+                control: "cgroup.procs".into(),
+                available: Some(true),
+                permitted: Some(true),
+                configured: true,
+                applied: true,
+                fallback: false,
+                scope,
+                requested: Some("child gate in the workload leaf before user exec".into()),
+                effective: Some(format!(
+                    "child pid {} in the workload leaf with the leader and verified children",
+                    identity.pid
+                )),
+                detail:
+                    "Boot/start identity of the child verified; the leaf holds no other process."
+                        .into(),
+            }])
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = family;
+            bail!("cgroup v2 execution requires Linux")
+        }
+    }
+
+    fn granted_cores(&self) -> Option<(u32, Vec<u32>)> {
+        #[cfg(target_os = "linux")]
+        {
+            crate::kernel::cgroup_cpu_grant(
+                self.runtime.leaf_path().ok()?,
+                crate::telemetry::topology::own_cpus(),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    fn oom_kills(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            let events = self.runtime.read_leaf("memory.events").ok()?;
+            crate::kernel::event_count(&events, "oom_kill")
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
         }
     }
 
@@ -549,6 +1531,12 @@ mod linux {
             Ok(unsafe { stat.assume_init() })
         }
 
+        fn try_clone(&self) -> Result<Self> {
+            Ok(Self {
+                file: self.file.try_clone()?,
+            })
+        }
+
         fn same(&self, other: &Self) -> Result<bool> {
             let a = self.stat()?;
             let b = other.stat()?;
@@ -693,7 +1681,7 @@ mod linux {
             Ok(())
         }
 
-        pub(super) fn create_leaf(&mut self) -> Result<()> {
+        pub(super) fn create_leaf(&mut self, label: Option<&str>) -> Result<()> {
             ensure!(
                 self.leaf.is_none() && self.unreconciled_leaf.is_none(),
                 "existing owned cgroup requires reconciliation"
@@ -705,13 +1693,13 @@ mod linux {
             );
             let mut random = [0_u8; 16];
             File::open("/dev/urandom")?.read_exact(&mut random)?;
-            let name = format!(
-                "cedegrid-{}",
-                random
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>()
-            );
+            let nonce: String = random.iter().map(|b| format!("{b:02x}")).collect();
+            // A label names the job's mode and ID for System mode's broker; the random part
+            // keeps every leaf new, even for a retry of the same job.
+            let name = match label {
+                Some(label) => format!("cedegrid-{label}.{}", &nonce[..16]),
+                None => format!("cedegrid-{nonce}"),
+            };
             let c_name = CString::new(name.clone())?;
             // SAFETY: retained verified root fd, fresh random component; exclusive
             // mkdir never adopts an existing leaf, even for the same assignment.
@@ -744,6 +1732,17 @@ mod linux {
             Ok(())
         }
 
+        /// Duplicated descriptors of the pinned root and leaf for runtime steps.
+        pub(super) fn leaf_handle(&self) -> Result<LeafHandle> {
+            let leaf = self.leaf.as_ref().context("no prepared cgroup")?;
+            Ok(LeafHandle {
+                root: self.root.try_clone()?,
+                root_path: self.root_path.clone(),
+                leaf: leaf.directory.try_clone()?,
+                name: leaf.name.clone(),
+            })
+        }
+
         pub(super) fn leaf_path(&self) -> Result<&Path> {
             Ok(&self.leaf.as_ref().context("no prepared cgroup")?.path)
         }
@@ -769,6 +1768,27 @@ mod linux {
         }
 
         pub(super) fn verify_membership(&self, identity: &ProcessIdentity) -> Result<()> {
+            let pids = self.verified_in_leaf(identity)?;
+            ensure!(
+                pids == BTreeSet::from([identity.pid]),
+                "unfamiliar members in pre-execution cgroup; refuse launch"
+            );
+            Ok(())
+        }
+
+        /// A managed child in the leaf beside the leader and the children verified before it.
+        pub(super) fn verify_child_membership(
+            &self,
+            identity: &ProcessIdentity,
+            family: &BTreeSet<u32>,
+        ) -> Result<()> {
+            let pids = self.verified_in_leaf(identity)?;
+            super::check_child_membership(&pids, family, identity.pid)
+        }
+
+        /// The process's boot and start identity and its place in the exact prepared leaf;
+        /// returns the leaf's members.
+        fn verified_in_leaf(&self, identity: &ProcessIdentity) -> Result<BTreeSet<u32>> {
             self.verify_paths()?;
             let leaf = self.leaf.as_ref().context("no prepared cgroup")?;
             ensure!(
@@ -799,17 +1819,12 @@ mod linux {
                 paths.len() == 1 && Path::new(paths[0]) == leaf.membership,
                 "gate is not in the exact prepared cgroup"
             );
-            let pids = leaf
+            Ok(leaf
                 .directory
                 .read("cgroup.procs")?
                 .split_whitespace()
                 .map(str::parse::<u32>)
-                .collect::<std::result::Result<BTreeSet<_>, _>>()?;
-            ensure!(
-                pids == BTreeSet::from([identity.pid]),
-                "unfamiliar members in pre-execution cgroup; refuse launch"
-            );
-            Ok(())
+                .collect::<std::result::Result<BTreeSet<_>, _>>()?)
         }
 
         pub(super) fn remove_empty_leaf(&mut self) -> Result<()> {
@@ -884,6 +1899,34 @@ mod linux {
                 scope = parent;
             }
             readings
+        }
+    }
+
+    /// The allocation's leaf as pinned at creation; writes go through its descriptor.
+    pub(super) struct LeafHandle {
+        root: Directory,
+        root_path: PathBuf,
+        leaf: Directory,
+        name: CString,
+    }
+
+    impl LeafIo for LeafHandle {
+        fn same_leaf(&self) -> Result<bool> {
+            Ok(self
+                .root
+                .same(&Directory::open_absolute(&self.root_path)?)?
+                && self
+                    .leaf
+                    .same(&self.root.open_child(self.name.as_bytes())?)?)
+        }
+        fn read(&self, control: &str) -> Result<String> {
+            self.leaf.read(control)
+        }
+        fn write(&self, control: &str, value: &str) -> Result<()> {
+            self.leaf
+                .control(control, true)?
+                .write_all(value.as_bytes())?;
+            Ok(())
         }
     }
 
@@ -1036,6 +2079,36 @@ mod tests {
             ..FakeIo::default()
         }
     }
+    /// A leaf of the leader and its forked workers is stepped once the workers are verified
+    /// family members; a leaf that also holds a process outside the family is refused (FR-086,
+    /// FR-078, Constitution I).
+    #[test]
+    fn a_leaf_of_family_members_is_stepped_and_an_outsider_refuses_it() {
+        struct Leaf(&'static str);
+        impl LeafIo for Leaf {
+            fn same_leaf(&self) -> Result<bool> {
+                Ok(true)
+            }
+            fn read(&self, control: &str) -> Result<String> {
+                ensure!(control == "cgroup.procs", "unexpected read");
+                Ok(self.0.into())
+            }
+            fn write(&self, _: &str, _: &str) -> Result<()> {
+                bail!("no writes here")
+            }
+        }
+        let family = BTreeSet::from([10, 11, 12, 13, 14]);
+        let workers = Leaf("10\n11\n12\n13\n14\n");
+        for control in ["cpu.weight", "cgroup.freeze"] {
+            verify_runtime_target(&workers, &family, control).unwrap();
+        }
+        // `cpu.max` is a launch setting only, never a runtime step (FR-089).
+        assert!(verify_runtime_target(&workers, &family, "cpu.max").is_err());
+        assert!(verify_runtime_target(&workers, &BTreeSet::from([10]), "cgroup.freeze").is_err());
+        let outsider = Leaf("10\n11\n12\n13\n14\n99\n");
+        assert!(verify_runtime_target(&outsider, &family, "cgroup.freeze").is_err());
+    }
+
     #[test]
     fn partial_permission_failure_preserves_applied_evidence() {
         let io = FakeIo {

@@ -6,11 +6,13 @@ use cedegrid::{
 };
 use serde_json::json;
 use std::{fs, path::Path, time::Duration};
-fn dir() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix(".backup-test-")
-        .tempdir_in(std::env::current_dir().unwrap())
-        .unwrap()
+fn dir() -> StateDir {
+    StateDir(
+        tempfile::Builder::new()
+            .prefix(".backup-test-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap(),
+    )
 }
 fn config(path: &Path) -> CoordinatorConfig {
     serde_json::from_value(json!({"state_dir":path,"listen":"127.0.0.1:0","tls":{"ca_cert":"","certificate":"","private_key":""},"clients":{}})).unwrap()
@@ -49,6 +51,10 @@ fn seed_with_profile(path: &Path, profile: StorageProfile) -> (String, String) {
         panic!()
     };
     let assignment = reply.assignments[0].request.assignment_id.clone();
+    // Uploads are assignment-scoped and belong to the owning node.
+    let p = Principal::Node {
+        node_id: "node".into(),
+    };
     let data = b"durable checkpoint";
     let hash = hex::encode(Sha256::digest(data));
     let Response::Upload { upload_id, .. } = c
@@ -125,6 +131,9 @@ fn snapshot_restore_preserves_ledger_artifacts_and_fences_uncertain_capacity() {
     )
     .unwrap();
     let snapshot = d.path().join("snapshot");
+    // 004 FR-015: an allowance in the source never survives a restore, nor a started grant.
+    cedegrid::state::set_allowance(&source, 1_794_000_000_000).unwrap();
+    cedegrid::state::record_grant(&source, "task", 1, 1_794_000_000_000, 2).unwrap();
     let manifest = backup::create(&source, &snapshot, limits()).unwrap();
     assert_eq!(manifest.retained_allocations, 1);
     assert!(!snapshot.join("operator-private-key.pem").exists());
@@ -140,6 +149,11 @@ fn snapshot_restore_preserves_ledger_artifacts_and_fences_uncertain_capacity() {
     assert!(backup::restore(&snapshot, &restored, limits(), false).is_err());
     assert!(!restored.exists());
     let result = backup::restore(&snapshot, &restored, limits(), true).unwrap();
+    assert!(matches!(
+        cedegrid::state::read_allowance(&restored),
+        cedegrid::state::Allowance::Off { .. }
+    ));
+    assert_eq!(cedegrid::state::active_grant(&restored, "task", 1), None);
     assert_eq!(result.fenced_allocations, 1);
     assert!(result.coordinator_epoch > manifest.coordinator_epoch);
     let state = StateStore::open_read_only(&restored).unwrap();
@@ -426,7 +440,7 @@ fn legacy_snapshot_manifest_without_profile_remains_wal_compatible() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        5
+        cedegrid::state::SCHEMA_VERSION
     );
     assert_eq!(
         db.query_row(
@@ -435,7 +449,7 @@ fn legacy_snapshot_manifest_without_profile_remains_wal_compatible() {
             |r| r.get::<_, i64>(0)
         )
         .unwrap(),
-        3
+        4
     );
 }
 
@@ -489,7 +503,7 @@ fn offline_snapshot_restore_supports_replay_fenced_distributed_schema_two() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(schema, 3);
+    assert_eq!(schema, 4);
     let unfenced: i64 = db
         .query_row(
             "SELECT count(*) FROM reservations WHERE phase!='released' AND phase!='uncertain'",
@@ -501,10 +515,89 @@ fn offline_snapshot_restore_supports_replay_fenced_distributed_schema_two() {
     drop(db);
     // A future distributed schema still fails closed before any snapshot output.
     let db = rusqlite::Connection::open(source.join(cedegrid::state::DATABASE_FILENAME)).unwrap();
-    db.execute("UPDATE distributed_meta SET value=4 WHERE key='schema'", [])
+    db.execute("UPDATE distributed_meta SET value=5 WHERE key='schema'", [])
         .unwrap();
     drop(db);
     let forbidden = d.path().join("future-schema-snapshot");
     assert!(backup::create(&source, &forbidden, limits()).is_err());
     assert!(!forbidden.exists());
 }
+
+#[test]
+fn snapshot_and_restore_round_trip_distributed_schema_four() {
+    let d = dir();
+    let source = d.path().join("source");
+    seed(&source);
+    let snapshot = d.path().join("snapshot");
+    backup::create(&source, &snapshot, limits()).unwrap();
+    let restored = d.path().join("restored");
+    backup::restore(&snapshot, &restored, limits(), true).unwrap();
+    let db = rusqlite::Connection::open(restored.join("state.sqlite3")).unwrap();
+    let schema: i64 = db
+        .query_row(
+            "SELECT value FROM distributed_meta WHERE key='schema'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(schema, 4);
+}
+
+/// A snapshot taken at state schema 5 restores at the current schema, with the
+/// same task states as a snapshot taken at the current schema.
+#[test]
+fn a_schema_five_snapshot_restores_like_a_current_one() {
+    let statuses = |root: &Path| -> Vec<(String, String)> {
+        let db = rusqlite::Connection::open(root.join("state.sqlite3")).unwrap();
+        let mut statement = db
+            .prepare("SELECT task_id,status FROM tasks ORDER BY task_id")
+            .unwrap();
+        statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let d = dir();
+    let mut restored = vec![];
+    for schema_five in [false, true] {
+        let source = d.path().join(format!("source-{schema_five}"));
+        seed(&source);
+        if schema_five {
+            let db = rusqlite::Connection::open(source.join("state.sqlite3")).unwrap();
+            db.execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 BEGIN;
+                 CREATE TABLE tasks_v5 (task_id TEXT PRIMARY KEY NOT NULL, replay_safe INTEGER NOT NULL CHECK(replay_safe IN (0, 1)), status TEXT NOT NULL CHECK(status IN ('queued','assigned','completed','needs_reconciliation')), generation INTEGER NOT NULL DEFAULT 0 CHECK(generation >= 0), assignment_id TEXT, receipt_hash TEXT, CHECK((status = 'completed') = (receipt_hash IS NOT NULL))) STRICT;
+                 INSERT INTO tasks_v5 SELECT task_id,replay_safe,status,generation,assignment_id,receipt_hash FROM tasks;
+                 DROP TABLE tasks;
+                 ALTER TABLE tasks_v5 RENAME TO tasks;
+                 PRAGMA user_version=5;
+                 COMMIT;
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+        }
+        let snapshot = d.path().join(format!("snapshot-{schema_five}"));
+        backup::create(&source, &snapshot, limits()).unwrap();
+        let destination = d.path().join(format!("restored-{schema_five}"));
+        backup::restore(&snapshot, &destination, limits(), true).unwrap();
+        let db = rusqlite::Connection::open(destination.join("state.sqlite3")).unwrap();
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, cedegrid::state::SCHEMA_VERSION);
+        let sql: String = db
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='tasks'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sql.contains("'cancelled'"), "{sql}");
+        restored.push(statuses(&destination));
+    }
+    assert_eq!(restored[0], restored[1]);
+}
+
+include!("support/state_dir.rs");

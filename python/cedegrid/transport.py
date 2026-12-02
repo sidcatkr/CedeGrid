@@ -9,11 +9,44 @@ from urllib.parse import urlsplit
 from .errors import DeadlineExceeded, RemoteError
 from .codec import parse_json, stringify_json, protocol_value
 
+#: The largest RPC request body the coordinator accepts.
+MAX_REQUEST_BYTES = 3 * 1024 * 1024
+
+def encode_request(op, payload):
+    """The exact body `exchange` sends for this operation."""
+    return stringify_json(protocol_value({"op": op, **payload})).encode("utf-8")
+
 def remaining(deadline):
     value = deadline - time.monotonic()
     if value <= 0:
         raise DeadlineExceeded("RPC end-to-end deadline exceeded")
     return value
+
+class Watchdog:
+    """Shuts a socket down at the deadline, whatever its reader is waiting for.
+
+    A socket timeout bounds one read. A peer that keeps sending bytes, such as interim
+    responses or trailer lines without end, would never reach it; this bounds the whole reply.
+    """
+    def __init__(self, sock, deadline):
+        self.expired = threading.Event()
+        self._sock = sock
+        self._timer = threading.Timer(max(0.0, deadline - time.monotonic()), self._cut)
+        self._timer.daemon = True
+        self._timer.name = "cedegrid-rpc-deadline"
+
+    def _cut(self):
+        self.expired.set()
+        try: self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+
+    def __enter__(self):
+        self._timer.start()
+        return self
+
+    def __exit__(self, *_):
+        self._timer.cancel()
+        return False
 
 def resolve(host, port, deadline):
     # OS DNS resolution is not interruptible. Only this credential-free lookup
@@ -29,8 +62,8 @@ def resolve(host, port, deadline):
     return addresses
 
 def exchange(client, op, payload, deadline):
-    data = stringify_json(protocol_value({"op": op, **payload})).encode("utf-8")
-    if len(data) > 3 * 1024 * 1024:
+    data = encode_request(op, payload)
+    if len(data) > MAX_REQUEST_BYTES:
         raise RemoteError("RPC request exceeds 3 MiB", code="ERR_CEDEGRID_REQUEST_TOO_LARGE")
     reserved = 2 * int(payload.get("max_bytes", 0)) + 512 if op == "read_artifact" else 0
     client.pacer.account(len(data) + reserved, deadline=deadline)
@@ -58,17 +91,26 @@ def exchange(client, op, payload, deadline):
         headers = (f"POST /v1/rpc HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n").encode("ascii")
         tls_socket.sendall(headers + data)
         tls_socket.settimeout(remaining(deadline))
-        response = http.client.HTTPResponse(tls_socket)
-        response.begin()
         limit = (8 if op in ("status", "status_page") else 3) * 1024 * 1024
         body = bytearray()
-        while True:
-            tls_socket.settimeout(remaining(deadline))
-            part = response.read1(min(65536, limit + 1 - len(body)))
-            if not part: break
-            body.extend(part)
-            if len(body) > limit:
-                raise RemoteError("RPC response exceeds the client bound", code="ERR_CEDEGRID_RESPONSE_TOO_LARGE")
+        with Watchdog(tls_socket, deadline) as watchdog:
+            try:
+                response = http.client.HTTPResponse(tls_socket)
+                response.begin()
+                while True:
+                    tls_socket.settimeout(remaining(deadline))
+                    part = response.read1(min(65536, limit + 1 - len(body)))
+                    if not part: break
+                    body.extend(part)
+                    if len(body) > limit:
+                        raise RemoteError("RPC response exceeds the client bound", code="ERR_CEDEGRID_RESPONSE_TOO_LARGE")
+            except (OSError, http.client.HTTPException) as error:
+                # A read the watchdog cut is the deadline, not a transport failure.
+                if watchdog.expired.is_set():
+                    raise DeadlineExceeded("RPC end-to-end deadline exceeded", cause=error) from error
+                raise
+            if watchdog.expired.is_set():
+                raise DeadlineExceeded("RPC end-to-end deadline exceeded")
         client.pacer.account(max(0, len(body) - reserved), deadline=deadline)
         remaining(deadline)
         if response.status != 200:

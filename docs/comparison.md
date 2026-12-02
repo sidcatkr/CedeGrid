@@ -189,8 +189,8 @@ Targets are registered before execution: median idle managed/unmanaged throughpu
 ratio >=0.90; protected p99 during managed contention divided by its matched
 protected-alone reference <=1.20; sampled
 manager mean CPU <=0.5 cores; sampled peak RSS <=512MiB. Missing metrics remain
-pending. These synthetic targets do not establish application speedup; real
-Kaggriculture matched trials remain a separate required comparison.
+pending. These synthetic targets do not establish application speedup; matched
+trials of the real application remain a separate required comparison.
 
 The standalone CLI comparison measures the whole contention interval. It has no
 post-yield segmentation, so the required operational post-yield p99 goal remains
@@ -203,8 +203,8 @@ case is never the protected reference; a regression test rejects that false pass
 gap. It creates a fresh private mTLS coordinator and agent through the existing
 deployment helper, then runs three matched repetitions of protected-alone,
 unmanaged idle, managed idle, unmanaged contention and managed contention. Its
-synthetic producer is `tools/pressure_probe.py`; real Kaggriculture comparisons
-remain a separate required measurement. These commands are for the already
+synthetic producer is `tools/pressure_probe.py`; comparisons with the real
+application remain a separate required measurement. These commands are for the already
 authorized Linux anchor after native installation/testing, using its actual UUID:
 
 ```sh
@@ -221,6 +221,21 @@ with the same exact UUID. GPU observation or admission failures remain failures;
 this runner never ignores desktop processes or overrides unknown telemetry.
 Omitting `--execute` only prints the envelope. There is no shared-server approval
 flag: this command does not extend authorization to burst.
+
+`--profile protection` (the default) is the T117/T118 setup: one physical core
+reserved, `--contention-mode {yield_first,neutral,performance}` for the node's default
+mode (Neutral when unset), and `--ram-floor-mib N` for a RAM floor of exactly N MiB, at
+least 512, with `small_floor` acknowledged below 1024. `--profile own-efficiency` keeps
+every default but a given mode (Performance when unset), runs the coordinator and the
+harness on CPUs outside the probe's scope, and records that placement in `report.json`;
+the agent stays on its scope's CPUs, since its scope is its own affinity. Both probes
+check for a drain every 50 ms. A graduated step on the probe counts as a
+yield. `report.json` then carries each managed contention case's `step_timing`
+from `cedegrid history` (per resource: time to the first step, to reclaim and to
+reversal) and an `sc005` section. That section holds the history audit and the
+protected process's read-only snapshots (nice value, start time, cgroup path and
+that cgroup's `cpu.max`, `memory.high` and `memory.max`). A changed snapshot, or
+an action outside own allocations, fails the run.
 
 CPU trials use two permitted physical CPU IDs, reserve one core and run one
 bounded half-core producer. Protected CPU requests run on the other selected
@@ -310,10 +325,10 @@ Each segment's overhead coverage is reported independently. Old missing samples
 remain inconclusive, and installed packages at the same interpreter path are
 assumed unchanged rather than cryptographically attested.
 
-The actual `kaggriculture-pairs010` run completed three cases before its limit,
+The actual `application-pairs010` run completed three cases before its limit,
 then released both managed allocations and reaped every directly owned process.
 A later run used the 1800-second total envelope. The completed
-`kaggriculture-pairs011` continuation ran only the three missing cases, retaining
+`application-pairs011` continuation ran only the three missing cases, retaining
 the original source, model, seeds and ordering. Do not execute these used run IDs
 again or repeat the completed measurements.
 

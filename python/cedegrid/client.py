@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import ssl
+import stat
 import math
 import threading
 import time
@@ -18,7 +19,7 @@ import uuid
 from .errors import RemoteError, ValidationError, DeadlineExceeded
 from .codec import integer, U64_MAX
 from .config import endpoint_origin, positive_number, load_client_config
-from .transport import exchange, remaining
+from .transport import MAX_REQUEST_BYTES, encode_request, exchange, remaining
 
 
 def _validate_int_field(name, value, *, minimum=None, maximum=U64_MAX):
@@ -46,12 +47,25 @@ def _resolve_config_tls_path(config_path: Path, value: str | Path) -> Path:
     return config_path.parent.joinpath(value)
 
 
+#: Task statuses in status replies. ``completed`` and ``cancelled`` are terminal.
+TASK_STATUSES = ("queued", "assigned", "completed", "needs_reconciliation", "cancelled")
+TERMINAL_TASK_STATUSES = ("completed", "cancelled")
+CONTENTION_RESOURCES = ("cpu", "ram", "gpu_compute", "gpu_memory")
+CONTENTION_MODES = ("yield_first", "neutral", "performance", "aggressive")
+#: The most tasks the coordinator accepts in one job (`submit` in src/coordinator.rs).
+MAX_JOB_TASKS = 100_000
+
+
 def command_task(task_id: str, argv: list[str], cwd: str, *, cpu_millicores: int = 1000,
                  ram_mib: int = 512, gpu_vram_mib: dict[str, int] | None = None,
                  env: dict[str, str] | None = None, replay_safe: bool = False,
                  allocation_class: str = "guaranteed", required_controls: list[str] | None = None,
                  single_process: bool = False, no_escape: bool = False, managed_child_limit: int = 0,
-                 input_artifacts: list[dict] | None = None, max_attempts: int | None = None) -> dict:
+                 input_artifacts: list[dict] | None = None, max_attempts: int | None = None,
+                 contention_modes: dict[str, str] | None = None,
+                 admit_immediately: bool = False, confirm_admit_immediately: bool = False,
+                 unprotected: bool = False, confirm_unprotected: bool = False,
+                 threads: str | None = None) -> dict:
     """Build a task; callers must explicitly acknowledge the workload contract."""
     _validate_text_field("task_id", task_id)
     _validate_text_field("cwd", cwd)
@@ -100,6 +114,31 @@ def command_task(task_id: str, argv: list[str], cwd: str, *, cpu_millicores: int
         task["input_artifacts"] = input_artifacts
     if managed_child_limit:
         task["managed_child_limit"] = managed_child_limit
+    if contention_modes is not None:
+        # Requested per resource; the node's max_mode still caps it.
+        if type(contention_modes) is not dict or not contention_modes or any(
+                key not in CONTENTION_RESOURCES or value not in CONTENTION_MODES
+                for key, value in contention_modes.items()):
+            raise ValidationError("contention_modes must map resources to modes")
+        task["contention"] = {"modes": dict(contention_modes)}
+    # 006: each option is sent only with its confirmation; the launching agent still checks the
+    # host's allowance for unprotected. On Yield First or Neutral work an option has no effect.
+    for name, value, confirm in (("admit_immediately", admit_immediately, confirm_admit_immediately),
+                                 ("unprotected", unprotected, confirm_unprotected)):
+        if type(value) is not bool or type(confirm) is not bool:
+            raise ValidationError(f"{name} and confirm_{name} must be booleans")
+        if not value:
+            continue
+        if not confirm:
+            code = "ERR_CEDEGRID_ADMIT_CONFIRMATION" if name == "admit_immediately" else "ERR_CEDEGRID_UNPROTECTED_CONFIRMATION"
+            raise ValidationError(f"{code}: confirm_{name} is missing")
+        task.setdefault("contention", {"modes": {}})[name] = {
+            "confirmed": True, "requested_unix_ms": int(time.time() * 1000)}
+    # 003 FR-061: the agent sets the thread-count variables the run does not set itself.
+    if threads is not None:
+        if threads != "auto":
+            raise ValidationError("threads must be 'auto' or None")
+        task["threads"] = threads
     return task
 
 
@@ -182,10 +221,44 @@ class Client:
     def submit(self, job_id: str, pool_id: str, tasks: list[dict], *, priority: int = 0) -> dict:
         return self.request("submit", job={"job_id": job_id, "pool_id": pool_id, "priority": priority, "tasks": tasks})
 
+    def submit_batch(self, job_id: str, pool_id: str, tasks: list[dict], *, priority: int = 0) -> dict:
+        """Submit many independent tasks as one job, in one request.
+
+        The job is one coordinator commit, so the agent receives the whole burst at once. The
+        batch is checked here before anything is sent; the coordinator accepts or refuses the
+        whole job.
+        """
+        for name, value in (("job_id", job_id), ("pool_id", pool_id)):
+            if type(value) is not str or not value or "\x00" in value:
+                raise ValidationError(f"{name} must be nonempty text without NUL")
+        if type(tasks) not in (list, tuple):
+            raise ValidationError("tasks must be a list of command_task tasks")
+        if not tasks:
+            raise ValidationError("a batch needs at least one task")
+        if len(tasks) > MAX_JOB_TASKS:
+            raise ValidationError(f"a batch holds at most {MAX_JOB_TASKS} tasks")
+        seen = set()
+        for task in tasks:
+            task_id = task.get("task_id") if type(task) is dict else None
+            if type(task_id) is not str or not task_id:
+                raise ValidationError("each batch task must be a command_task task with a task ID")
+            if task_id in seen:
+                raise ValidationError(f"task ID {task_id} appears more than once in the batch")
+            seen.add(task_id)
+        job = {"job_id": job_id, "pool_id": pool_id, "priority": priority, "tasks": list(tasks)}
+        size = len(encode_request("submit", {"job": job}))
+        if size > MAX_REQUEST_BYTES:
+            raise ValidationError(f"batch request is {size} bytes, over the 3 MiB RPC limit; split it into smaller jobs")
+        return self.request("submit", job=job)
+
     def status(self, job_id: str | None = None) -> dict:
         return self.request("status", job_id=job_id)
 
     def cancel(self, job_id: str) -> dict:
+        """Cancel a job: queued tasks end at once, running ones after their drain.
+
+        Cancellation is terminal; a cancelled job's tasks cannot be resumed.
+        """
         return self.request("cancel", job_id=job_id)
 
     def drain_node(self, node_id: str, drain: bool = True) -> dict:
@@ -207,20 +280,23 @@ class Client:
                 digest.update(chunk)
         artifact = {"sha256": digest.hexdigest(), "size": path.stat().st_size}
         reply = self.request("begin_upload", assignment_id=assignment_id, generation=generation, artifact=artifact)
+        upload_id, offset = _upload_reply(reply)
+        if not 0 <= offset <= artifact["size"]:
+            raise RemoteError("invalid resumable upload offset")
         with path.open("rb") as stream:
-            offset = reply["offset"]
-            if not 0 <= offset <= artifact["size"]:
-                raise RemoteError("invalid resumable upload offset")
             stream.seek(offset)
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                reply = self.request("upload_chunk", upload_id=reply["upload_id"], offset=offset, data_hex=chunk.hex())
+                reply = self.request("upload_chunk", upload_id=upload_id, offset=offset, data_hex=chunk.hex())
                 offset += len(chunk)
-                if reply["offset"] != offset:
+                if _upload_reply(reply)[1] != offset:
                     raise RemoteError("upload offset mismatch")
-        return self.request("commit_upload", upload_id=reply["upload_id"])["artifact"]
+        committed = self.request("commit_upload", upload_id=upload_id).get("artifact")
+        if type(committed) is not dict:
+            raise RemoteError("invalid upload reply")
+        return committed
 
     def download(self, artifact: dict, destination: Path, *, durability="strict") -> Path:
-        from .worker import durable_mkdir, sync_directory, sha256_file
+        from .worker import durable_mkdir, sync_directory
         from .errors import DownloadUncertain
         if durability not in ("strict", "portable"):
             raise ValidationError("download durability must be strict or portable")
@@ -239,7 +315,8 @@ class Client:
             with temporary.open("xb") as stream:
                 while offset < artifact["size"]:
                     reply = self.request("read_artifact", sha256=artifact["sha256"], offset=offset, max_bytes=min(1024 * 1024, artifact["size"] - offset))
-                    chunk = bytes.fromhex(reply["data_hex"])
+                    try: chunk = bytes.fromhex(reply.get("data_hex"))
+                    except (TypeError, ValueError) as cause: raise RemoteError("invalid artifact chunk", cause=cause) from cause
                     if not chunk or offset + len(chunk) > artifact["size"]:
                         raise RemoteError("invalid artifact chunk")
                     stream.write(chunk)
@@ -255,7 +332,7 @@ class Client:
                     os.link(temporary, destination)
                     published = True
                 except FileExistsError:
-                    if destination.is_symlink() or not destination.is_file() or sha256_file(destination) != artifact["sha256"]:
+                    if not _same_content(destination, artifact["sha256"]):
                         raise ValidationError("immutable download conflict")
                 temporary.unlink()
                 if durability == "strict":
@@ -268,6 +345,40 @@ class Client:
             try: temporary.unlink(missing_ok=True)
             except OSError: pass
         return destination
+
+
+def _upload_reply(reply):
+    """The upload ID and offset of an upload reply, checked for their types."""
+    upload_id, offset = reply.get("upload_id"), reply.get("offset")
+    if type(upload_id) is not str or type(offset) is not int:
+        raise RemoteError("invalid upload reply")
+    return upload_id, offset
+
+
+def _same_content(destination, sha256):
+    """Whether an existing destination is this account's own regular file with that content.
+
+    The file is opened once without following a link and checked and hashed through that
+    descriptor, so what is checked is what is read. A file another account owns or may write
+    is refused: it could change after the check.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try: descriptor = os.open(destination, flags)
+    except OSError: return False
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        if hasattr(os, "getuid") and (info.st_uid != os.getuid() or info.st_mode & 0o022):
+            return False
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: os.read(descriptor, 1024 * 1024), b""):
+            digest.update(chunk)
+    except OSError:
+        return False
+    finally:
+        os.close(descriptor)
+    return digest.hexdigest() == sha256
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

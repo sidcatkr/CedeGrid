@@ -1,16 +1,17 @@
 # CedeGrid
 
-TypeScript SDK and native CLI launcher for CedeGrid 0.2. Node.js 22.14 or later is required.
+TypeScript SDK for CedeGrid. Node.js 22.14 or later is required.
+
+Each release attaches this package as `cedegrid-<version>.tgz`, listed in its `SHA256SUMS`.
+Install it from the downloaded file:
 
 ```sh
-npm install cedegrid
-npx cedegrid --help
+sha256sum --check --ignore-missing SHA256SUMS
+npm install ./cedegrid-<version>.tgz
 ```
 
-The SDK imports without optional native packages. CLI execution requires the matching
-exact-version native package. Linux uses glibc; supported native targets are Linux
-x64/arm64, macOS x64/arm64, and Windows x64 client commands. Installation does not
-run downloads, compilation, or code generation.
+The package holds the SDK only. The `cedegrid` command-line tool installs on its own; see the
+repository's README. Installation does not run downloads, compilation, or code generation.
 
 ```ts
 import { Client, commandTask, stringifyJson } from 'cedegrid';
@@ -23,6 +24,26 @@ for await (const task of client.iterStatus('tasks', { jobId: 'job' })) {
   console.log(stringifyJson(task));
 }
 ```
+
+To run many independent pieces of work, build one task for each and submit them as the tasks
+of one job:
+
+```ts
+const tasks = Array.from({ length: 500 }, (_, n) => commandTask(`part-${n}`,
+  ['python3', '/work/part.py', String(n)], '/work', { singleProcess: true, noEscape: true }));
+await client.submitBatch('parts', 'pool', tasks);
+```
+
+The job reaches the coordinator in one request and one commit, so the agent gets the whole
+burst at once. Tasks sent as separate jobs arrive one commit at a time, and the agent waits
+until they stop arriving before it starts them. Each task still runs, retries and reports its
+result on its own; the job has one priority, and `cancel` ends all of its tasks. Before
+sending, `submitBatch` rejects with `ValidationError` an empty array, a repeated task ID, more
+than `MAX_JOB_TASKS` (100,000) tasks, or a request over `MAX_REQUEST_BYTES` (3 MiB). The byte
+limit usually comes first: a small command task is about 300 bytes, so one request holds about
+10,000. Split a larger batch into several jobs. The coordinator accepts or refuses the whole
+job, and refuses a task ID that another job already uses. After a lost acknowledgement, send
+the same array again with the same job ID.
 
 Client files are strict TOML 1.0:
 
