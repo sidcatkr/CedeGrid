@@ -95,8 +95,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: mkdir -p "$TMPDIR"
-      - run: rustup toolchain install 1.88.0 --profile minimal
-      - run: cargo +1.88.0 check --locked --all-targets
+      - run: rustup toolchain install 1.89.0 --profile minimal
+      - run: cargo +1.89.0 check --locked --all-targets
   sdk:
     runs-on: ubuntu-22.04
     strategy:

@@ -5,7 +5,7 @@ yields that capacity when other workloads need it.
 
 ## Layout
 
-- `src/`: one Rust crate, `cedegrid` (lib + bin, edition 2024, MSRV 1.88).
+- `src/`: one Rust crate, `cedegrid` (lib + bin, edition 2024, MSRV 1.89).
   - `main.rs`: the CLI. The hidden `__worker-gate` / `__assignment-supervisor` dispatch runs
     before clap, Tokio and any thread. Keep it first.
   - `agent.rs` and `agent/`: the rootless node agent. `agent/service.rs` runs each loop:
@@ -72,7 +72,7 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked -- --test-threads=1               # serial, as CI runs it
 cargo test --locked --test policy                     # one integration test file
-cargo +1.88.0 check --locked --all-targets            # MSRV
+cargo +1.89.0 check --locked --all-targets            # MSRV
 
 PYTHONPATH="$PWD/python" python3 -m unittest discover -s python/tests -p 'test_*.py'
 PYTHONPATH="$PWD/python" python3 -m unittest discover -s tests -p 'test_*.py'
@@ -126,7 +126,7 @@ the support boundary. In short:
   the contract fixture.
 - Platform: use the newest kernel features when present, detected at run time with a fallback;
   the floor stays glibc 2.35 / kernel 5.15.
-- Dependencies: add one only with a written justification. Code must build on Rust 1.88.
+- Dependencies: add one only with a written justification. Code must build on Rust 1.89.
   `tools/` uses only the standard library plus the in-repo SDK, on Python 3.10.
 - Comments: short and factual. Explain why, not what. Keep each decision reason and error
   message to one sentence.

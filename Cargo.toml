@@ -2,7 +2,7 @@
 name = "cedegrid"
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Portable policy-driven resource management with explicit capability and safety contracts"
 license = "Apache-2.0"
 repository = "https://github.com/sidcatkr/CedeGrid"
@@ -92,7 +92,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 nvml-wrapper = "0.11"
-rusqlite = { version = "0.40", features = ["bundled", "backup"] }
+rusqlite = { version = "0.41", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
 # SDK metadata must retain its IEEE-754 values through spool, RPC and state parses.
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
@@ -113,7 +113,7 @@ hex = "0.4"
 fs2 = "0.4"
 uuid = { version = "1", features = ["v4", "serde"] }
 # The setup interface and `top`: grouped sections, a side pane and in-place editing on every
-# terminal, Windows client paths included (003 R11). Both build on Rust 1.88.
+# terminal, Windows client paths included (003 R11). Both build on the Rust floor.
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 crossterm = "0.29"
 

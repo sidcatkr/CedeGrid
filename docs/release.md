@@ -8,7 +8,7 @@ release. Nothing is published to npm or PyPI. Version 0.2.0 stays on both regist
 [contract](release-0.2-spec.md) are kept as they were.
 
 The executable, Rust library, Python import and environment prefix are `cedegrid`/`CEDEGRID_`.
-Runtime configuration is TOML 1.0. Rust 1.88, Python 3.10 and Node 22.14 are the compatibility
+Runtime configuration is TOML 1.0. Rust 1.89, Python 3.10 and Node 22.14 are the compatibility
 floors.
 
 ## Version

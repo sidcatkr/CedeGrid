@@ -1,18 +1,27 @@
 """003 FR-060: `command_task` takes exactly the task schema's fields, by their Python names."""
 import inspect
 import json
+import os
 import unittest
 from pathlib import Path
 
 from cedegrid.client import command_task
 from cedegrid.errors import ValidationError
 
-FIXTURE = Path(__file__).resolve().parents[2] / "tests" / "contracts" / "task-schema.json"
+def repository_file(test, relative):
+    """A file from the repository checkout. Run from an installed package, the tests find it
+    through CEDEGRID_REPOSITORY, and skip without it."""
+    root = Path(os.environ.get("CEDEGRID_REPOSITORY") or Path(__file__).resolve().parents[2])
+    path = root / relative
+    if not path.is_file():
+        test.skipTest(f"needs {relative} from the repository; set CEDEGRID_REPOSITORY")
+    return path
 
 
 class TaskSchemaTests(unittest.TestCase):
     def test_command_task_takes_every_schema_field(self):
-        fields = [field["name"] for field in json.loads(FIXTURE.read_text())["fields"]]
+        fixture = repository_file(self, "tests/contracts/task-schema.json")
+        fields = [field["name"] for field in json.loads(fixture.read_text())["fields"]]
         parameters = list(inspect.signature(command_task).parameters)
         self.assertEqual(sorted(parameters), sorted(fields))
 

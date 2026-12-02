@@ -44,7 +44,7 @@ Other ways to install the same version:
 
 - **Homebrew**, on macOS or Linux: `brew install sidcatkr/cedegrid/cedegrid`. The formula
   installs the release tarball by its sha256; each release also carries it as `cedegrid.rb`.
-- **Cargo:** `cargo install --locked cedegrid` builds it from source with Rust 1.88 or later and
+- **Cargo:** `cargo install --locked cedegrid` builds it from source with Rust 1.89 or later and
   a C compiler.
 - **Release files:** each release has a tarball per platform; check it against `SHA256SUMS`
   (`sha256sum --check --ignore-missing SHA256SUMS`) and put `cedegrid` on your `PATH`.
@@ -60,7 +60,7 @@ npm install ./cedegrid-<version>.tgz                           # Node 22.14+
 
 The SDKs need no CLI to be installed beside them, and the CLI needs neither Python nor Node.
 A CLI or SDK already installed from npm or PyPI at 0.2.0 keeps working; see
-[moving off npm and PyPI](docs/migration-registries.md). Source builds need Rust 1.88+ and a C
+[moving off npm and PyPI](docs/migration-registries.md). Source builds need Rust 1.89+ and a C
 compiler:
 
 ```sh

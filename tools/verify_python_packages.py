@@ -50,6 +50,9 @@ def main():
     wheel=candidate/f'pypi/cedegrid-{version}-py3-none-any.whl';sdist=candidate/f'pypi/cedegrid-{version}.tar.gz'
     original={wheel.name:sha(wheel),sdist.name:sha(sdist)}
     env=dict(os.environ);env.pop('PYTHONPATH',None)
+    # The SDK tests check shared contract fixtures and coordinator limits, which are files of
+    # the checkout this tool runs from, not of the package under test.
+    env['CEDEGRID_REPOSITORY']=str(Path(__file__).resolve().parent.parent)
     env.setdefault('UV_CACHE_DIR','/private/tmp/cedegrid-uv-cache')
     with tempfile.TemporaryDirectory(prefix='cedegrid-python-packages-') as directory:
         root=Path(directory).resolve();source=root/'source';source.mkdir()
