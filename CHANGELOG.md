@@ -154,6 +154,8 @@
 
 - **No Windows build in 0.3.0.** Release 0.3.0 has no Windows file, CI job or gate; the
   Windows client paths stay in the code but are not checked.
+- **Rust 1.89 is the minimum.** Building from source, `cargo install` included, needs Rust 1.89
+  or later (was 1.88), for rusqlite 0.41 and its bundled SQLite 3.54.
 - **Validation layout.** The application validation manifest generator is
   `tools/make_application_validation.py`, and validation bundles hold the application checkout
   under `source/application`. Repack an existing validation root, or rename its application
@@ -255,6 +257,10 @@ These come from security reviews of this release. None needs a configuration cha
 - **SDKs.** The Python client's deadline also bounds the reply head. Both SDKs refuse oversized
   integer tokens before converting them and accept an existing download only as the caller's own
   regular file.
+- **Dependencies.** The bundled SQLite is 3.54.1 (RUSTSEC-2026-0459), and rustls, rustls-webpki,
+  webpki-roots, url, tokio and rustix are on their patched releases. `cargo audit` reports no
+  vulnerability; rustls-pemfile and unsafe-libyaml are flagged as unmaintained, with no fixed
+  release.
 - **Install and release.** `install.sh` allows no redirect to plain HTTP, needs curl for HTTPS
   and matches its checksum line exactly. The crate upload runs in a job of its own, after a
   check without the registry token.

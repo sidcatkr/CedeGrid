@@ -18,7 +18,7 @@
   "required_gates": [
     {
       "id": "SOURCE-RUST",
-      "description": "Rust fmt/clippy/tests and MSRV1.88",
+      "description": "Rust fmt/clippy/tests and MSRV1.89",
       "targets": [
         "linux",
         "macos"

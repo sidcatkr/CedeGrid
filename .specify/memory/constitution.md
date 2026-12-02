@@ -326,7 +326,7 @@ is a defect.
   protocol and the SDK APIs MUST stay compatible or ship with an explicit migration.
 - Wire, worker-context, configuration and numeric changes MUST land in Rust, Python and
   TypeScript together and update the shared contract fixture.
-- Rust code MUST build on the MSRV (1.88). Windows client paths keep compiling.
+- Rust code MUST build on the MSRV (1.89). Windows client paths keep compiling.
 
 Rationale: agents, coordinators, SDK workers and stored state are upgraded at different times.
 
@@ -396,4 +396,4 @@ These existing constraints apply to every feature.
 - Every pull request review checks the change against Principles I–VIII and the constraints
   above. A deviation is documented with its justification, or rejected.
 
-**Version**: 9.4.0 | **Ratified**: 2026-10-24 | **Last Amended**: 2026-12-01
+**Version**: 9.4.1 | **Ratified**: 2026-10-24 | **Last Amended**: 2026-12-02
