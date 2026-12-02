@@ -1,20 +1,20 @@
 # Hardware validation
 
-Release 0.3.0 was qualified on the machines the maintainers have: macOS on Apple silicon, Linux
-arm64 in a container, and Linux x64 on one host. The environments below were not verified on real
-hardware before the release. Reports from people who run CedeGrid there are welcome; each one
-helps close a gate in the [release record](release-0.3-gates.json).
+Release 0.3.0 was qualified on the machines the maintainers have. The environments below need
+hardware they do not have, so their release gates are recorded as blocked; the release notes say
+what each gate was checked on instead. Reports from people who run CedeGrid there are welcome;
+each one helps close a gate in the [release record](release-0.3-gates.json).
 
 ## Not yet verified
 
-| Environment | What was verified instead | Release gate |
-| --- | --- | --- |
-| macOS 14, the minimum, on Apple silicon | macOS 27 on Apple silicon | PLATFORM-MACOS-ARM64 |
-| macOS on an Intel Mac, 14 or later | The binary is built on an Intel CI runner; no maintainer ran it on Intel hardware | PLATFORM-MACOS-X64, RECOVERY-MACOS |
-| Linux at the minimum: glibc 2.35 and kernel 5.15 | arm64 on glibc 2.35 in a container with a 6.8 kernel; x64 on glibc 2.43 with a 7.0 kernel | PLATFORM-LINUX-X64, PLATFORM-LINUX-ARM64 |
-| NVIDIA GPUs other than one consumer card: an RTX 5060 Ti and a data-center L4 in the release record | One RTX 2070, in earlier feature work | GPU-RTX5060TI, GPU-L4 |
-| Three physical hosts: a durable coordinator, a durable agent and a replay agent | Single-host and container runs | PHYSICAL-THREE-HOST |
-| Artifact load: three agents with concurrent 256 MiB uploads | Smaller loopback runs | ARTIFACT-CONTROL |
+| Environment | Release gate |
+| --- | --- |
+| macOS 14, the minimum, on Apple silicon | PLATFORM-MACOS-ARM64 |
+| macOS on an Intel Mac, 14 or later | PLATFORM-MACOS-X64, RECOVERY-MACOS |
+| Linux at the minimum, glibc 2.35 and kernel 5.15, on x64 and arm64 | PLATFORM-LINUX-X64, PLATFORM-LINUX-ARM64 |
+| NVIDIA GPUs: the RTX 5060 Ti and data-center L4 scenarios | GPU-RTX5060TI, GPU-L4 |
+| Three physical hosts: a durable coordinator, a durable agent and a replay agent | PHYSICAL-THREE-HOST |
+| Artifact load: three agents with concurrent 256 MiB uploads | ARTIFACT-CONTROL |
 
 ## What to run
 
