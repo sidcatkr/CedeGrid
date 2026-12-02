@@ -4360,7 +4360,9 @@ mod container {
         let endpoint = format!("https://{address}");
         let coordinator: CoordinatorConfig = serde_json::from_value(serde_json::json!({
             "state_dir": format!("{base}/coordinator"), "listen": address, "tls": tls("server"),
-            "clients": info["clients"], "lease_ms": 3000, "max_artifact_bytes": 1048576,
+            // A lease well above the heartbeat: job-d may take at most three attempts, and a
+            // busy CI container that misses one short lease would spend one of them.
+            "clients": info["clients"], "lease_ms": 15000, "max_artifact_bytes": 1048576,
             "artifact_quota_bytes": 10485760,
         }))
         .unwrap();
@@ -4639,8 +4641,12 @@ c.submit('{job}', 'pool', [t])
             if !wait_until(Duration::from_secs(120), || {
                 state("job-d").contains("completed")
             }) {
+                // Every attempt and failure, so a recurrence says which attempt was lost.
+                let details = stdout(&operator(
+                    "import json\nprint(json.dumps(c.status('job-d'), default=str)[:6000])",
+                ));
                 return Err(format!(
-                    "job-d did not complete after its retry: {} {:?}",
+                    "job-d did not complete after its retry: {} {:?}\nstatus: {details}",
                     state("job-d"),
                     refusals()
                 ));
