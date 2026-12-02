@@ -67,7 +67,8 @@ class HarnessTests(unittest.TestCase):
                 if self.count==2: raise KeyboardInterrupt()
                 return {'allocations':[]}
             def drain_node(self,*_): pass
-        config=self.config();config['duration_seconds']=.03
+        # Long enough that the second status() call, not the timer, ends the loop on a slow runner.
+        config=self.config();config['duration_seconds']=60
         report=soak.run(config,Client())
         self.assertEqual(report['status'],'aborted')
         self.assertFalse(report['cleanup_confirmed'])

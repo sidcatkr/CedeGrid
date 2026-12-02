@@ -226,6 +226,12 @@
   written acceptance of the exact candidate, and lists them as accepted, never as qualified.
   Every other gate must still pass. The Debian packages carry the license and notices under
   `/usr/share/doc`.
+- **Acceptance on GitHub-hosted runners.** `release-candidate.yml`'s `accept-qualified` mode takes
+  the release files from the build run and only `gates.json` and `evidence/*` from the
+  qualifying machines, as a tar on a draft release bound by its sha256. A privacy check refuses
+  those records if they hold private host or account names, home paths, addresses, emails, user
+  IDs, file owners or device IDs (`tools/qualification_evidence.py`). The self-hosted
+  `cedegrid-release-qualification` runner is no longer used.
 
 ### Fixed
 
