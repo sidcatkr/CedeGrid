@@ -36,6 +36,9 @@
 - **Idle class for Yield First.** An opportunistic, CPU-only Yield First run at the Tracked
   level whose contenders share its CPU cgroup starts in SCHED_IDLE, for its whole tree. The
   class is kept until the run ends, so a mode raise needs a restart.
+- **Hardware validation.** `docs/hardware-validation.md` lists the platforms and devices this
+  release was not verified on, with the commands to run on each and how to report the result
+  through a new issue template.
 - **Batch submit.** `Client.submit_batch(job_id, pool_id, tasks, priority=0)` (Python) and
   `client.submitBatch(jobId, poolId, tasks, { priority })` (TypeScript) send many tasks as one
   job in one request, so the agent gets the burst at once instead of one commit at a time. Both

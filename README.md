@@ -68,6 +68,10 @@ cargo build --release --locked
 ./target/release/cedegrid --version
 ```
 
+Some platforms and devices were not verified on real hardware before this release.
+[Hardware validation](docs/hardware-validation.md) lists them, with the commands to run and how
+to report the result.
+
 ## First run
 
 `cedegrid run` starts work under CedeGrid through your own local agent, and starts that agent
