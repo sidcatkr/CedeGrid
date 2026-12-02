@@ -445,6 +445,27 @@ class HomebrewTapTests(unittest.TestCase):
                          ['https://github.com/sidcatkr/CedeGrid/releases', 'https://github.com/sidcatkr/CedeGrid'])
 
 
+class ReleaseNotesTests(unittest.TestCase):
+    """release.yml publishes docs/release.md as the notes, where relative links do not resolve."""
+
+    def test_every_link_is_absolute_and_repository_links_name_the_release_tag(self):
+        text = (REPOSITORY / 'docs/release.md').read_text()
+        cargo = (REPOSITORY / 'Cargo.toml').read_text()
+        prefix = release_version.table_value(cargo, 'package', 'repository') + '/blob/v' + V + '/'
+        inline = re.findall(r'\]\(([^)\s]+)\)', text)
+        defined = re.findall(r'^\[[^\]]+\]:\s*(\S+)\s*$', text, re.M)
+        self.assertTrue(defined)
+        for target in inline + defined:
+            with self.subTest(target=target):
+                self.assertRegex(target, r'^https://')
+                if target.startswith(prefix):
+                    self.assertTrue((REPOSITORY / target[len(prefix):].partition('#')[0]).is_file())
+                else:
+                    self.assertNotIn('/CedeGrid/blob/', target)
+        for key in re.findall(r'\]\[([^\]]+)\]', text):
+            self.assertIn('\n[' + key + ']: ', text)
+
+
 class ReleaseVersionTests(unittest.TestCase):
     def root(self, cargo, python, npm):
         directory = tempfile.TemporaryDirectory()
