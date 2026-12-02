@@ -518,6 +518,25 @@ class WorkflowTests(unittest.TestCase):
         # The packages carry the license and notices of the CLI archive of the same binary.
         self.assertIn('--standalone "candidate/standalone/cedegrid-$RELEASE_VERSION-${pair%%:*}.tar.gz"', source)
 
+    def test_acceptance_runs_on_a_hosted_runner_and_takes_only_checked_records(self):
+        # No self-hosted runner: nothing in a public log names a machine, a path or an account.
+        source = (REPOSITORY / '.github/workflows/release-candidate.yml').read_text()
+        job = source[source.index('  accept-qualified:'):]
+        self.assertIn('runs-on: ubuntu-22.04', job)
+        for forbidden in ('self-hosted', 'QUALIFIED_CANDIDATE_DIRECTORY', 'vars.'):
+            self.assertNotIn(forbidden, job)
+        self.assertIn("'cedegrid-unqualified-'+os.environ['RELEASE_VERSION']", job)
+        self.assertIn("data['head_sha']==os.environ['GITHUB_SHA']", job)
+        self.assertIn("assert view['isDraft']", job)
+        self.assertIn('PRIVACY_WORDS: ${{ secrets.PRIVACY_WORDS }}', job)
+        self.assertIn('qualification_evidence.py unpack records/qualification-evidence.tar candidate --sha256', job)
+        self.assertLess(job.index('qualification_evidence.py unpack'), job.index('--require-stable'))
+        self.assertLess(job.index('--require-stable'), job.index('actions/upload-artifact'))
+
+    def test_no_workflow_writes_a_step_summary(self):
+        for path in sorted((REPOSITORY / '.github/workflows').glob('*.yml')):
+            self.assertNotIn('GITHUB_STEP_SUMMARY', path.read_text(), path.name)
+
     def test_publish_workflow_does_not_rebuild_or_repack(self):
         source = (REPOSITORY / '.github/workflows/release.yml').read_text()
         for forbidden in ('npm run build', 'npm pack', 'uv build', 'build_packages.py', 'build_native.py',

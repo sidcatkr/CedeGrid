@@ -3,11 +3,26 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Build unqualified packages, or accept a previously qualified bundle
+        description: Build unqualified packages, or accept the qualification records for a build
         required: true
         default: build
         type: choice
         options: [build, accept-qualified]
+      build_run_id:
+        description: accept-qualified only, the successful build run of this commit
+        required: false
+        default: ''
+        type: string
+      evidence_release:
+        description: accept-qualified only, the draft release holding qualification-evidence.tar
+        required: false
+        default: ''
+        type: string
+      evidence_sha256:
+        description: accept-qualified only, the sha256 that tools/qualification_evidence.py pack printed
+        required: false
+        default: ''
+        type: string
 permissions:
   contents: read
 env:
@@ -132,44 +147,79 @@ jobs:
           retention-days: 30
   accept-qualified:
     if: inputs.operation == 'accept-qualified'
-    # This protected runner holds the bundle after the required OS, physical
-    # host, GPU, package and fault checks have run against its original bytes.
-    runs-on: [self-hosted, cedegrid-release-qualification]
+    # A GitHub-hosted runner: the release files come from the build run itself, and only the
+    # qualification records (gates.json and evidence/*) come from the qualifying machines, as one
+    # tar on a draft release bound by its sha256. Nothing here names a machine or an account.
+    runs-on: ubuntu-22.04
     environment: cedegrid-qualification
     timeout-minutes: 15
+    permissions:
+      # contents: write only because GitHub lists a draft release's assets to writers alone.
+      contents: write
+      actions: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
       - name: Read the release version from Cargo.toml
         id: version
-        run: echo "version=$(python3 tools/release_version.py --check)" >> "$GITHUB_OUTPUT"
-      - name: Copy only verified public files from the prepared bundle
+        run: echo "version=$(python tools/release_version.py --check)" >> "$GITHUB_OUTPUT"
+      - name: Check the build run belongs to this exact revision
+        id: build
         env:
-          QUALIFIED_CANDIDATE_DIRECTORY: ${{ vars.QUALIFIED_CANDIDATE_DIRECTORY }}
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          python3 - <<'PY'
-          import json,os,shutil,sys
-          from pathlib import Path
-          sys.path.insert(0,'tools')
-          from release_manifest import member,validate
-          root=Path(os.environ['QUALIFIED_CANDIDATE_DIRECTORY']).resolve(strict=True)
-          assert root.is_absolute()
-          gates=json.loads(member(root,'gates.json').read_text())
-          validate(root,gates,require_stable=True)
-          manifest=json.loads(member(root,'manifest.json').read_text())
-          names={a['path'] for a in manifest['artifacts']}
-          names.update({'manifest.json','source-snapshot.json','gates.json','SHA256SUMS'})
-          for gate in gates['required_gates']:
-              names.update(item['path'] for item in gate['evidence'])
-          destination=Path('candidate')
-          destination.mkdir(exist_ok=False)
-          for name in sorted(names):
-              target=destination/name
-              target.parent.mkdir(parents=True,exist_ok=True)
-              shutil.copyfile(member(root,name),target)
-          validate(destination,gates,require_stable=True)
+          python - <<'PY'
+          import json,os,subprocess
+          run=os.environ['BUILD_RUN_ID']
+          assert run.isdecimal(), 'build_run_id must be numeric'
+          data=json.loads(subprocess.check_output(['gh','api','repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/runs/'+run]))
+          assert data['head_sha']==os.environ['GITHUB_SHA'] and data['conclusion']=='success' and data['status']=='completed'
+          assert data['path']=='.github/workflows/release-candidate.yml' and data['event']=='workflow_dispatch'
+          assert data['repository']['full_name']==data['head_repository']['full_name']==os.environ['GITHUB_REPOSITORY']
+          listing=json.loads(subprocess.check_output(['gh','api','repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/runs/'+run+'/artifacts?per_page=100']))
+          assert listing['total_count']<=100
+          matches=[item for item in listing['artifacts'] if item['name']=='cedegrid-unqualified-'+os.environ['RELEASE_VERSION']]
+          assert len(matches)==1 and not matches[0]['expired'], 'one unexpired build artifact required'
+          with open(os.environ['GITHUB_OUTPUT'],'a') as output:
+              output.write('artifact_id='+str(matches[0]['id'])+'\n')
           PY
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ steps.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: candidate
+          run-id: ${{ inputs.build_run_id }}
+          github-token: ${{ github.token }}
+      - name: Fetch the qualification records from the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVIDENCE_RELEASE: ${{ inputs.evidence_release }}
+        run: |
+          python - <<'PY'
+          import json,os,re,subprocess
+          tag=os.environ['EVIDENCE_RELEASE']
+          assert re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}',tag), 'evidence_release must be a plain release tag'
+          view=json.loads(subprocess.check_output(['gh','release','view',tag,'--repo',os.environ['GITHUB_REPOSITORY'],'--json','isDraft']))
+          assert view['isDraft'], 'the qualification records must come from a draft release'
+          subprocess.run(['gh','release','download',tag,'--repo',os.environ['GITHUB_REPOSITORY'],'--pattern','qualification-evidence.tar','--dir','records'],check=True)
+          PY
+      - name: Take the records after their sha256 and the privacy check
+        env:
+          # One private word per line: host names, account names, private network names. Masked in
+          # logs, and the check prints only the file, the line and the kind of each finding.
+          PRIVACY_WORDS: ${{ secrets.PRIVACY_WORDS }}
+          EVIDENCE_SHA256: ${{ inputs.evidence_sha256 }}
+        run: |
+          rm -rf candidate/evidence
+          python tools/qualification_evidence.py unpack records/qualification-evidence.tar candidate --sha256 "$EVIDENCE_SHA256"
+      - name: Verify every gate, the source and each file hash
+        run: python tools/release_manifest.py --packages candidate --gates candidate/gates.json --require-stable
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cedegrid-qualified-${{ steps.version.outputs.version }}

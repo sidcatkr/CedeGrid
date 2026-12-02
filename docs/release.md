@@ -117,15 +117,31 @@ accepted in writing.
 ## Publishing
 
 Run `release-candidate.yml` in `build` mode to produce the original unqualified file set,
-uploaded as `cedegrid-unqualified-VERSION`. After qualification against those exact files, its
-`accept-qualified` mode verifies the prepared bundle on the protected
-`cedegrid-release-qualification` runner. Set the Actions variable
-`QUALIFIED_CANDIDATE_DIRECTORY` to that bundle's directory. Only reviewed manifest members and
-hashed public evidence enter the resulting `cedegrid-qualified-VERSION` artifact. The build
-matrix is for compilation; dedicated baseline and physical-host evidence is still required,
-following [GitHub's runner specifications](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
+uploaded as `cedegrid-unqualified-VERSION`. The build matrix is for compilation; dedicated
+baseline and physical-host evidence is still required, following
+[GitHub's runner specifications](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
 
-`release.yml` takes that run's ID. It rechecks the source, every file hash and every stable
+Qualify those exact files, then record the gates in that build's `gates.json` and put each
+evidence file it names under `evidence/`. Only these records leave the qualifying machines:
+
+1. `python3 tools/qualification_evidence.py --private-words FILE pack DIRECTORY --out
+   qualification-evidence.tar` checks the records and writes one reproducible tar, then prints its
+   sha256. `FILE` lists, one per line, the words that must never appear: host names, account names,
+   private network names. The check also refuses, whatever the list holds, home paths other than
+   placeholders, addresses outside the documentation ranges, email addresses, user IDs, file
+   owners, GPU UUIDs, MAC addresses and local or private network host names. It prints only the
+   file, the line and the kind of each finding, never the value.
+2. Attach the tar to a draft release, which only people with write access can see. Never
+   publish that release.
+3. Run `release-candidate.yml` in `accept-qualified` mode on a GitHub-hosted runner, with the
+   build run's ID, the draft release's tag and the printed sha256. It takes the release files
+   from the build run itself, checks the tar's sha256, unpacks only `gates.json` and
+   `evidence/*`, runs the same privacy check with the `PRIVACY_WORDS` secret (the same word
+   list), and checks every gate with `--require-stable` before it uploads
+   `cedegrid-qualified-VERSION`. No step writes a summary, and no input or log line names a
+   machine, a path or an account.
+
+`release.yml` takes the accept run's ID. It rechecks the source, every file hash and every stable
 gate, and checks that `SHA256SUMS` matches the manifest. With its `publish` input set, in the
 repository's release environment, it attests the files and creates the GitHub Release
 `vVERSION` with them and `SHA256SUMS`, unchanged. It never rebuilds or repackages, uses no
