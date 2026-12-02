@@ -195,6 +195,22 @@
   and artifact reads are unchanged.
   - **Migration:** a tool that sent those requests with an operator certificate must now use
     the owning node's certificate.
+- **Coordinator connections.** The coordinator speaks HTTP/1 only. One client certificate holds
+  at most 16 of its 64 served connections, and TLS handshakes in progress have a separate budget
+  of 64, 8 per source address. A connection takes requests for 60 s and is closed 15 s later,
+  whatever it is doing.
+- **Node limits at the coordinator.** A node keeps at most 2048 allocations the coordinator does
+  not know, and a report past that is refused. An attempt may have at most eight uploads begun
+  and not committed. A `fail` detail is cut at 4096 bytes, and a preparation record over 256 KiB
+  is refused. A heartbeat reply carries offers up to the client's 8 MiB reply limit and leaves
+  the rest for the next heartbeat.
+- **`resume` takes a released assigned task.** `cedegrid resume` now also requeues a task that is
+  still assigned once its node has released the attempt: a node that reported the release and
+  never sent a result or a failure no longer holds the task.
+- **Turning unprotected off ends idle grants.** `cedegrid setup --disallow-unprotected` keeps the
+  grant of an unprotected run that has an attempt still running on the host, and ends every other
+  started grant. A grant is now recorded when its launch is authorized, and it also ends when an
+  attempt of its run finishes with its result accepted.
 
 ### Fixed
 
@@ -206,3 +222,39 @@
 - Lease expiry is atomic. A failed requeue no longer leaves a task assigned to an expired
   lease.
 - `tools/release_manifest.py` runs on Python 3.10.
+
+### Security
+
+These come from security reviews of this release. None needs a configuration change.
+
+- **System mode broker.** The OOM pass resets a lowered score it can no longer verify, including
+  on processes that changed IDs, and freezes a unit to write every process once when a lowering
+  ends. It sets `cgroup.max.depth` and `cgroup.max.descendants` on each unit and walks the whole
+  unit. Task modes in leaf names are checked against the policy. Account slice raises need a
+  running job, are recorded under `/run/cedegrid-broker`, and reset only weights the broker set.
+  A job move checks each process again before every write and before putting one back, and one
+  caller's requests wait at most 400 ms for a worker.
+- **Agent input from the coordinator.** Assignment IDs from a heartbeat reply or a replay import
+  must be one safe file name of at most 128 bytes, or they are dropped. Refusal records hold only
+  the ID, generation and detail, and one bad record no longer stops an agent start.
+- **Files a run can write.** A run's code can no longer stop or hang the agent through its own
+  attempt files: links, FIFOs and unreadable directories in the attempt are refused or reported
+  for that attempt only, and the outcome file is read without following a link.
+- **Other local users.** A System mode unit counts only directly below the slice the broker puts
+  it in. A work marker's arrival is kept between boot and now, and only the start of another
+  user's command line is read. A system account's GPU context without samples stays unknown
+  until the gap outlasts the sample age, and MPS is taken only from a device's own process lists.
+  Without System mode, markers are not authenticated, as `docs/guarantees.md` now says.
+- **Supervisors.** A nice raise ends when a drain starts, when the agent is lost and on the error
+  path. The agent's control lines to a supervisor have a time bound, and the control socket
+  client checks the other end before it sends its token.
+- **Coordinator.** A peer without a certificate no longer holds the coordinator's connections.
+  A node can no longer drain other nodes' work by reporting old attempts as live, stall
+  everyone's results by naming files it did not publish, or fill the artifact quota with uploads
+  it never sends.
+- **SDKs.** The Python client's deadline also bounds the reply head. Both SDKs refuse oversized
+  integer tokens before converting them and accept an existing download only as the caller's own
+  regular file.
+- **Install and release.** `install.sh` allows no redirect to plain HTTP, needs curl for HTTPS
+  and matches its checksum line exactly. The crate upload runs in a job of its own, after a
+  check without the registry token.
