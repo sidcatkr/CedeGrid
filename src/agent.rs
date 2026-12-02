@@ -792,7 +792,8 @@ fn writable_within(fd: std::os::fd::RawFd, wait: Duration) -> bool {
         events: libc::POLLOUT,
         revents: 0,
     };
-    let millis = libc::c_int::try_from(wait.as_millis()).unwrap_or(libc::c_int::MAX);
+    // Rounded up: a truncated timeout returns before the wait is over.
+    let millis = libc::c_int::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(libc::c_int::MAX);
     // SAFETY: one valid pollfd and a bounded timeout.
     unsafe { libc::poll(&mut poll, 1, millis) > 0 }
 }
