@@ -84,6 +84,11 @@ unqualified or mismatched evidence. The 0.3 gate set drops 0.2's two registry ga
 version, and installs nothing from a changed tarball). The other gates keep the scenarios
 [the 0.2 contract](release-0.2-spec.md) defines.
 
+A gate that needs hardware the maintainers do not have is recorded as BLOCKED with its reason,
+and the release notes list those environments. [Hardware validation](hardware-validation.md)
+gives the commands for each one and how to report a run, through the repository's issue
+template.
+
 Before a merge into `main`, a release or a tag, one more gate applies: an independent security
 review of the commit to be published, run in an isolated environment. Nothing is merged into
 `main`, released or tagged until it has run on that exact commit and its findings are fixed or

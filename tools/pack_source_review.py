@@ -31,6 +31,7 @@ ALLOWLIST = (
     'docs/coordinator-work.md',
     'docs/execution-work.md',
     'docs/guarantees.md',
+    'docs/hardware-validation.md',
     'docs/kernel-assisted-delta.md',
     'docs/local-supervision-verification.md',
     'docs/migration-0.2.md',

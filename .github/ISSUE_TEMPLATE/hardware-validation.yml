@@ -1,0 +1,59 @@
+name: Hardware validation report
+description: Report a run of CedeGrid on hardware the release was not verified on.
+title: "Hardware validation: <environment>, <version>"
+labels: ["hardware-validation"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for checking CedeGrid on your hardware. The commands to run are in
+        docs/hardware-validation.md. Before you submit, remove host names, IP addresses, user
+        names and home paths, and replace them with placeholders such as `host-a`,
+        `192.0.2.10`, `user` and `/home/user`.
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Environment
+      options:
+        - macOS 14 on Apple silicon
+        - macOS on an Intel Mac
+        - Linux at the minimum (glibc 2.35, kernel 5.15)
+        - NVIDIA GPU
+        - Three physical hosts
+        - Artifact load
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: CedeGrid version
+      description: The output of `cedegrid --version`.
+    validations:
+      required: true
+  - type: textarea
+    id: system
+    attributes:
+      label: System
+      description: OS name and version, `uname -srm`, `ldd --version | head -1` on Linux, CPU model, and for a GPU its model and driver.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Commands and output
+      description: Each command you ran and its full output.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything unexpected
+  - type: checkboxes
+    id: scrubbed
+    attributes:
+      label: Privacy
+      options:
+        - label: I removed host names, IP addresses, user names and home paths.
+          required: true
