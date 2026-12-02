@@ -1915,6 +1915,35 @@ fn validate_private_state_leaf(_requested: &Path) -> Result<()> {
 /// Permission changes use a verified directory handle and nofollow operations.
 /// Existing state remains readable through the unchanged read-only API. Writers
 /// require an owned dedicated leaf and singly linked, owned SQLite files.
+/// What state preparation reads from one SQLite file's lstat.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+struct SqliteFileFacts {
+    is_file: bool,
+    uid: u32,
+    links: u64,
+}
+
+/// Whether state preparation keeps a SQLite file: an owned, singly linked regular file. A
+/// missing file is skipped, and so is one with no links: another connection's rollback journal
+/// shows zero links for an instant while it is deleted, and an unlinked file is going away,
+/// not a hard link. Anything else is refused.
+#[cfg(unix)]
+fn sqlite_file_kept(path: &Path, facts: Option<SqliteFileFacts>, owner: u32) -> Result<bool> {
+    let Some(facts) = facts else {
+        return Ok(false);
+    };
+    if facts.links == 0 {
+        return Ok(false);
+    }
+    ensure!(
+        facts.is_file && facts.uid == owner && facts.links == 1,
+        "SQLite files must be owned singly linked regular files: {}",
+        path.display()
+    );
+    Ok(true)
+}
+
 #[cfg(unix)]
 fn prepare_private_state(requested: &Path, directory: &Path) -> Result<()> {
     use std::fs::{OpenOptions, Permissions};
@@ -1955,16 +1984,18 @@ fn prepare_private_state(requested: &Path, directory: &Path) -> Result<()> {
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let path = directory.join(format!("{DATABASE_FILENAME}{suffix}"));
         let metadata = match std::fs::symlink_metadata(&path) {
-            Ok(value) => value,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(value) => Some(value),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error).context("cannot inspect private SQLite file"),
         };
-        ensure!(
-            metadata.file_type().is_file() && metadata.uid() == owner && metadata.nlink() == 1,
-            "SQLite files must be owned singly linked regular files: {}",
-            path.display()
-        );
-        sqlite_files.push((path, metadata));
+        let facts = metadata.as_ref().map(|metadata| SqliteFileFacts {
+            is_file: metadata.file_type().is_file(),
+            uid: metadata.uid(),
+            links: metadata.nlink(),
+        });
+        if let (true, Some(metadata)) = (sqlite_file_kept(&path, facts, owner)?, metadata) {
+            sqlite_files.push((path, metadata));
+        }
     }
     // Validate every entry before changing permissions. Keep the directory
     // handle, but never open/close existing DB or SHM file handles outside SQLite:
@@ -2934,5 +2965,36 @@ mod lock_wait_tests {
             took <= bound,
             "the last of {WRITERS} writers committed {took:?} after the start, past {bound:?} (holds {holds:?})"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod sqlite_file_tests {
+    use super::*;
+
+    fn facts(is_file: bool, uid: u32, links: u64) -> Option<SqliteFileFacts> {
+        Some(SqliteFileFacts {
+            is_file,
+            uid,
+            links,
+        })
+    }
+
+    /// A rollback journal that another connection is deleting can show zero links for an
+    /// instant; it is going away, so state preparation skips it instead of refusing the state.
+    #[test]
+    fn a_journal_being_removed_is_skipped_and_a_linked_one_still_refused() {
+        let path = Path::new("state.sqlite3-journal");
+        assert!(!sqlite_file_kept(path, None, 501).unwrap());
+        assert!(!sqlite_file_kept(path, facts(true, 501, 0), 501).unwrap());
+        assert!(sqlite_file_kept(path, facts(true, 501, 1), 501).unwrap());
+        for refused in [
+            facts(true, 501, 2),
+            facts(false, 501, 1),
+            facts(true, 502, 1),
+        ] {
+            let error = sqlite_file_kept(path, refused, 501).unwrap_err();
+            assert!(error.to_string().contains("singly linked"), "{error}");
+        }
     }
 }

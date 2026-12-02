@@ -1516,6 +1516,39 @@ mod actuation {
         vec![python(), "-c".into(), body.into()]
     }
 
+    /// The same busy loop as the worker, outside CedeGrid, sampled in the same windows. On a
+    /// shared runner both lose CPU to the same neighbours, so comparing the worker with it in each
+    /// window measures what the supervisor did, not how busy the runner was at the time.
+    struct Reference {
+        child: std::process::Child,
+        cpu: PathBuf,
+    }
+    impl Reference {
+        fn start(dir: &Path) -> Self {
+            fs::create_dir_all(dir).unwrap();
+            let argv = counter_worker(true);
+            let child = Command::new(&argv[0])
+                .args(&argv[1..])
+                .current_dir(dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            Self {
+                child,
+                cpu: dir.join("cpu"),
+            }
+        }
+    }
+    impl Drop for Reference {
+        fn drop(&mut self) {
+            // Test cleanup of a child this test started; nothing else depends on it.
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
     fn read_counter(path: &Path) -> u64 {
         fs::read_to_string(path)
             .ok()
@@ -1611,6 +1644,25 @@ mod actuation {
     fn after(name: &'static str, path: &Path, from: &'static str, ms: u64) -> Phase {
         let path = path.to_path_buf();
         wait(move |seen| seen.since(from) >= ms && seen.record(name, &path) > 0)
+    }
+
+    /// Like `after`, for several counters kept at the same instant.
+    fn after_all(counters: &[(&'static str, &Path)], from: &'static str, ms: u64) -> Phase {
+        let counters: Vec<_> = counters
+            .iter()
+            .map(|(name, path)| (*name, path.to_path_buf()))
+            .collect();
+        wait(move |seen| {
+            if seen.since(from) < ms {
+                return false;
+            }
+            // Every counter is read at this instant before any is judged.
+            let values: Vec<u64> = counters
+                .iter()
+                .map(|(name, path)| seen.record(name, path))
+                .collect();
+            values.iter().all(|value| *value > 0)
+        })
     }
 
     /// Waits until the counter has not changed for `quiet_ms`.
@@ -2095,27 +2147,50 @@ mod actuation {
         req.class = AllocationClass::Opportunistic;
         req.resources.cpu_millicores = 1000;
         req.argv = counter_worker(true);
-        // CPU time, not iterations: the loop's speed varies with the core it lands on.
+        // CPU time, not iterations: the loop's speed varies with the core it lands on. Each
+        // 2 s window is compared with a reference loop sampled at the same instants, not with
+        // an earlier window: CI runners lose CPU to neighbours unevenly over a few seconds.
         let cpu = temp.path().join("cpu");
+        let reference = Reference::start(&temp.path().join("reference"));
+        let both = |worker: &'static str, other: &'static str| -> Vec<(&'static str, PathBuf)> {
+            vec![(worker, cpu.clone()), (other, reference.cpu.clone())]
+        };
+        let window = |from: (&'static str, &'static str), to: (&'static str, &'static str)| {
+            let counters = both(to.0, to.1);
+            let counters: Vec<(&'static str, &Path)> = counters
+                .iter()
+                .map(|(name, path)| (*name, path.as_path()))
+                .collect();
+            after_all(&counters, from.0, 2000)
+        };
+        let start = |names: (&'static str, &'static str)| {
+            let counters = both(names.0, names.1);
+            let counters: Vec<(&'static str, &Path)> = counters
+                .iter()
+                .map(|(name, path)| (*name, path.as_path()))
+                .collect();
+            record(&counters)
+        };
         let mut script = Script::new(
             temp.path(),
             vec![
                 running(&cpu),
-                record(&[("free0", &cpu)]),
-                after("free1", &cpu, "free0", 1000),
+                running(&reference.cpu),
+                start(("free0", "ref_free0")),
+                window(("free0", "ref_free0"), ("free1", "ref_free1")),
                 send(adjust(1, YieldStep::Cap, Some(250))),
                 wait(|seen| seen.adjusted(1)),
-                record(&[("capped0", &cpu)]),
-                after("capped1", &cpu, "capped0", 1000),
+                start(("capped0", "ref_capped0")),
+                window(("capped0", "ref_capped0"), ("capped1", "ref_capped1")),
                 send(adjust(2, YieldStep::Pause, None)),
                 wait(|seen| seen.adjusted(2)),
                 wait(|seen| seen.since_adjusted(2) >= 200),
-                record(&[("paused0", &cpu)]),
-                after("paused1", &cpu, "paused0", 1000),
+                start(("paused0", "ref_paused0")),
+                window(("paused0", "ref_paused0"), ("paused1", "ref_paused1")),
                 send(adjust(3, YieldStep::None, None)),
                 wait(|seen| seen.adjusted(3)),
-                record(&[("resumed0", &cpu)]),
-                after("resumed1", &cpu, "resumed0", 1000),
+                start(("resumed0", "ref_resumed0")),
+                window(("resumed0", "ref_resumed0"), ("resumed1", "ref_resumed1")),
             ],
         );
         let outcome = run_controlled(
@@ -2131,13 +2206,33 @@ mod actuation {
         let (applied, unavailable) = adjusted(&script.seen.reports, 1);
         assert_eq!(applied.get(&ResourceKey::Cpu), Some(&YieldStep::None));
         assert_eq!(unavailable[&ResourceKey::Cpu], [YieldStep::Cap]);
-        let free = script.seen.rate("free0", "free1");
-        let capped = script.seen.rate("capped0", "capped1");
-        let paused = script.seen.rate("paused0", "paused1");
-        let resumed = script.seen.rate("resumed0", "resumed1");
-        assert!(capped > 0.7 * free, "free {free} capped {capped}");
-        assert!(paused < 0.1 * free, "free {free} paused {paused}");
-        assert!(resumed > 0.7 * free, "free {free} resumed {resumed}");
+        // The worker's rate over the reference's in the same window: about 1 while both run, and
+        // about 0 while paused. A 250 m cap in force would hold the worker near 250 m whatever
+        // the reference gets, so that window also needs the worker well above 250 m; and when
+        // the runner gives the reference under 400 m, the two cannot be told apart at all.
+        let rates = |phase: &str| {
+            let seen = &script.seen;
+            let worker = seen.rate(&format!("{phase}0"), &format!("{phase}1"));
+            let other = seen.rate(&format!("ref_{phase}0"), &format!("ref_{phase}1"));
+            assert!(
+                other >= 400.0,
+                "{phase}: the runner gave the reference loop only {other} m, too little to tell a 250 m cap from none"
+            );
+            (worker, worker / other)
+        };
+        let ((_, free), (capped_rate, capped), (_, paused), (_, resumed)) = (
+            rates("free"),
+            rates("capped"),
+            rates("paused"),
+            rates("resumed"),
+        );
+        assert!(free > 0.7, "free {free}");
+        assert!(
+            capped > 0.7 && capped_rate > 400.0,
+            "free {free} capped {capped} at {capped_rate} m"
+        );
+        assert!(paused < 0.1, "free {free} paused {paused}");
+        assert!(resumed > 0.7, "free {free} resumed {resumed}");
     }
 
     /// A new pause holds while its journal record waits for a locked journal: the record waits
